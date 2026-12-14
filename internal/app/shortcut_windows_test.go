@@ -21,7 +21,7 @@ func TestStartMenuShortcutRoundTrip(t *testing.T) {
 	}
 
 	lnkPath := filepath.Join(tmp, "Start Menu", "Programs", "ScrcpyApps.lnk")
-	desc := "Scrcpy 应用启动器"
+	desc := "ScrcpyApps"
 
 	if startMenuShortcutExists(lnkPath) {
 		t.Fatal("expected shortcut not to exist initially")
