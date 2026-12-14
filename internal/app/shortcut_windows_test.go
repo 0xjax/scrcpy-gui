@@ -48,11 +48,11 @@ func TestStartMenuShortcutRoundTrip(t *testing.T) {
 	if len(lines) < 3 {
 		t.Fatalf("unexpected shortcut verify output: %q", out.String())
 	}
-	if strings.TrimSpace(lines[0]) != dummyExe {
-		t.Fatalf("TargetPath = %q, want %q", lines[0], dummyExe)
+	if !sameWindowsPath(lines[0], dummyExe) {
+		t.Fatalf("TargetPath = %q, want same file as %q", lines[0], dummyExe)
 	}
-	if strings.TrimSpace(lines[1]) != tmp {
-		t.Fatalf("WorkingDirectory = %q, want %q", lines[1], tmp)
+	if !sameWindowsPath(lines[1], tmp) {
+		t.Fatalf("WorkingDirectory = %q, want same dir as %q", lines[1], tmp)
 	}
 	if strings.TrimSpace(lines[2]) != desc {
 		t.Fatalf("Description = %q, want %q", lines[2], desc)
@@ -67,4 +67,15 @@ func TestStartMenuShortcutRoundTrip(t *testing.T) {
 	if err := removeStartMenuShortcut(lnkPath); err != nil {
 		t.Fatalf("idempotent removeStartMenuShortcut failed: %v", err)
 	}
+}
+
+func sameWindowsPath(got, want string) bool {
+	g := filepath.Clean(strings.TrimSpace(got))
+	w := filepath.Clean(strings.TrimSpace(want))
+	if strings.EqualFold(g, w) {
+		return true
+	}
+	fiG, errG := os.Stat(g)
+	fiW, errW := os.Stat(w)
+	return errG == nil && errW == nil && os.SameFile(fiG, fiW)
 }
