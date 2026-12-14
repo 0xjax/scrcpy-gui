@@ -51,9 +51,15 @@ func TestBuildAppArgsAndFlexClamping(t *testing.T) {
 		t.Fatalf("fullscreen display should not be clamped: %v", fs)
 	}
 
+	wantPortrait := "--new-display=" + ClampDisplayForFlex("600x1000/160")
 	portrait := BuildAppArgs(d, config.AppEntry{Name: "Portrait", Package: "com.example.test", Display: "600x1000/160", NoAudio: true}, false)
-	if !slices.Contains(portrait, "--new-display=600x1000/160") || !slices.Contains(portrait, "--no-audio") {
-		t.Fatalf("portrait args mismatch: %v", portrait)
+	if !slices.Contains(portrait, wantPortrait) || !slices.Contains(portrait, "--no-audio") {
+		t.Fatalf("portrait args mismatch: want %s, got %v", wantPortrait, portrait)
+	}
+
+	smallPortrait := BuildAppArgs(d, config.AppEntry{Name: "Small", Package: "com.example.test", Display: "300x320/160"}, false)
+	if !slices.Contains(smallPortrait, "--new-display=300x320/160") {
+		t.Fatalf("small portrait should not be clamped: %v", smallPortrait)
 	}
 
 	mirror := BuildMirrorArgs(d)

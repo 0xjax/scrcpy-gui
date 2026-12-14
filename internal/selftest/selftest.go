@@ -91,9 +91,10 @@ func Run() int {
 	fmt.Println("Flex args (fullscreen):", fsArgs)
 	fmt.Println("Flex args (portrait):", portraitArgs)
 
+	wantPortrait := "--new-display=" + scrcpy.ClampDisplayForFlex("600x1000/160")
 	if !gotBounds ||
 		!strings.Contains(fsArgs, "--new-display=1920x1200/160") ||
-		!strings.Contains(portraitArgs, "--new-display=600x1000/160") {
+		!strings.Contains(portraitArgs, wantPortrait) {
 		failures++
 	}
 
