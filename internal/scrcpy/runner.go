@@ -435,10 +435,15 @@ func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 	services := QueryMDNSServices(ctx, p)
 	if len(services) > 0 {
 		reconnected := false
+		allRefused := true
+		var liveCandidates []MDNSService
 		for i := 0; i < len(services) && i < 3; i++ {
 			if _, connErr := ConnectWireless(ctx, p, services[i].Address); connErr == nil {
 				reconnected = true
 				break
+			} else if !errors.Is(connErr, ErrWirelessPortClosed) {
+				allRefused = false
+				liveCandidates = append(liveCandidates, services[i])
 			}
 		}
 		if reconnected {
@@ -452,9 +457,16 @@ func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 				}
 			}
 		}
-		st.MDNSServices = services
-		if st.State == StateDisconnected {
-			st.Text = "发现无线设备（点击重连）"
+		if allRefused && len(liveCandidates) == 0 {
+			st.MDNSServices = nil
+			if st.State == StateDisconnected {
+				st.Text = "无线调试端口已关闭"
+			}
+		} else {
+			st.MDNSServices = liveCandidates
+			if st.State == StateDisconnected && len(liveCandidates) > 0 {
+				st.Text = "发现无线设备（点击重连）"
+			}
 		}
 	}
 	return st

@@ -210,6 +210,50 @@ func ParseDeviceIPv4(routeOut, addrOut string) string {
 	return ""
 }
 
+// ErrWirelessPortClosed indicates the target phone's wireless ADB port actively refused connection.
+var ErrWirelessPortClosed = errors.New("手机无线调试端口已关闭，请在手机重新开启无线调试或插线重连。")
+
+func isRefusedADBOutput(output string) bool {
+	lower := strings.ToLower(strings.TrimSpace(output))
+	return strings.Contains(lower, "actively refused") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "(10061)")
+}
+
+func formatWirelessConnectError(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case isRefusedADBOutput(lower):
+		return ErrWirelessPortClosed.Error()
+	case strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout") || strings.Contains(lower, "(10060)"):
+		return "连接超时，请确认手机与电脑在同一局域网且无线调试已开启。"
+	case strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "network is unreachable") ||
+		strings.Contains(lower, "host is down") ||
+		strings.Contains(lower, "(10065)") ||
+		strings.Contains(lower, "(10051)"):
+		return "无法访问手机网络地址，请检查局域网连接或 IP 是否变更。"
+	case strings.Contains(lower, "failed to authenticate") || strings.Contains(lower, "unauthorized"):
+		return "无线调试未完成配对授权，请先使用配对码完成配对。"
+	default:
+		return "无线连接失败，请确认手机已开启无线调试并核对端口。"
+	}
+}
+
+func formatWirelessPairError(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(lower, "wrong password") || strings.Contains(lower, "authentication"):
+		return "配对失败，请核对配对码是否过期或输入错误。"
+	case isRefusedADBOutput(lower):
+		return "手机配对窗口已关闭，请在手机重新打开「使用配对码配对设备」。"
+	case strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout") || strings.Contains(lower, "(10060)"):
+		return "配对超时，请确认手机与电脑在同一局域网。"
+	default:
+		return "无线配对失败，请核对配对地址与配对码。"
+	}
+}
+
 // ParseADBConnectResult interprets `adb connect` output (which can exit 0 on connection failures).
 func ParseADBConnectResult(output string, exitCode int) (bool, string) {
 	trimmed := strings.TrimSpace(output)
@@ -218,16 +262,13 @@ func ParseADBConnectResult(output string, exitCode int) (bool, string) {
 		strings.Contains(lower, "cannot connect") ||
 		strings.Contains(lower, "failed to connect") ||
 		strings.Contains(lower, "unable to connect") ||
-		strings.Contains(lower, "connection refused") ||
-		strings.Contains(lower, "timed out")
+		strings.Contains(lower, "timed out") ||
+		isRefusedADBOutput(lower)
 
 	if !failed && (strings.Contains(lower, "connected to") || strings.Contains(lower, "already connected to")) {
 		return true, trimmed
 	}
-	if trimmed != "" {
-		return false, trimmed
-	}
-	return false, "连接无线设备失败。"
+	return false, formatWirelessConnectError(trimmed)
 }
 
 // ParseADBPairResult interprets `adb pair` output.
@@ -237,10 +278,7 @@ func ParseADBPairResult(output string, exitCode int) (bool, string) {
 	if exitCode == 0 && strings.Contains(lower, "successfully paired") {
 		return true, trimmed
 	}
-	if trimmed != "" {
-		return false, trimmed
-	}
-	return false, "无线配对失败，请核对配对地址与配对码。"
+	return false, formatWirelessPairError(trimmed)
 }
 
 // CheckDeviceAlive probes `adb [-s serial] get-state` as a lightweight connection heartbeat.
@@ -261,6 +299,9 @@ func ConnectWireless(ctx context.Context, p *paths.Paths, rawAddr string) (strin
 	}
 	ok, msg := ParseADBConnectResult(res.Output, res.ExitCode)
 	if !ok {
+		if isRefusedADBOutput(res.Output) {
+			return addr, ErrWirelessPortClosed
+		}
 		return addr, errors.New(msg)
 	}
 	return addr, nil

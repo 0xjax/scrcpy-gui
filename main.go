@@ -56,13 +56,16 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:     "ScrcpyApps",
-			Width:     640,
-			Height:    490,
-			MinWidth:  520,
-			MinHeight: 400,
-			StateKey:  "main",
-			Content:   ui.View(a.View),
+			Title:          "ScrcpyApps",
+			Width:          760,
+			Height:         560,
+			MinWidth:       560,
+			MinHeight:      440,
+			TitleBarStyle:  mygo.TitleBarHidden,
+			TitleBarHeight: 44,
+			Vibrancy:       mygo.VibrancyMica,
+			StateKey:       "main",
+			Content:        ui.View(a.View),
 		})
 
 		a.AttachWindow(win)

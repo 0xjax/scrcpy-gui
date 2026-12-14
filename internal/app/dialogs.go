@@ -15,6 +15,11 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/scrcpy"
 )
 
+type presetChip struct {
+	label string
+	value string
+}
+
 var (
 	editDisplayPresets = []string{
 		"跟随全局默认",
@@ -30,17 +35,92 @@ var (
 		"1920x1080/160",
 		"1280x800/160",
 	}
+	editDisplayChips = []presetChip{
+		{label: "跟随全局", value: "跟随全局默认"},
+		{label: "1920×1200", value: "1920x1200/160"},
+		{label: "1600×1000", value: "1600x1000/160"},
+		{label: "竖屏 600×1000", value: "600x1000/160"},
+		{label: "方形 1080×1080", value: "1080x1080/160"},
+	}
+	defaultDisplayChips = []presetChip{
+		{label: "1920×1200", value: "1920x1200/160"},
+		{label: "1600×1000", value: "1600x1000/160"},
+		{label: "1920×1080", value: "1920x1080/160"},
+		{label: "1280×800", value: "1280x800/160"},
+	}
+	bitrateChips = []presetChip{
+		{label: "8M (省流量)", value: "8M"},
+		{label: "12M (均衡)", value: "12M"},
+		{label: "16M (高清)", value: "16M"},
+		{label: "24M (极清)", value: "24M"},
+	}
+	themeValues = []string{"system", "light", "dark"}
+	afterValues = []string{"keep", "minimize", "exit"}
 )
+
+func dialogHeader(icon *ui.SVG, title, closeLabel string, onClose func()) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+		ui.Box().Style(
+			s.Width(32),
+			s.Height(32),
+			s.Radius(9),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.NoShrink(true),
+			s.Background(accentSoftBg),
+			s.BorderWidth(1),
+			s.BorderColor(accentSoftBorder),
+			s.TextColor(accentSoftText),
+		).Children(func() {
+			ui.Icon(icon).Style(s.Width(16), s.Height(16))
+		})
+		ui.Text(title).Style(titleStyle, s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+		ui.ButtonBase().Label(closeLabel).Style(iconCloseBtnStyle).OnClick(onClose).Children(func() {
+			ui.Icon(icoX).Style(s.Width(15), s.Height(15))
+		})
+	})
+}
+
+func settingToggleRow(sig *ui.Signal[bool], title, desc string) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Padding(2, 0)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Medium))
+			if desc != "" {
+				ui.Text(desc).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+			}
+		})
+		ui.Switch(sig, "").Label(title)
+	})
+}
+
+func presetChips(sig *ui.Signal[string], items []presetChip) {
+	ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(5)).Children(func() {
+		for _, item := range items {
+			chip := item
+			ui.ButtonBase().
+				Label(chip.label).
+				Style(s.Dynamic(func() s.Attr {
+					if strings.EqualFold(strings.TrimSpace(sig.Get()), chip.value) {
+						return presetChipActiveStyle
+					}
+					return presetChipStyle
+				})).
+				OnClick(func() { sig.Set(chip.value) }).
+				Children(func() {
+					ui.Text(chip.label).Style(s.FontSize(11.5), s.NoWrap(true))
+				})
+		}
+	})
+}
 
 func (a *App) renderAddDialog() {
 	ui.Dialog(a.showAdd, func(panel ui.Element) {
 		panel.Label("添加手机应用")
 		panel.Style(
-			s.Width(480),
+			dialogPanelMotionStyle,
+			s.Width(520),
 			s.MaxWidth(s.Percent(92)),
 			s.MaxHeight(s.Percent(92)),
-			s.Padding(16),
-			s.Gap(10),
 		)
 
 		c := ui.Current()
@@ -157,13 +237,8 @@ func (a *App) renderAddDialog() {
 
 		startLoadApps()
 
-		// Header
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			ui.Text("添加手机应用").Style(titleStyle)
-			ui.Spacer()
-			ui.Button("×").Label("关闭添加窗口").Style(smallBtnStyle).OnClick(func() {
-				a.showAdd.Set(false)
-			})
+		dialogHeader(icoPlus, "添加手机应用", "关闭添加窗口", func() {
+			a.showAdd.Set(false)
 		})
 
 		// Search bar
@@ -173,12 +248,28 @@ func (a *App) renderAddDialog() {
 				Label("搜索应用").
 				AutoFocus().
 				Style(s.Grow(1), s.MinWidth(0))
-			ui.Button(func() string {
-				if loading.Get() {
-					return "读取中..."
-				}
-				return "重新刷新"
-			}).Disabled(loading).OnClick(loadApps)
+			ui.Button("").
+				Label(func() string {
+					if loading.Get() {
+						return "读取中..."
+					}
+					return "重新刷新"
+				}).
+				Disabled(loading).
+				OnClick(loadApps).
+				Children(func() {
+					ui.Show(loading, func() {
+						ui.Spinner().Style(s.Width(13), s.Height(13))
+					}, func() {
+						ui.Icon(icoRefresh).Style(s.Width(13), s.Height(13))
+					})
+					ui.Text(func() string {
+						if loading.Get() {
+							return "读取中..."
+						}
+						return "重新刷新"
+					}).Style(s.NoWrap(true))
+				})
 		})
 
 		// Filter & status line
@@ -208,17 +299,31 @@ func (a *App) renderAddDialog() {
 					return s.Palette.TextMuted
 				}),
 			)
-			ui.Checkbox(userOnly, "仅显示用户应用")
+			ui.Switch(userOnly, "仅显示用户应用")
 		})
 
 		// Virtualized app list
-		ui.Column().Style(listBoxStyle, s.Height(188)).Children(func() {
+		ui.Column().Style(listBoxStyle, s.Height(208)).Children(func() {
 			ui.List(filtered, func(it scrcpy.DeviceAppItem) string { return it.Package }, func(it scrcpy.DeviceAppItem, _ ui.ListRow) {
 				added := existingSet[strings.ToLower(it.Package)]
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(5, 8), s.Gap(8)).Children(func() {
+				badgeText := scrcpy.GetBadgeText(it.Name)
+				badgeColor := s.Hex(scrcpy.GetBadgeColor(it.Package))
+
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(6, 10), s.Gap(10)).Children(func() {
+					ui.Box().Style(
+						s.Width(30),
+						s.Height(30),
+						s.Radius(8),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.NoShrink(true),
+						s.Background(badgeColor),
+					).Children(func() {
+						ui.Text(badgeText).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Hex("#ffffff")))
+					})
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-						ui.Text(it.Name).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
-						ui.Text(it.Package).Style(s.FontSize(11), s.Opacity(0.72), s.SingleLine(true))
+						ui.Text(it.Name).Style(s.FontSize(13), s.FontWeight(s.Medium), s.SingleLine(true))
+						ui.Text(it.Package).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 					})
 					if it.IsSystem {
 						ui.Text("系统").Style(pillBaseStyle, s.Background(sysBg), s.TextColor(sysTxt))
@@ -228,7 +333,7 @@ func (a *App) renderAddDialog() {
 					}
 				})
 			}).
-				RowHeight(44).
+				RowHeight(48).
 				RowLabel(func(it scrcpy.DeviceAppItem) string { return it.Name }).
 				Select(selectedPkg).
 				OnActivate(func(it scrcpy.DeviceAppItem) { submit(it.Name, it.Package) }).
@@ -281,11 +386,10 @@ func (a *App) renderEditDialog() {
 	ui.DialogFor(a.editingCard, func(card *AppCard, panel ui.Element) {
 		panel.Label("编辑应用")
 		panel.Style(
-			s.Width(430),
+			dialogPanelMotionStyle,
+			s.Width(540),
 			s.MaxWidth(s.Percent(92)),
 			s.MaxHeight(s.Percent(92)),
-			s.Padding(16),
-			s.Gap(10),
 		)
 
 		nameSig := ui.NewSignal(card.Entry.Name)
@@ -298,6 +402,23 @@ func (a *App) renderEditDialog() {
 		noAudioSig := ui.NewSignal(card.Entry.NoAudio)
 		extraSig := ui.NewSignal(card.Entry.ExtraArgs)
 		errText := ui.NewSignal("")
+
+		liveIconBmp := ui.NewMemo(func() *ui.Bitmap {
+			for _, c := range a.cards.Get() {
+				if c.Key == card.Key {
+					return c.Bitmap
+				}
+			}
+			return card.Bitmap
+		})
+		liveHasIcon := ui.NewMemo(func() bool {
+			for _, c := range a.cards.Get() {
+				if c.Key == card.Key {
+					return c.HasIcon
+				}
+			}
+			return card.HasIcon
+		})
 
 		save := func() {
 			if err := a.UpdateApp(
@@ -319,40 +440,89 @@ func (a *App) renderEditDialog() {
 			titleName = card.Entry.Package
 		}
 
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			ui.Text("编辑应用 - "+titleName).Style(titleStyle, s.Grow(1), s.SingleLine(true))
-			ui.Button("×").Label("关闭编辑窗口").Style(smallBtnStyle).OnClick(func() {
-				a.editingCard.Set(nil)
-			})
+		dialogHeader(icoEdit, "编辑应用 - "+titleName, "关闭编辑窗口", func() {
+			a.editingCard.Set(nil)
 		})
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-			ui.Text("显示名称").Style(mutedLabelStyle)
-			ui.TextInput(nameSig).OnSubmit(save).Label("显示名称").AutoFocus().Style(s.Width(s.Fill))
-		})
+		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
+				// Live preview & icon management card
+				ui.Row().Style(sectionBoxStyle, s.Padding(8, 12), s.Align(s.Center), s.Gap(10)).Children(func() {
+					ui.Show(func() bool { return liveIconBmp.Get() != nil }, func() {
+						ui.Box().Style(cardIconBoxStyle, s.Width(44), s.Height(44), s.Radius(11)).Children(func() {
+							ui.Image(func() ui.ImageSource { return liveIconBmp.Get() }).
+								Fit(ui.Cover).
+								Style(s.Width(s.Fill), s.Height(s.Fill))
+						})
+					}, func() {
+						ui.Box().Style(cardIconBoxStyle, s.Width(44), s.Height(44), s.Radius(11), s.Background(card.BadgeColor)).Children(func() {
+							ui.Text(func() string {
+								n := strings.TrimSpace(nameSig.Get())
+								if n == "" {
+									n = strings.TrimSpace(pkgSig.Get())
+								}
+								return scrcpy.GetBadgeText(n)
+							}).Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.Hex("#ffffff")))
+						})
+					})
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-			ui.Text("应用包名").Style(mutedLabelStyle)
-			ui.TextInput(pkgSig).OnSubmit(save).Label("应用包名").Style(s.Width(s.Fill))
-		})
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+						ui.Text(func() string {
+							n := strings.TrimSpace(nameSig.Get())
+							if n == "" {
+								return strings.TrimSpace(pkgSig.Get())
+							}
+							return n
+						}).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+						ui.Text(func() string {
+							return strings.TrimSpace(pkgSig.Get())
+						}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+					})
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-				ui.Text("初始窗口尺寸 / DPI（留空或选默认即跟随全局）").Style(mutedLabelStyle, s.Grow(1))
-				ui.Button("恢复默认").Style(smallBtnStyle).OnClick(func() {
-					dispSig.Set("跟随全局默认")
+					ui.Row().Style(s.Gap(5), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						ui.Button("获取图标").Style(smallBtnStyle).OnClick(func() {
+							a.FetchAppIconAsync(card.Index)
+						})
+						ui.Button("本地图标...").Style(smallBtnStyle).OnClick(func() {
+							a.PickAppIconAsync(card.Index)
+						})
+						ui.Button("恢复徽章").Style(smallBtnStyle).
+							Disabled(func() bool { return !liveHasIcon.Get() }).
+							OnClick(func() { a.ResetAppIcon(card.Index) })
+					})
+				})
+
+				// Name & package
+				ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Start)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+						ui.Text("显示名称").Style(mutedLabelStyle)
+						ui.TextInput(nameSig).OnSubmit(save).Label("显示名称").AutoFocus().Style(s.Width(s.Fill))
+					})
+					ui.Column().Style(s.Grow(1.2), s.MinWidth(0), s.Gap(3)).Children(func() {
+						ui.Text("应用包名").Style(mutedLabelStyle)
+						ui.TextInput(pkgSig).OnSubmit(save).Label("应用包名").Style(s.Width(s.Fill))
+					})
+				})
+
+				// Display size presets
+				ui.Column().Style(sectionBoxStyle, s.Padding(8, 12), s.Gap(5)).Children(func() {
+					ui.Text("初始窗口尺寸 / DPI（留空或选默认即跟随全局）").Style(mutedLabelStyle)
+					ui.Autocomplete(dispSig, editDisplayPresets, ui.AutocompleteOptions{OpenOnClick: true}).
+						Label("初始窗口尺寸").
+						Style(s.Width(s.Fill))
+					presetChips(dispSig, editDisplayChips)
+				})
+
+				// Launch flags
+				ui.Column().Style(sectionBoxStyle, s.Padding(8, 12), s.Gap(5)).Children(func() {
+					settingToggleRow(noAudioSig, "静音启动 (--no-audio，多开不抢声音)", "禁止转发此窗口音频到电脑扬声器")
+					ui.Divider()
+					ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+						ui.Text("附加 scrcpy 参数（可选，如 --max-fps=60）").Style(mutedLabelStyle)
+						ui.TextInput(extraSig).Placeholder("例如：--max-fps=60 --fullscreen").OnSubmit(save).Label("附加参数").Style(s.Width(s.Fill))
+					})
 				})
 			})
-			ui.Autocomplete(dispSig, editDisplayPresets, ui.AutocompleteOptions{OpenOnClick: true}).
-				Label("初始窗口尺寸").
-				Style(s.Width(s.Fill))
-		})
-
-		ui.Checkbox(noAudioSig, "静音启动 (--no-audio，多开不抢声音)")
-
-		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-			ui.Text("附加 scrcpy 参数（可选，如 --max-fps=60）").Style(mutedLabelStyle)
-			ui.TextInput(extraSig).OnSubmit(save).Label("附加参数").Style(s.Width(s.Fill))
 		})
 
 		ui.Show(func() bool { return errText.Get() != "" }, func() {
@@ -366,15 +536,23 @@ func (a *App) renderEditDialog() {
 	})
 }
 
+func indexOfString(list []string, target string) int {
+	for i, v := range list {
+		if strings.EqualFold(v, target) {
+			return i
+		}
+	}
+	return 0
+}
+
 func (a *App) renderSettingsDialog() {
 	ui.Dialog(a.showSettings, func(panel ui.Element) {
 		panel.Label("全局默认设置")
 		panel.Style(
-			s.Width(460),
+			dialogPanelMotionStyle,
+			s.Width(520),
 			s.MaxWidth(s.Percent(92)),
 			s.MaxHeight(s.Percent(92)),
-			s.Padding(16),
-			s.Gap(10),
 		)
 
 		c := ui.Current()
@@ -392,7 +570,9 @@ func (a *App) renderSettingsDialog() {
 		disableActions := a.disableDeviceActions
 		a.mu.Unlock()
 
-		themeSig := ui.NewSignal(d.Theme)
+		tab := ui.NewSignal(0)
+		themeIdx := ui.NewSignal(indexOfString(themeValues, d.Theme))
+		afterIdx := ui.NewSignal(indexOfString(afterValues, d.AfterLaunch))
 		dispSig := ui.NewSignal(d.Display)
 		bitrateSig := ui.NewSignal(d.Bitrate)
 		flexSig := ui.NewSignal(d.FlexDisplay)
@@ -402,7 +582,6 @@ func (a *App) renderSettingsDialog() {
 		powerOffSig := ui.NewSignal(d.PowerOffOnClose)
 		noDecorSig := ui.NewSignal(d.NoSystemDecorations)
 		traySig := ui.NewSignal(d.CloseToTray)
-		afterSig := ui.NewSignal(d.AfterLaunch)
 		shortcutExists := ui.NewSignal(a.StartMenuShortcutExists())
 		shortcutBusy := ui.NewSignal(false)
 		errText := ui.NewSignal("")
@@ -465,8 +644,16 @@ func (a *App) renderSettingsDialog() {
 		}
 
 		save := func() {
+			ti := themeIdx.Peek()
+			if ti < 0 || ti >= len(themeValues) {
+				ti = 0
+			}
+			ai := afterIdx.Peek()
+			if ai < 0 || ai >= len(afterValues) {
+				ai = 0
+			}
 			next := config.DefaultsConfig{
-				Theme:               themeSig.Peek(),
+				Theme:               themeValues[ti],
 				Display:             strings.TrimSpace(dispSig.Peek()),
 				Bitrate:             strings.TrimSpace(bitrateSig.Peek()),
 				FlexDisplay:         flexSig.Peek(),
@@ -476,7 +663,7 @@ func (a *App) renderSettingsDialog() {
 				PowerOffOnClose:     powerOffSig.Peek(),
 				NoSystemDecorations: noDecorSig.Peek(),
 				CloseToTray:         traySig.Peek(),
-				AfterLaunch:         afterSig.Peek(),
+				AfterLaunch:         afterValues[ai],
 			}
 			if err := a.SaveSettings(next); err != nil {
 				errText.Set(err.Error())
@@ -485,106 +672,124 @@ func (a *App) renderSettingsDialog() {
 			a.showSettings.Set(false)
 		}
 
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			ui.Text("全局默认设置").Style(titleStyle)
-			ui.Spacer()
-			ui.Button("×").Label("关闭设置窗口").Style(smallBtnStyle).OnClick(func() {
-				a.showSettings.Set(false)
-			})
+		dialogHeader(icoSettings, "全局默认设置", "关闭设置窗口", func() {
+			a.showSettings.Set(false)
 		})
 
+		ui.Segmented(tab, "通用", "显示与投屏", "息屏与保活").FillEqually().Label("设置分组")
+
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					ui.Text("主题外观").Style(mutedLabelStyle)
-					ui.SelectNamed(themeSig, []string{"system", "light", "dark"}, func(v string) string {
-						switch v {
-						case "light":
-							return "浅色"
-						case "dark":
-							return "深色"
-						default:
-							return "跟随系统"
-						}
-					}).Label("主题外观").Style(s.Width(s.Fill))
-				})
-
-				ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Start)).Children(func() {
-					ui.Column().Style(s.Grow(1.2), s.MinWidth(0), s.Gap(4)).Children(func() {
-						ui.Text("默认分辨率 / DPI").Style(mutedLabelStyle)
-						ui.Autocomplete(dispSig, defaultDisplayPresets, ui.AutocompleteOptions{OpenOnClick: true}).
-							Label("默认分辨率").
-							Style(s.Width(s.Fill))
-					})
-					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-						ui.Text("默认视频码率（如 16M、8M）").Style(mutedLabelStyle)
-						ui.TextInput(bitrateSig).Label("默认码率").Style(s.Width(s.Fill))
-					})
-				})
-
-				ui.Checkbox(flexSig, "随窗口实时缩放 (-x)")
-				ui.Checkbox(awakeSig, "插线保持常亮 (--stay-awake，仅 USB/充电生效)")
-				ui.Checkbox(keepActiveSig, "保持活跃防休眠 (--keep-active，无线也防锁屏)")
-				ui.Checkbox(turnOffSig, "启动时熄灭手机屏幕 (-S / --turn-screen-off)")
-				ui.Checkbox(powerOffSig, "关闭窗口时熄灭屏幕 (--power-off-on-close)")
-				ui.Text("已锁屏设备需先解锁 1 次；窗口内可随时按 Alt+O 息屏、Alt+Shift+O 亮屏、Alt+N 展开通知。").
-					Style(mutedLabelStyle, s.Width(s.Fill))
-				ui.Checkbox(noDecorSig, "禁用虚拟屏系统装饰 (--no-vd-system-decorations)")
-				ui.Checkbox(traySig, "关闭窗口时最小化到系统托盘")
-
-				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					ui.Text("启动应用后").Style(mutedLabelStyle)
-					ui.SelectNamed(afterSig, []string{"keep", "minimize", "exit"}, func(v string) string {
-						switch v {
-						case "minimize":
-							return "最小化到托盘 / 任务栏"
-						case "exit":
-							return "立即关闭并退出"
-						default:
-							return "保持窗口打开"
-						}
-					}).Label("启动应用后").Style(s.Width(s.Fill))
-				})
-
-				ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
-					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-						ui.Text("上游 scrcpy 内核版本").Style(mutedLabelStyle)
-						ui.Text(func() string {
-							v := a.activeVersion.Get()
-							if v == "" {
-								return "未安装（点击右侧下载）"
-							}
-							return "当前启用：" + v
-						}).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
-					})
-					ui.Button("管理上游版本...").OnClick(func() {
-						a.showRuntime.Set(true)
-					})
-				})
-
-				if startMenuShortcutSupported() {
-					ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-							ui.Text("开始菜单快捷方式（Windows 搜索）").Style(mutedLabelStyle)
-							ui.Text(func() string {
-								if shortcutExists.Get() {
-									return "已添加到开始菜单（支持 Windows 搜索）"
-								}
-								return "未添加（添加后可在 Windows 搜索启动）"
-							}).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+			ui.TabPanels(tab,
+				// Tab 0: 通用
+				func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0)).Children(func() {
+						ui.Column().Style(sectionBoxStyle, s.Gap(6)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+								ui.Text("主题外观").Style(s.Width(84), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+								ui.Segmented(themeIdx, "跟随系统", "浅色", "深色").FillEqually().Label("主题外观").Style(s.Grow(1), s.MinWidth(0))
+							})
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+								ui.Text("启动应用后").Style(s.Width(84), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+								ui.Segmented(afterIdx, "保持打开", "最小化", "自动退出").FillEqually().Label("启动应用后").Style(s.Grow(1), s.MinWidth(0))
+							})
+							ui.Divider()
+							settingToggleRow(traySig, "关闭窗口时最小化到系统托盘", "关闭主窗口时常驻系统托盘，随时快速启动")
 						})
-						ui.Button(func() string {
-							if shortcutExists.Get() {
-								return "更新快捷方式"
-							}
-							return "添加到开始菜单"
-						}).Disabled(shortcutBusy).OnClick(installShortcut)
-						ui.Show(shortcutExists, func() {
-							ui.Button("移除").Style(smallBtnStyle).Disabled(shortcutBusy).OnClick(removeShortcut)
+
+						ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Text("上游 scrcpy 内核版本").Style(mutedLabelStyle)
+								ui.Text(func() string {
+									v := a.activeVersion.Get()
+									if v == "" {
+										return "未安装（点击右侧下载）"
+									}
+									return "当前启用：" + v
+								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+							})
+							ui.Button("管理上游版本...").OnClick(func() {
+								a.showRuntime.Set(true)
+							})
+						})
+
+						if startMenuShortcutSupported() {
+							ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+									ui.Text("开始菜单快捷方式（Windows 搜索）").Style(mutedLabelStyle)
+									ui.Text(func() string {
+										if shortcutExists.Get() {
+											return "已添加到开始菜单（支持 Windows 搜索）"
+										}
+										return "未添加（添加后可在 Windows 搜索启动）"
+									}).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+								})
+								ui.Button(func() string {
+									if shortcutExists.Get() {
+										return "更新快捷方式"
+									}
+									return "添加到开始菜单"
+								}).Disabled(shortcutBusy).OnClick(installShortcut)
+								ui.Show(shortcutExists, func() {
+									ui.Button("移除").Style(smallBtnStyle).Disabled(shortcutBusy).OnClick(removeShortcut)
+								})
+							})
+						}
+					})
+				},
+				// Tab 1: 显示与投屏
+				func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0)).Children(func() {
+						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
+							ui.Text("默认分辨率 / DPI").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+							ui.Autocomplete(dispSig, defaultDisplayPresets, ui.AutocompleteOptions{OpenOnClick: true}).
+								Label("默认分辨率").
+								Style(s.Width(s.Fill))
+							presetChips(dispSig, defaultDisplayChips)
+						})
+
+						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
+							ui.Text("默认视频码率（如 16M、8M）").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+							ui.TextInput(bitrateSig).Label("默认码率").Style(s.Width(s.Fill))
+							presetChips(bitrateSig, bitrateChips)
+						})
+
+						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
+							settingToggleRow(flexSig, "随窗口实时缩放 (-x)", "自动适配桌面可用工作区，拖动窗体实时调整分辨率")
+							ui.Divider()
+							settingToggleRow(noDecorSig, "禁用虚拟屏系统装饰 (--no-vd-system-decorations)", "隐藏 Android 虚拟屏自带状态/导航装饰栏")
 						})
 					})
-				}
-			})
+				},
+				// Tab 2: 息屏与保活
+				func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0)).Children(func() {
+						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
+							settingToggleRow(keepActiveSig, "保持活跃防休眠 (--keep-active)", "无线调试场景下也能防止手机自动熄屏锁屏")
+							ui.Divider()
+							settingToggleRow(awakeSig, "插线保持常亮 (--stay-awake)", "仅 USB 连接或充电状态下保持设备不休眠")
+							ui.Divider()
+							settingToggleRow(turnOffSig, "启动时熄灭手机屏幕 (-S / --turn-screen-off)", "投屏窗口打开后自动关闭手机物理屏幕")
+							ui.Divider()
+							settingToggleRow(powerOffSig, "关闭窗口时熄灭屏幕 (--power-off-on-close)", "退出投屏窗口时让手机物理屏幕保持熄灭")
+						})
+
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(8, 10),
+							s.Gap(8),
+							s.Align(s.Center),
+							s.Radius(10),
+							s.Background(accentSoftBg),
+							s.BorderWidth(1),
+							s.BorderColor(accentSoftBorder),
+						).Children(func() {
+							ui.Icon(icoInfo).Style(s.Width(15), s.Height(15), s.TextColor(accentSoftText), s.NoShrink(true))
+							ui.Text("已锁屏设备需先解锁 1 次；窗口内可随时按 Alt+O 息屏、Alt+Shift+O 亮屏、Alt+N 展开通知。").
+								Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(accentSoftText))
+						})
+					})
+				},
+			)
 		})
 
 		ui.Show(func() bool { return errText.Get() != "" }, func() {
@@ -602,11 +807,10 @@ func (a *App) renderRuntimeDialog() {
 	ui.Dialog(a.showRuntime, func(panel ui.Element) {
 		panel.Label("上游 scrcpy 版本管理")
 		panel.Style(
-			s.Width(540),
+			dialogPanelMotionStyle,
+			s.Width(560),
 			s.MaxWidth(s.Percent(94)),
 			s.MaxHeight(s.Percent(92)),
-			s.Padding(16),
-			s.Gap(10),
 		)
 
 		c := ui.Current()
@@ -628,7 +832,7 @@ func (a *App) renderRuntimeDialog() {
 		busy := ui.NewSignal(true)
 		statusText := ui.NewSignal("正在从 GitHub 查询 Genymobile/scrcpy 最新版本...")
 		errText := ui.NewSignal("")
-		progressPct := ui.NewSignal(-1.0) // < 0 means hidden unless downloading indeterminate
+		progressPct := ui.NewSignal(-1.0)
 		showProgress := ui.NewSignal(false)
 		pendingSwitch := ui.NewSignal("")
 		pendingDelete := ui.NewSignal("")
@@ -815,33 +1019,42 @@ func (a *App) renderRuntimeDialog() {
 			statusText.Set("已删除本地版本 " + tag)
 		}
 
-		// Start upstream query with initial busy/selected signals already set cleanly.
 		startFetchUpstream()
 
-		// Header
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			ui.Text("上游 scrcpy 版本管理 (win64)").Style(titleStyle)
-			ui.Spacer()
-			ui.Button("×").Label("关闭版本管理窗口").Style(smallBtnStyle).OnClick(func() {
-				a.showRuntime.Set(false)
-			})
+		dialogHeader(icoPackage, "上游 scrcpy 版本管理 (win64)", "关闭版本管理窗口", func() {
+			a.showRuntime.Set(false)
 		})
 
-		// Top bar
-		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text(func() string {
-				v := a.activeVersion.Get()
-				if v == "" {
-					return "当前启用：未安装"
-				}
-				return "当前启用：" + v
-			}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.Grow(1))
+		// Hero status card
+		ui.Row().Style(sectionBoxStyle, s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Text("当前内核版本").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string {
+					v := a.activeVersion.Get()
+					if v == "" {
+						return "当前启用：未安装"
+					}
+					return "当前启用：" + v
+				}).Style(s.FontSize(13.5), s.FontWeight(s.Semibold))
+			})
 			ui.Button("打开 runtime 目录").Style(smallBtnStyle).OnClick(a.OpenRuntimeDir)
-			ui.Button("检查上游版本").Style(smallBtnStyle).Disabled(busy).OnClick(fetchUpstream)
+			ui.Button("").
+				Label("检查上游版本").
+				Style(smallBtnStyle).
+				Disabled(busy).
+				OnClick(fetchUpstream).
+				Children(func() {
+					ui.Show(busy, func() {
+						ui.Spinner().Style(s.Width(12), s.Height(12))
+					}, func() {
+						ui.Icon(icoRefresh).Style(s.Width(12), s.Height(12))
+					})
+					ui.Text("检查上游版本").Style(s.NoWrap(true))
+				})
 		})
 
 		// Version list
-		ui.Column().Style(listBoxStyle, s.Height(210)).Children(func() {
+		ui.Column().Style(listBoxStyle, s.Height(216)).Children(func() {
 			ui.List(rowsMemo, func(r RuntimeRow) string { return r.Tag }, func(r RuntimeRow, _ ui.ListRow) {
 				sub := fmt.Sprintf(`本地已安装（runtime\%s\）`, r.Tag)
 				if r.Release != nil {
@@ -852,10 +1065,10 @@ func (a *App) renderRuntimeDialog() {
 						sub = r.Release.AssetName
 					}
 				}
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(6, 8), s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(7, 10), s.Gap(8)).Children(func() {
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 						ui.Text("scrcpy "+r.Tag).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.SingleLine(true))
-						ui.Text(sub).Style(s.FontSize(11), s.Opacity(0.72), s.SingleLine(true))
+						ui.Text(sub).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 					})
 					switch {
 					case r.IsActive:
@@ -867,7 +1080,7 @@ func (a *App) renderRuntimeDialog() {
 					}
 				})
 			}).
-				RowHeight(48).
+				RowHeight(50).
 				RowLabel(func(r RuntimeRow) string { return "scrcpy " + r.Tag }).
 				Select(selectedTag).
 				Label("scrcpy 版本列表").
@@ -901,7 +1114,17 @@ func (a *App) renderRuntimeDialog() {
 		)
 
 		ui.Show(func() bool { return pendingSwitch.Get() != "" }, func() {
-			ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(10, 12),
+				s.Gap(8),
+				s.Align(s.Center),
+				s.Radius(10),
+				s.Background(accentSoftBg),
+				s.BorderWidth(1),
+				s.BorderColor(accentSoftBorder),
+			).Children(func() {
+				ui.Icon(icoCheck).Style(s.Width(15), s.Height(15), s.TextColor(accentSoftText), s.NoShrink(true))
 				ui.Text(func() string {
 					return fmt.Sprintf("已安装 scrcpy %s，是否立即切换为当前启用版本？", pendingSwitch.Get())
 				}).Style(s.FontSize(12), s.Grow(1), s.MinWidth(0))
@@ -913,12 +1136,22 @@ func (a *App) renderRuntimeDialog() {
 		})
 
 		ui.Show(func() bool { return pendingDelete.Get() != "" }, func() {
-			ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(10, 12),
+				s.Gap(8),
+				s.Align(s.Center),
+				s.Radius(10),
+				s.Background(dangerSoftBg),
+				s.BorderWidth(1),
+				s.BorderColor(dangerSoftBorder),
+			).Children(func() {
+				ui.Icon(icoAlertTriangle).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Danger), s.NoShrink(true))
 				ui.Text(func() string {
 					tag := pendingDelete.Get()
 					return fmt.Sprintf(`确定删除本地版本 %s（runtime\%s）？`, tag, tag)
 				}).Style(s.FontSize(12), s.Grow(1), s.MinWidth(0))
-				ui.PrimaryButton("确认删除").Style(smallBtnStyle).OnClick(func() {
+				ui.Button("确认删除").Style(smallBtnStyle, dangerButtonStyle).OnClick(func() {
 					confirmDeleteTag(pendingDelete.Peek())
 				})
 				ui.Button("取消删除").Style(smallBtnStyle).OnClick(func() { pendingDelete.Set("") })
@@ -956,7 +1189,8 @@ func (a *App) renderRuntimeDialog() {
 					}
 				})
 
-			ui.Button("Release Notes").
+			ui.Button("").
+				Label("Release Notes").
 				Disabled(func() bool {
 					r := currentRow.Get()
 					return r == nil || r.Release == nil || r.Release.HtmlUrl == ""
@@ -965,6 +1199,10 @@ func (a *App) renderRuntimeDialog() {
 					if r := currentRow.Peek(); r != nil && r.Release != nil {
 						a.OpenExternalURL(r.Release.HtmlUrl)
 					}
+				}).
+				Children(func() {
+					ui.Text("Release Notes").Style(s.NoWrap(true))
+					ui.Icon(icoExternalLink).Style(s.Width(12), s.Height(12))
 				})
 
 			ui.Spacer()
@@ -983,11 +1221,10 @@ func (a *App) renderWirelessDialog() {
 	ui.Dialog(a.showWireless, func(panel ui.Element) {
 		panel.Label("无线连接与配对")
 		panel.Style(
-			s.Width(460),
+			dialogPanelMotionStyle,
+			s.Width(490),
 			s.MaxWidth(s.Percent(92)),
 			s.MaxHeight(s.Percent(92)),
-			s.Padding(16),
-			s.Gap(10),
 		)
 
 		c := ui.Current()
@@ -1230,22 +1467,29 @@ func (a *App) renderWirelessDialog() {
 			beginScan()
 		}
 
-		// Header
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			ui.Text("无线连接与配对").Style(titleStyle)
-			ui.Spacer()
-			ui.Button("×").Label("关闭无线连接窗口").Style(smallBtnStyle).OnClick(func() {
-				a.showWireless.Set(false)
-			})
+		dialogHeader(icoWifi, "无线连接与配对", "关闭无线连接窗口", func() {
+			a.showWireless.Set(false)
 		})
 
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				// 1. mDNS discovery & USB tcpip
 				ui.Column().Style(sectionBoxStyle).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 						ui.Text("局域网发现 (mDNS)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.Grow(1))
-						ui.Button("扫描无线设备").Style(smallBtnStyle).Disabled(busy).OnClick(triggerScan)
+						ui.Button("").
+							Label("扫描无线设备").
+							Style(smallBtnStyle).
+							Disabled(busy).
+							OnClick(triggerScan).
+							Children(func() {
+								ui.Show(busy, func() {
+									ui.Spinner().Style(s.Width(12), s.Height(12))
+								}, func() {
+									ui.Icon(icoRefresh).Style(s.Width(12), s.Height(12))
+								})
+								ui.Text("扫描无线设备").Style(s.NoWrap(true))
+							})
 						ui.Button("USB 转无线 (5555)").Style(smallBtnStyle).Disabled(func() bool {
 							return busy.Get() || !hasUSB()
 						}).OnClick(runTCPIP)
@@ -1256,12 +1500,13 @@ func (a *App) renderWirelessDialog() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 							ui.For(mdnsList, func(svc scrcpy.MDNSService) string { return svc.Address }, func(svc scrcpy.MDNSService) {
 								addr := svc.Address
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(6, 8), s.Radius(8), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+									ui.Icon(icoWifi).Style(s.Width(14), s.Height(14), s.TextColor(accentSoftText), s.NoShrink(true))
 									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 										ui.Text(addr).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
-										ui.Text(svc.Name).Style(s.FontSize(11), s.Opacity(0.72), s.SingleLine(true))
+										ui.Text(svc.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 									})
-									ui.Button("连接").Style(smallBtnStyle).Disabled(busy).OnClick(func() {
+									ui.PrimaryButton("连接").Style(smallBtnStyle).Disabled(busy).OnClick(func() {
 										runConnect(addr)
 									})
 								})
@@ -1275,6 +1520,7 @@ func (a *App) renderWirelessDialog() {
 					ui.Text("手动连接 (adb connect)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 						ui.TextInput(connectAddr).
+							Keyboard(ui.KeyboardASCII).
 							Placeholder("192.168.1.50:5555 或 IP:动态端口").
 							OnSubmit(func() { runConnect(connectAddr.Peek()) }).
 							Label("无线连接地址").
@@ -1290,10 +1536,12 @@ func (a *App) renderWirelessDialog() {
 					ui.Text("无线配对 (Android 11+ 使用配对码)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 						ui.TextInput(pairAddr).
+							Keyboard(ui.KeyboardASCII).
 							Placeholder("IP:配对端口").
 							Label("配对地址").
 							Style(s.Grow(1.3), s.MinWidth(0))
 						ui.TextInput(pairCode).
+							Keyboard(ui.KeyboardNumber).
 							Placeholder("6位配对码").
 							OnSubmit(runPair).
 							Label("配对码").
@@ -1303,8 +1551,20 @@ func (a *App) renderWirelessDialog() {
 				})
 
 				// 4. Tip
-				ui.Text("提示：手机重启或切换 Wi-Fi 时系统会出于安全自动关闭无线调试。建议开启手机「休眠保持 WLAN」并将「无线调试」加入下拉快捷开关。").
-					Style(mutedLabelStyle, s.Width(s.Fill))
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(10, 12),
+					s.Gap(8),
+					s.Align(s.Center),
+					s.Radius(10),
+					s.Background(accentSoftBg),
+					s.BorderWidth(1),
+					s.BorderColor(accentSoftBorder),
+				).Children(func() {
+					ui.Icon(icoInfo).Style(s.Width(15), s.Height(15), s.TextColor(accentSoftText), s.NoShrink(true))
+					ui.Text("手机重启或切换 Wi-Fi 时系统会自动关闭无线调试。建议开启「休眠保持 WLAN」并将「无线调试」加入下拉快捷开关。").
+						Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(accentSoftText))
+				})
 			})
 		})
 

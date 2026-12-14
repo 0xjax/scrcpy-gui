@@ -6,11 +6,11 @@ Minimal portable Windows desktop companion launcher for [Genymobile/scrcpy](http
 
 ## Features
 
-- Native GPU UI (`mygo/ui` + `mygo/style`): fast startup, low resident memory, Windows Light/Dark theme sync with brand accent
+- Native GPU UI (`mygo/ui` + `mygo/style`): hidden Windows 11 Mica titlebar, fast startup, low resident memory, Windows Light/Dark theme sync with crisp SVG icons and search (`Ctrl+K`)
 - Per-app independent resizable virtual display windows (`--new-display` + `-x` flex display, auto-clamped to physical monitor work-area bounds on startup to prevent unscaled clipping)
-- Screen-off & wireless workflow options (`--keep-active` default-on to prevent sleep/lock over Wi-Fi, optional `--turn-screen-off` / `--power-off-on-close`, plus per-app/mirror screen-off launch)
+- Screen-off & wireless workflow options (`--keep-active` default-on to prevent sleep/lock over Wi-Fi, 1-click toolbar `-S` toggle, `--turn-screen-off` / `--power-off-on-close`, plus per-app/mirror screen-off launch)
 - Multi-device `-s` switching, automatic `adb mdns` discovery/reconnect, wireless pairing & USB-to-TCP/IP (`5555`) dialog, and lightweight wireless heartbeat
-- Quick desktop-to-phone controls: 1-click main-screen notification & quick-settings expansion, Do Not Disturb toggle, volume/mute, media play/pause, and idempotent sleep
+- Non-main-screen Device Control Center Popover (`Ctrl+I` for notifications): live battery status, direct Bluetooth / Battery Saver / Auto-Rotate / DND / Brightness slider, volume/media/sleep controls, zero-APK read-only notification snapshots (click any app notification to jump directly into its virtual display), plus main-screen shade fallbacks
 - Automatic real Android app icon extraction via embedded `app_process` helper (no APK install, no root), plus drag-and-drop OS file icon replacement
 - Built-in upstream `scrcpy` (`win64`) release manager: check GitHub releases, download with streaming progress + SHA-256 verification, switch/rollback across `runtime/<tag>/`, and delete old versions
 - Close-to-tray resident mode with native quick-launch tray menu and configurable post-launch behavior (`keep` / `minimize` / `exit`)

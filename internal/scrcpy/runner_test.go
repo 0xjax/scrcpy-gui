@@ -204,18 +204,21 @@ func TestWirelessParsersAndValidation(t *testing.T) {
 	if ok, _ := ParseADBConnectResult("already connected to 192.168.1.50:5555", 0); !ok {
 		t.Fatal("expected already connected result to pass")
 	}
-	if ok, _ := ParseADBConnectResult("failed to connect to 192.168.1.50:5555", 0); ok {
-		t.Fatal("expected exit-0 failed to connect to be rejected")
+	if ok, msg := ParseADBConnectResult("failed to connect to 192.168.1.50:5555", 0); ok || msg == "" || strings.Contains(msg, "failed to connect") {
+		t.Fatalf("expected localized failure message for exit-0 failed connect, got ok=%v msg=%q", ok, msg)
 	}
-	if ok, _ := ParseADBConnectResult("cannot connect to 192.168.1.50:5555: Connection refused", 0); ok {
-		t.Fatal("expected cannot connect to be rejected")
+	if ok, msg := ParseADBConnectResult("cannot connect to 192.168.15.234:34023: No connection could be made because the target machine actively refused it. (10061)", 0); ok || msg != ErrWirelessPortClosed.Error() {
+		t.Fatalf("expected ErrWirelessPortClosed translation, got ok=%v msg=%q", ok, msg)
+	}
+	if ok, msg := ParseADBConnectResult("cannot connect to 192.168.1.50:5555: timed out (10060)", 1); ok || !strings.Contains(msg, "连接超时") {
+		t.Fatalf("expected localized timeout error, got ok=%v msg=%q", ok, msg)
 	}
 
 	if ok, _ := ParseADBPairResult("Successfully paired to 192.168.1.50:37123 [guid=adb-DEMO0001]", 0); !ok {
 		t.Fatal("expected pair success")
 	}
-	if ok, _ := ParseADBPairResult("Failed: Wrong password or connection was dropped", 0); ok {
-		t.Fatal("expected pair failure")
+	if ok, msg := ParseADBPairResult("Failed: Wrong password or connection was dropped", 0); ok || !strings.Contains(msg, "配对失败") || strings.Contains(msg, "Wrong password") {
+		t.Fatalf("expected localized pair failure message, got ok=%v msg=%q", ok, msg)
 	}
 
 	if !slices.Equal(adbArgs("", "get-state"), []string{"get-state"}) {

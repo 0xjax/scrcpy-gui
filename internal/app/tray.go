@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"log"
 	"runtime"
 	"strings"
@@ -76,6 +77,26 @@ func (a *App) InitTray(iconPNG []byte) {
 	})
 }
 
+func (a *App) updateTrayTooltip() {
+	a.mu.Lock()
+	tray := a.tray
+	st := a.lastDevice
+	qs := a.lastQuickState
+	a.mu.Unlock()
+	if tray == nil {
+		return
+	}
+	tip := "ScrcpyApps"
+	if st.State == scrcpy.StateConnected {
+		if qs.BatteryKnown {
+			tip = fmt.Sprintf("ScrcpyApps — %s (%d%%)", st.Text, qs.BatteryLevel)
+		} else if strings.TrimSpace(st.Text) != "" {
+			tip = "ScrcpyApps — " + st.Text
+		}
+	}
+	tray.SetToolTip(tip)
+}
+
 // ShowAndFocus restores, shows, focuses the main window, and refreshes ADB connection status.
 func (a *App) ShowAndFocus() {
 	a.mu.Lock()
@@ -130,6 +151,7 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 	items := []*mygo.MenuItem{
 		{
 			Label: "打开主窗口",
+			Icon:  micoWindow,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.ShowAndFocus()
 			},
@@ -140,6 +162,7 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 	a.mu.Lock()
 	dev := a.lastDevice
 	dndOn := a.lastDND
+	qs := a.lastQuickState
 	apps := make([]trayAppEntry, 0, len(a.cfg.Apps))
 	for i, entry := range a.cfg.Apps {
 		label := strings.TrimSpace(entry.Name)
@@ -179,12 +202,14 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 	items = append(items,
 		&mygo.MenuItem{
 			Label: "镜像主屏",
+			Icon:  micoMonitor,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.LaunchMainDisplay()
 			},
 		},
 		&mygo.MenuItem{
 			Label:    "查看通知",
+			Icon:     micoBell,
 			Disabled: !connected,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.LaunchNotifications()
@@ -192,6 +217,7 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 		},
 		&mygo.MenuItem{
 			Label:    "快捷设置",
+			Icon:     micoSliders,
 			Disabled: !connected,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.LaunchQuickSettings()
@@ -199,6 +225,7 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 		},
 		&mygo.MenuItem{
 			Label: "设备控制",
+			Icon:  micoSliders,
 			Submenu: []*mygo.MenuItem{
 				{
 					Label:    "勿扰模式",
@@ -209,6 +236,37 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 						a.ToggleDNDAsync()
 					},
 				},
+				{
+					Label:    "蓝牙",
+					Icon:     micoBluetooth,
+					Type:     mygo.MenuItemCheckbox,
+					Checked:  qs.BluetoothEnabled,
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ToggleBluetoothAsync()
+					},
+				},
+				{
+					Label:    "省电模式",
+					Icon:     micoZap,
+					Type:     mygo.MenuItemCheckbox,
+					Checked:  qs.PowerSaverEnabled,
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.TogglePowerSaverAsync()
+					},
+				},
+				{
+					Label:    "自动旋转",
+					Icon:     micoRotateCw,
+					Type:     mygo.MenuItemCheckbox,
+					Checked:  qs.AutoRotateEnabled,
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ToggleAutoRotateAsync()
+					},
+				},
+				mygo.Separator(),
 				{
 					Label:    "音量 +",
 					Disabled: !connected,
@@ -239,6 +297,7 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 				},
 				{
 					Label:    "立即锁屏休眠",
+					Icon:     micoPower,
 					Disabled: !connected,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.SleepDeviceAsync()
@@ -247,12 +306,14 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 				mygo.Separator(),
 				{
 					Label: "刷新 / 重连设备",
+					Icon:  micoRefresh,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.RefreshDeviceAsync(true)
 					},
 				},
 				{
 					Label: "无线连接与配对...",
+					Icon:  micoWifi,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.ShowAndFocus()
 						a.post(func() { a.showWireless.Set(true) })

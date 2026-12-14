@@ -24,7 +24,7 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/scrcpy"
 )
 
-const defaultFooterTip = "左键启动 · 右键编辑/换图标 · 拖入图片可更换图标 · 关闭窗口最小化到托盘"
+const defaultFooterTip = "左键启动 · 右键菜单 · Ctrl+K 搜索 · 拖入图片换图标"
 
 // AppCard pairs a persisted config entry with its decoded UI bitmap and fallback badge metadata.
 type AppCard struct {
@@ -65,26 +65,42 @@ type App struct {
 	lastDeviceCheck   time.Time
 	selectedSerial    string
 	lastDevice        scrcpy.DeviceStatus
+	lastQuickState    scrcpy.DeviceQuickState
 	lastDND           bool
 	autoIconAttempted map[string]bool
 	iconCache         map[string]cachedBitmap
 	trayIconPNG       []byte
+	appIconBmp        *ui.Bitmap
 
-	monitorMu   sync.Mutex
-	monitorStop chan struct{}
+	monitorMu      sync.Mutex
+	monitorStop    chan struct{}
+	brightTimer    *time.Timer
+	fetchingQuick  atomic.Bool
+	fetchingNotifs atomic.Bool
 
 	disableNativeLaunch           bool
 	disableDeviceActions          bool
 	startMenuShortcutPathOverride string
 
 	// Reactive UI signals (written only on the UI thread via post/handlers)
-	cards            *ui.Signal[[]AppCard]
-	device           *ui.Signal[scrcpy.DeviceStatus]
-	activeVersion    *ui.Signal[string]
-	footerTip        *ui.Signal[string]
-	footerKind       *ui.Signal[string]
-	refreshingDevice *ui.Signal[bool]
-	dndEnabled       *ui.Signal[bool]
+	cards             *ui.Signal[[]AppCard]
+	device            *ui.Signal[scrcpy.DeviceStatus]
+	activeVersion     *ui.Signal[string]
+	footerTip         *ui.Signal[string]
+	footerKind        *ui.Signal[string]
+	refreshingDevice  *ui.Signal[bool]
+	dndEnabled        *ui.Signal[bool]
+	quickState        *ui.Signal[scrcpy.DeviceQuickState]
+	brightnessSlider  *ui.Signal[float64]
+	notifications     *ui.Signal[[]scrcpy.DeviceNotification]
+	loadingNotifs     *ui.Signal[bool]
+	showOngoingNotifs *ui.Signal[bool]
+	controlCenterTab  *ui.Signal[int]
+	searchQuery       *ui.Signal[string]
+	showDevicePopover *ui.Signal[bool]
+	turnScreenOff     *ui.Signal[bool]
+	themeMode         *ui.Signal[string]
+	searchInput       ui.Element
 
 	showAdd          *ui.Signal[bool]
 	editingCard      *ui.Signal[*AppCard]
@@ -108,14 +124,27 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 	if cfg == nil {
 		cfg = config.CreateDefault()
 	}
+	initTheme := strings.ToLower(strings.TrimSpace(cfg.Defaults.Theme))
+	switch initTheme {
+	case "light", "dark", "system":
+	default:
+		initTheme = "system"
+	}
+	var appBmp *ui.Bitmap
+	if len(trayIconPNG) > 0 {
+		appBmp, _ = ui.DecodeBitmapScaled(trayIconPNG, 48)
+	}
 	initDevice := scrcpy.DeviceStatus{State: scrcpy.StateDisconnected, Text: "正在检测设备..."}
+	initQuick := scrcpy.DeviceQuickState{BatteryLevel: -1, BrightnessPct: 50}
 	a := &App{
 		paths:             p,
 		cfg:               cfg,
 		lastDevice:        initDevice,
+		lastQuickState:    initQuick,
 		autoIconAttempted: make(map[string]bool),
 		iconCache:         make(map[string]cachedBitmap),
 		trayIconPNG:       trayIconPNG,
+		appIconBmp:        appBmp,
 		cards:             ui.NewSignalFunc([]AppCard(nil), nil),
 		device:            ui.NewSignalFunc(initDevice, deviceStatusEqual),
 		activeVersion:     ui.NewSignal(runtime.ActiveVersion(p)),
@@ -123,6 +152,16 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 		footerKind:        ui.NewSignal(""),
 		refreshingDevice:  ui.NewSignal(false),
 		dndEnabled:        ui.NewSignal(false),
+		quickState:        ui.NewSignal(initQuick),
+		brightnessSlider:  ui.NewSignal(50.0),
+		notifications:     ui.NewSignalFunc([]scrcpy.DeviceNotification(nil), nil),
+		loadingNotifs:     ui.NewSignal(false),
+		showOngoingNotifs: ui.NewSignal(false),
+		controlCenterTab:  ui.NewSignal(0),
+		searchQuery:       ui.NewSignal(""),
+		showDevicePopover: ui.NewSignal(false),
+		turnScreenOff:     ui.NewSignal(cfg.Defaults.TurnScreenOff),
+		themeMode:         ui.NewSignal(initTheme),
 		showAdd:           ui.NewSignal(false),
 		editingCard:       ui.NewSignal[*AppCard](nil),
 		showSettings:      ui.NewSignal(false),
@@ -152,6 +191,21 @@ func (a *App) setFooter(kind, text string) {
 	a.post(func() {
 		a.footerKind.Set(kind)
 		a.footerTip.Set(text)
+		a.mu.Lock()
+		c := a.uiCtx
+		a.mu.Unlock()
+		if c != nil && text != "" && text != defaultFooterTip {
+			toastType := "info"
+			if kind == "error" || kind == "success" {
+				toastType = kind
+			}
+			c.AddToast(ui.Toast{
+				ID:      "status",
+				Title:   text,
+				Type:    toastType,
+				Timeout: 3 * time.Second,
+			})
+		}
 	})
 }
 
@@ -233,13 +287,85 @@ func (a *App) loadBitmapCachedLocked(iconPath string) *ui.Bitmap {
 	return bmp
 }
 
-func (a *App) setDNDState(enabled bool) {
+func (a *App) applyQuickState(st scrcpy.DeviceQuickState) {
 	a.mu.Lock()
-	a.lastDND = enabled
+	a.lastQuickState = st
+	a.lastDND = st.DNDEnabled
 	a.mu.Unlock()
 	a.post(func() {
-		a.dndEnabled.Set(enabled)
+		a.quickState.Set(st)
+		a.dndEnabled.Set(st.DNDEnabled)
+		if st.BrightnessPct >= 0 {
+			a.brightnessSlider.Set(float64(st.BrightnessPct))
+		}
 	})
+	a.updateTrayTooltip()
+}
+
+// RefreshQuickStateAsync refreshes phone battery and quick toggle telemetry off the UI thread.
+func (a *App) RefreshQuickStateAsync() {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	a.mu.Unlock()
+	if disable || !connected {
+		return
+	}
+	if !a.fetchingQuick.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.fetchingQuick.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if qs, err := scrcpy.QueryDeviceQuickState(ctx, a.paths, serial); err == nil {
+			a.applyQuickState(qs)
+		}
+	}()
+}
+
+// RefreshNotificationsAsync fetches an active notification snapshot over ADB without opening the main screen.
+func (a *App) RefreshNotificationsAsync() {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	a.mu.Unlock()
+	if disable || !connected {
+		return
+	}
+	if !a.fetchingNotifs.CompareAndSwap(false, true) {
+		return
+	}
+	a.post(func() { a.loadingNotifs.Set(true) })
+	go func() {
+		defer a.fetchingNotifs.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		items, err := scrcpy.QueryNotifications(ctx, a.paths, serial)
+		a.post(func() {
+			a.loadingNotifs.Set(false)
+			if err == nil {
+				a.notifications.Set(items)
+			}
+		})
+	}()
+}
+
+// OpenControlCenter opens the Device Control Center popover on tab (0: quick controls, 1: notifications).
+func (a *App) OpenControlCenter(tab int) {
+	if tab != 1 {
+		tab = 0
+	}
+	a.post(func() {
+		a.controlCenterTab.Set(tab)
+		a.showDevicePopover.Set(true)
+	})
+	a.RefreshQuickStateAsync()
+	if tab == 1 {
+		a.RefreshNotificationsAsync()
+	}
 }
 
 func (a *App) resolveDeviceStatusLocked(st scrcpy.DeviceStatus) scrcpy.DeviceStatus {
@@ -316,14 +442,11 @@ func (a *App) SelectDevice(serial string) {
 	a.setFooter("info", "已切换目标设备："+chosen.Label)
 
 	if !disableActions {
-		go func(targetSerial string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			defer cancel()
-			if dnd, err := scrcpy.GetDNDEnabled(ctx, a.paths, targetSerial); err == nil {
-				a.setDNDState(dnd)
-			}
-			a.fetchMissingIconsAsync(nil, false)
-		}(chosen.Serial)
+		a.RefreshQuickStateAsync()
+		if a.showDevicePopover.Peek() && a.controlCenterTab.Peek() == 1 {
+			a.RefreshNotificationsAsync()
+		}
+		go a.fetchMissingIconsAsync(nil, false)
 	}
 }
 
@@ -378,7 +501,7 @@ func (a *App) StartDeviceMonitor() {
 	}()
 }
 
-// StopDeviceMonitor terminates the background wireless ADB heartbeat goroutine.
+// StopDeviceMonitor terminates the background wireless ADB heartbeat goroutine and pending timers.
 func (a *App) StopDeviceMonitor() {
 	a.monitorMu.Lock()
 	stop := a.monitorStop
@@ -387,6 +510,12 @@ func (a *App) StopDeviceMonitor() {
 	if stop != nil {
 		close(stop)
 	}
+	a.mu.Lock()
+	if a.brightTimer != nil {
+		a.brightTimer.Stop()
+		a.brightTimer = nil
+	}
+	a.mu.Unlock()
 }
 
 // RefreshDeviceAsync polls `adb devices -l` (with mDNS auto-reconnect) off the main thread unless throttled.
@@ -425,15 +554,23 @@ func (a *App) RefreshDeviceAsync(force bool) {
 			a.setFooter("success", "已通过局域网自动重连："+resolved.Text)
 		}
 		if resolved.State == scrcpy.StateConnected {
-			dndCtx, dndCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			dnd, dndErr := scrcpy.GetDNDEnabled(dndCtx, a.paths, resolved.SelectedSerial)
-			dndCancel()
-			if dndErr == nil {
-				a.setDNDState(dnd)
+			qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			qs, qErr := scrcpy.QueryDeviceQuickState(qCtx, a.paths, resolved.SelectedSerial)
+			qCancel()
+			if qErr == nil {
+				a.applyQuickState(qs)
+			}
+			if items, nErr := func() ([]scrcpy.DeviceNotification, error) {
+				nCtx, nCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer nCancel()
+				return scrcpy.QueryNotifications(nCtx, a.paths, resolved.SelectedSerial)
+			}(); nErr == nil {
+				a.post(func() { a.notifications.Set(items) })
 			}
 			a.fetchMissingIconsAsync(nil, false)
 		} else {
-			a.setDNDState(false)
+			a.applyQuickState(scrcpy.DeviceQuickState{BatteryLevel: -1, BrightnessPct: 50})
+			a.post(func() { a.notifications.Set(nil) })
 		}
 	}()
 }
@@ -518,36 +655,213 @@ func (a *App) launchMainAndExpand(footerMsg string, expand func(context.Context,
 	}()
 }
 
-// ToggleDNDAsync toggles Do Not Disturb mode on the active Android device.
-func (a *App) ToggleDNDAsync() {
+func (a *App) toggleQuickBoolSetting(
+	read func(scrcpy.DeviceQuickState) bool,
+	write func(*scrcpy.DeviceQuickState, bool),
+	onMsg, onKind, offMsg, offKind, failMsg string,
+	remote func(context.Context, *paths.Paths, string, bool) error,
+) {
 	a.mu.Lock()
 	serial := a.selectedSerial
 	disable := a.disableDeviceActions
+	prev := a.lastQuickState
 	a.mu.Unlock()
 
-	next := !a.dndEnabled.Peek()
-	successMsg := "已关闭手机勿扰模式"
-	successKind := "info"
+	next := !read(prev)
+	updated := prev
+	write(&updated, next)
+
+	msg, kind := offMsg, offKind
 	if next {
-		successMsg = "已开启手机勿扰模式"
-		successKind = "success"
+		msg, kind = onMsg, onKind
 	}
+
 	if disable {
-		a.setDNDState(next)
-		a.setFooter(successKind, successMsg)
+		a.applyQuickState(updated)
+		a.setFooter(kind, msg)
 		return
 	}
 
+	a.applyQuickState(updated)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := scrcpy.SetDNDEnabled(ctx, a.paths, serial, next); err != nil {
-			a.setFooter("error", "切换勿扰模式失败")
+		if err := remote(ctx, a.paths, serial, next); err != nil {
+			a.applyQuickState(prev)
+			a.setFooter("error", failMsg)
 			return
 		}
-		a.setDNDState(next)
-		a.setFooter(successKind, successMsg)
+		a.setFooter(kind, msg)
 	}()
+}
+
+// ToggleDNDAsync toggles Do Not Disturb mode on the active Android device.
+func (a *App) ToggleDNDAsync() {
+	a.toggleQuickBoolSetting(
+		func(st scrcpy.DeviceQuickState) bool { return st.DNDEnabled },
+		func(st *scrcpy.DeviceQuickState, v bool) { st.DNDEnabled = v },
+		"已开启手机勿扰模式", "success",
+		"已关闭手机勿扰模式", "info",
+		"切换勿扰模式失败",
+		scrcpy.SetDNDEnabled,
+	)
+}
+
+// ToggleBluetoothAsync toggles Bluetooth on the active Android device without mirroring the main screen.
+func (a *App) ToggleBluetoothAsync() {
+	a.toggleQuickBoolSetting(
+		func(st scrcpy.DeviceQuickState) bool { return st.BluetoothEnabled },
+		func(st *scrcpy.DeviceQuickState, v bool) { st.BluetoothEnabled = v },
+		"已开启手机蓝牙", "success",
+		"已关闭手机蓝牙", "info",
+		"切换蓝牙失败",
+		scrcpy.SetBluetoothEnabled,
+	)
+}
+
+// TogglePowerSaverAsync toggles Battery Saver mode on the active Android device.
+func (a *App) TogglePowerSaverAsync() {
+	a.toggleQuickBoolSetting(
+		func(st scrcpy.DeviceQuickState) bool { return st.PowerSaverEnabled },
+		func(st *scrcpy.DeviceQuickState, v bool) { st.PowerSaverEnabled = v },
+		"已开启省电模式", "success",
+		"已关闭省电模式", "info",
+		"切换省电模式失败",
+		scrcpy.SetPowerSaverEnabled,
+	)
+}
+
+// ToggleAutoRotateAsync toggles accelerometer screen auto-rotation on the active Android device.
+func (a *App) ToggleAutoRotateAsync() {
+	a.toggleQuickBoolSetting(
+		func(st scrcpy.DeviceQuickState) bool { return st.AutoRotateEnabled },
+		func(st *scrcpy.DeviceQuickState, v bool) { st.AutoRotateEnabled = v },
+		"已开启自动旋转", "success",
+		"已锁定屏幕方向", "info",
+		"切换自动旋转失败",
+		scrcpy.SetAutoRotateEnabled,
+	)
+}
+
+// ToggleAutoBrightnessAsync toggles adaptive screen brightness on the active Android device.
+func (a *App) ToggleAutoBrightnessAsync() {
+	a.toggleQuickBoolSetting(
+		func(st scrcpy.DeviceQuickState) bool { return st.AutoBrightness },
+		func(st *scrcpy.DeviceQuickState, v bool) { st.AutoBrightness = v },
+		"已开启自动亮度", "success",
+		"已切换为手动亮度", "info",
+		"切换自动亮度失败",
+		scrcpy.SetAutoBrightnessEnabled,
+	)
+}
+
+// ScheduleSetBrightness updates brightness state immediately and debounces ADB writes by 180ms.
+func (a *App) ScheduleSetBrightness(pct int) {
+	if pct < 5 {
+		pct = 5
+	} else if pct > 100 {
+		pct = 100
+	}
+
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	serial := a.selectedSerial
+	st := a.lastQuickState
+	st.BrightnessPct = pct
+	st.AutoBrightness = false
+	a.lastQuickState = st
+	hasFloat := st.HasFloatBright
+	if a.brightTimer != nil {
+		a.brightTimer.Stop()
+		a.brightTimer = nil
+	}
+	if !disable {
+		a.brightTimer = time.AfterFunc(180*time.Millisecond, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if err := scrcpy.SetBrightnessPct(ctx, a.paths, serial, pct, hasFloat); err != nil {
+				a.setFooter("error", "调节屏幕亮度失败")
+				return
+			}
+			a.setFooter("info", fmt.Sprintf("屏幕亮度 %d%%", pct))
+		})
+	}
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.quickState.Set(st)
+	})
+	if disable {
+		a.setFooter("info", fmt.Sprintf("屏幕亮度 %d%%", pct))
+	}
+}
+
+// LaunchNotificationApp opens the notification's app in a virtual display, falling back to main-screen notifications for system items.
+func (a *App) LaunchNotificationApp(n scrcpy.DeviceNotification) {
+	pkg := strings.TrimSpace(n.Package)
+	if n.IsSystem || !scrcpy.IsValidPackageName(pkg) {
+		a.LaunchNotifications()
+		return
+	}
+
+	a.mu.Lock()
+	matchedIdx := -1
+	for i, entry := range a.cfg.Apps {
+		if strings.EqualFold(strings.TrimSpace(entry.Package), pkg) {
+			matchedIdx = i
+			break
+		}
+	}
+	defaults := a.cfg.Defaults
+	serial := a.selectedSerial
+	a.mu.Unlock()
+
+	if matchedIdx >= 0 {
+		a.LaunchApp(matchedIdx, false)
+		return
+	}
+
+	label := fallbackAppName(pkg, n.ChannelName)
+	args := scrcpy.BuildAppArgsWithOptions(defaults, config.AppEntry{
+		Name:    label,
+		Package: pkg,
+	}, scrcpy.LaunchOptions{
+		Serial: serial,
+	})
+	a.launchWithArgs(args, label)
+}
+
+func formatRelativeTime(whenMs int64, now time.Time) string {
+	if whenMs <= 0 {
+		return ""
+	}
+	d := now.Sub(time.UnixMilli(whenMs))
+	if d < 0 || d < time.Minute {
+		return "刚刚"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%d分钟前", int(d.Minutes()))
+	}
+	if d < 24*time.Hour {
+		return fmt.Sprintf("%d小时前", int(d.Hours()))
+	}
+	return time.UnixMilli(whenMs).Format("01-02 15:04")
+}
+
+func fallbackAppName(pkg, channelName string) string {
+	parts := strings.Split(strings.TrimSpace(pkg), ".")
+	for i := len(parts) - 1; i >= 0; i-- {
+		seg := strings.TrimSpace(parts[i])
+		lower := strings.ToLower(seg)
+		if seg == "" || lower == "android" || lower == "app" || lower == "mobile" || lower == "client" {
+			continue
+		}
+		return strings.ToUpper(seg[:1]) + seg[1:]
+	}
+	if cleanChan := strings.TrimSpace(channelName); cleanChan != "" {
+		return cleanChan
+	}
+	return pkg
 }
 
 func (a *App) runDeviceQuickAction(successKind, successMsg, failMsg string, fn func(context.Context, *paths.Paths, string) error) {
@@ -964,18 +1278,78 @@ func (a *App) ResetAppIcon(index int) {
 	a.setFooter("info", "已恢复默认徽章："+titleName)
 }
 
+// ToggleDefaultScreenOff toggles the default TurnScreenOff (-S) setting and persists data/apps.json.
+func (a *App) ToggleDefaultScreenOff() error {
+	a.mu.Lock()
+	a.cfg.Defaults.TurnScreenOff = !a.cfg.Defaults.TurnScreenOff
+	next := a.cfg.Defaults.TurnScreenOff
+	err := config.Save(a.paths, a.cfg)
+	a.mu.Unlock()
+	if err != nil {
+		a.setFooter("error", "保存息屏默认开关失败："+err.Error())
+		return err
+	}
+	a.post(func() {
+		a.turnScreenOff.Set(next)
+	})
+	if next {
+		a.setFooter("success", "已开启默认息屏启动 (-S)")
+	} else {
+		a.setFooter("info", "已关闭默认息屏启动")
+	}
+	return nil
+}
+
+// CycleTheme cycles theme preference (system -> light -> dark -> system) and persists data/apps.json.
+func (a *App) CycleTheme() error {
+	a.mu.Lock()
+	cur := strings.ToLower(strings.TrimSpace(a.cfg.Defaults.Theme))
+	var next, label string
+	switch cur {
+	case "light":
+		next, label = "dark", "深色"
+	case "dark":
+		next, label = "system", "跟随系统"
+	default:
+		next, label = "light", "浅色"
+	}
+	a.cfg.Defaults.Theme = next
+	config.Normalize(a.cfg)
+	themeSource := ToThemeSource(a.cfg.Defaults.Theme)
+	err := config.Save(a.paths, a.cfg)
+	a.mu.Unlock()
+	if err != nil {
+		a.setFooter("error", "切换主题失败："+err.Error())
+		return err
+	}
+	a.post(func() {
+		a.themeMode.Set(next)
+	})
+	if mygo.App.IsReady() {
+		mygo.Theme.SetSource(themeSource)
+	}
+	a.setFooter("info", "主题外观："+label)
+	return nil
+}
+
 // SaveSettings persists defaults and updates MyGo appearance preference.
 func (a *App) SaveSettings(defaults config.DefaultsConfig) error {
 	a.mu.Lock()
 	a.cfg.Defaults = defaults
 	config.Normalize(a.cfg)
 	themeSource := ToThemeSource(a.cfg.Defaults.Theme)
+	turnOff := a.cfg.Defaults.TurnScreenOff
+	themeMode := a.cfg.Defaults.Theme
 	err := config.Save(a.paths, a.cfg)
 	a.mu.Unlock()
 	if err != nil {
 		return err
 	}
 
+	a.post(func() {
+		a.turnScreenOff.Set(turnOff)
+		a.themeMode.Set(themeMode)
+	})
 	if mygo.App.IsReady() {
 		mygo.Theme.SetSource(themeSource)
 	}
