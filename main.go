@@ -1,0 +1,73 @@
+package main
+
+import (
+	_ "embed"
+	"log"
+	"os"
+	"slices"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"github.com/0xjax/scrcpy-gui/internal/app"
+	"github.com/0xjax/scrcpy-gui/internal/config"
+	"github.com/0xjax/scrcpy-gui/internal/paths"
+	"github.com/0xjax/scrcpy-gui/internal/selftest"
+)
+
+//go:embed resources/icon.png
+var appIconPNG []byte
+
+func main() {
+	if slices.Contains(os.Args[1:], "--self-test") {
+		os.Exit(selftest.Run())
+	}
+
+	if mygo.IsDev() {
+		mygo.App.SetName("ScrcpyApps Dev")
+	} else {
+		mygo.App.SetName("ScrcpyApps")
+	}
+
+	p := paths.Resolve()
+	cfg, err := config.Load(p)
+	if err != nil {
+		log.Println("config load warning:", err)
+	}
+
+	mygo.Theme.SetSource(app.ToThemeSource(cfg.Defaults.Theme))
+
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+
+	a := app.New(p, cfg, appIconPNG)
+	mygo.App.OnSecondInstance(func([]string, string) {
+		a.ShowAndFocus()
+	})
+
+	mygo.App.OnBeforeQuit(a.HandleBeforeQuit)
+	mygo.App.OnQuitCanceled(a.HandleQuitCanceled)
+	mygo.App.OnWindowAllClosed(a.HandleWindowAllClosed)
+	mygo.App.OnQuit(a.DestroyTray)
+
+	mygo.App.WhenReady(func() {
+		win := mygo.NewWindow(mygo.WindowOptions{
+			Title:     "Scrcpy 应用启动器",
+			Width:     640,
+			Height:    490,
+			MinWidth:  520,
+			MinHeight: 400,
+			StateKey:  "main",
+			Content:   ui.View(a.View),
+		})
+
+		a.AttachWindow(win)
+		a.InitTray(appIconPNG)
+		a.RefreshDeviceAsync(true)
+	})
+
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}

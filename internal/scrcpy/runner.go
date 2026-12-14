@@ -1,0 +1,512 @@
+package scrcpy
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/0xjax/scrcpy-gui/internal/config"
+	"github.com/0xjax/scrcpy-gui/internal/paths"
+	"github.com/0xjax/scrcpy-gui/internal/runtime"
+)
+
+const maxLogChars = 6000
+
+// DeviceConnectionState represents the current ADB connection status.
+type DeviceConnectionState string
+
+const (
+	StateDisconnected DeviceConnectionState = "disconnected"
+	StateUnauthorized DeviceConnectionState = "unauthorized"
+	StateConnected    DeviceConnectionState = "connected"
+)
+
+// DeviceStatus summarizes the detected phone connection for the header status pill.
+type DeviceStatus struct {
+	State DeviceConnectionState `json:"state"`
+	Text  string                `json:"text"`
+}
+
+// DeviceAppItem describes an installed application discovered via `scrcpy --list-apps`.
+type DeviceAppItem struct {
+	Name     string `json:"name"`
+	Package  string `json:"package"`
+	IsSystem bool   `json:"isSystem"`
+}
+
+// CommandResult captures stdout+stderr, exit code, and timeout state from a subprocess.
+type CommandResult struct {
+	ExitCode int
+	Output   string
+	TimedOut bool
+}
+
+// ClampDisplayForFlex shrinks display width/height proportionally inside safe work area bounds while aligning to 8px.
+func ClampDisplayForFlex(dispSpec string) string {
+	trimmed := strings.TrimSpace(dispSpec)
+	if trimmed == "" {
+		return dispSpec
+	}
+
+	s := trimmed
+	dpiSuffix := ""
+	if slash := strings.IndexByte(s, '/'); slash >= 0 {
+		dpiSuffix = s[slash:]
+		s = s[:slash]
+	}
+
+	xIdx := strings.IndexAny(s, "xX")
+	if xIdx <= 0 {
+		return dispSpec
+	}
+
+	w, errW := strconv.Atoi(s[:xIdx])
+	h, errH := strconv.Atoi(s[xIdx+1:])
+	if errW != nil || errH != nil || w <= 0 || h <= 0 {
+		return dispSpec
+	}
+
+	maxW, maxH, _, ok := TryGetSafeFlexBounds()
+	if !ok {
+		return dispSpec
+	}
+	if w <= maxW && h <= maxH {
+		return dispSpec
+	}
+
+	ratio := min(float64(maxW)/float64(w), float64(maxH)/float64(h))
+	nw := max(160, int(math.Floor(float64(w)*ratio))&^7)
+	nh := max(160, int(math.Floor(float64(h)*ratio))&^7)
+	return fmt.Sprintf("%dx%d%s", nw, nh, dpiSuffix)
+}
+
+// SplitArgs splits an extra-args CLI string into tokens respecting single/double quotes and backslashes.
+func SplitArgs(raw string) []string {
+	var args []string
+	var cur strings.Builder
+	inSingle := false
+	inDouble := false
+	hasToken := false
+
+	runes := []rune(raw)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		switch {
+		case r == '\\' && !inSingle && i+1 < len(runes) && (runes[i+1] == '"' || runes[i+1] == '\\'):
+			i++
+			cur.WriteRune(runes[i])
+			hasToken = true
+		case r == '\'' && !inDouble:
+			inSingle = !inSingle
+			hasToken = true
+		case r == '"' && !inSingle:
+			inDouble = !inDouble
+			hasToken = true
+		case unicode.IsSpace(r) && !inSingle && !inDouble:
+			if hasToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+		default:
+			cur.WriteRune(r)
+			hasToken = true
+		}
+	}
+	if hasToken {
+		args = append(args, cur.String())
+	}
+	return args
+}
+
+// HasFullscreenFlag checks whether extraArgs requests fullscreen (`-f` or `--fullscreen`).
+func HasFullscreenFlag(extraArgs string) bool {
+	for _, tok := range SplitArgs(extraArgs) {
+		if tok == "-f" || tok == "--fullscreen" {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildAppArgs constructs argv for launching an app on a scrcpy virtual display.
+func BuildAppArgs(d config.DefaultsConfig, app config.AppEntry, forceNoAudio bool) []string {
+	var parts []string
+
+	disp := strings.TrimSpace(app.Display)
+	if disp == "" {
+		disp = strings.TrimSpace(d.Display)
+	}
+	if disp != "" {
+		if d.FlexDisplay && !HasFullscreenFlag(app.ExtraArgs) {
+			disp = ClampDisplayForFlex(disp)
+		}
+		parts = append(parts, "--new-display="+disp)
+	} else {
+		parts = append(parts, "--new-display")
+	}
+
+	if d.FlexDisplay {
+		parts = append(parts, "-x")
+	}
+	if bitrate := strings.TrimSpace(d.Bitrate); bitrate != "" {
+		parts = append(parts, "-b"+bitrate)
+	}
+	if d.StayAwake {
+		parts = append(parts, "--stay-awake")
+	}
+	if d.NoSystemDecorations {
+		parts = append(parts, "--no-vd-system-decorations")
+	}
+
+	pkg := strings.TrimSpace(app.Package)
+	parts = append(parts, "--start-app="+pkg)
+	parts = append(parts, "--vd-name="+SanitizeAsciiName(pkg))
+
+	if app.NoAudio || forceNoAudio {
+		parts = append(parts, "--no-audio")
+	}
+
+	title := strings.TrimSpace(app.Name)
+	if title == "" {
+		title = pkg
+	}
+	title = strings.ReplaceAll(title, `"`, `'`)
+	parts = append(parts, "--window-title="+title)
+
+	if extra := SplitArgs(app.ExtraArgs); len(extra) > 0 {
+		parts = append(parts, extra...)
+	}
+	return parts
+}
+
+// BuildMirrorArgs constructs argv for mirroring the phone's main screen.
+func BuildMirrorArgs(d config.DefaultsConfig) []string {
+	var parts []string
+	if bitrate := strings.TrimSpace(d.Bitrate); bitrate != "" {
+		parts = append(parts, "-b"+bitrate)
+	}
+	if d.StayAwake {
+		parts = append(parts, "--stay-awake")
+	}
+	parts = append(parts, "--window-title=手机主屏")
+	return parts
+}
+
+// SanitizeAsciiName keeps only [A-Za-z0-9._-] for virtual display naming.
+func SanitizeAsciiName(raw string) string {
+	if raw == "" {
+		return "scrcpy"
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			sb.WriteByte(c)
+		}
+	}
+	if sb.Len() == 0 {
+		return "scrcpy"
+	}
+	return sb.String()
+}
+
+// IsPortraitDisplay reports whether a display spec `WxH[/DPI]` has width < height.
+func IsPortraitDisplay(disp string) bool {
+	s := strings.TrimSpace(disp)
+	if s == "" {
+		return false
+	}
+	if slash := strings.IndexByte(s, '/'); slash >= 0 {
+		s = s[:slash]
+	}
+	xIdx := strings.IndexAny(s, "xX")
+	if xIdx <= 0 {
+		return false
+	}
+	w, errW := strconv.Atoi(s[:xIdx])
+	h, errH := strconv.Atoi(s[xIdx+1:])
+	return errW == nil && errH == nil && w > 0 && h > 0 && w < h
+}
+
+type rollingTailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (r *rollingTailBuffer) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buf = append(r.buf, p...)
+	if len(r.buf) > r.max {
+		r.buf = append([]byte(nil), r.buf[len(r.buf)-r.max:]...)
+	}
+	return len(p), nil
+}
+
+func (r *rollingTailBuffer) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.TrimSpace(string(r.buf))
+}
+
+// LaunchScrcpy spawns scrcpy detached and reports exit code 1 failures asynchronously via onError.
+func LaunchScrcpy(p *paths.Paths, args []string, label string, onError func(string)) {
+	scrcpyExe := runtime.ScrcpyExe(p)
+	if _, err := os.Stat(scrcpyExe); err != nil {
+		if onError != nil {
+			onError("未找到 scrcpy.exe：\n" + scrcpyExe)
+		}
+		return
+	}
+
+	cmd := exec.Command(scrcpyExe, args...)
+	cmd.Dir = filepath.Dir(scrcpyExe)
+	hideWindow(cmd)
+
+	logBuf := &rollingTailBuffer{max: maxLogChars}
+	cmd.Stdout = logBuf
+	cmd.Stderr = logBuf
+
+	if err := cmd.Start(); err != nil {
+		if onError != nil {
+			onError("启动失败：" + err.Error())
+		}
+		return
+	}
+
+	go func() {
+		waitErr := cmd.Wait()
+		if waitErr == nil {
+			return
+		}
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
+			text := logBuf.String()
+			if text == "" {
+				text = label + " 启动失败（退出码 1）。"
+			}
+			if onError != nil {
+				onError(text)
+			}
+		}
+	}()
+}
+
+// RunCommandCapture runs an executable with hidden console window, timeout, and captured output.
+func RunCommandCapture(ctx context.Context, exePath string, args []string, workingDir string, timeout time.Duration) CommandResult {
+	if _, err := os.Stat(exePath); err != nil {
+		return CommandResult{
+			ExitCode: -1,
+			Output:   "未找到程序：" + exePath,
+		}
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, exePath, args...)
+	cmd.Dir = workingDir
+	hideWindow(cmd)
+
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+
+	err := cmd.Run()
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return CommandResult{
+			ExitCode: -1,
+			Output:   out.String(),
+			TimedOut: true,
+		}
+	}
+
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			code = -1
+			if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+				out.WriteByte('\n')
+			}
+			out.WriteString(err.Error())
+		}
+	}
+	return CommandResult{
+		ExitCode: code,
+		Output:   out.String(),
+	}
+}
+
+// QueryDeviceStatus runs `adb devices -l` and interprets USB/wireless connection state.
+func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
+	adbExe := runtime.AdbExe(p)
+	if _, err := os.Stat(adbExe); err != nil {
+		return DeviceStatus{State: StateDisconnected, Text: "未找到 adb.exe"}
+	}
+
+	res := RunCommandCapture(ctx, adbExe, []string{"devices", "-l"}, filepath.Dir(adbExe), 4500*time.Millisecond)
+	if res.TimedOut {
+		return DeviceStatus{State: StateDisconnected, Text: "ADB 检测超时"}
+	}
+	return ParseDeviceStatusOutput(res.Output)
+}
+
+// ParseDeviceStatusOutput parses `adb devices -l` stdout into DeviceStatus.
+func ParseDeviceStatusOutput(output string) DeviceStatus {
+	var connectedLabels []string
+	hasUnauthorized := false
+	hasOffline := false
+
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" ||
+			strings.HasPrefix(strings.ToLower(line), "list of devices") ||
+			strings.HasPrefix(line, "* ") {
+			continue
+		}
+
+		tokens := strings.Fields(line)
+		if len(tokens) < 2 {
+			continue
+		}
+
+		serial := tokens[0]
+		state := tokens[1]
+
+		switch {
+		case strings.EqualFold(state, "device"):
+			model := extractTokenValue(tokens, "model:")
+			if model == "" {
+				if len(serial) > 18 {
+					model = serial[:15] + "..."
+				} else {
+					model = serial
+				}
+			}
+			isTCP := strings.Contains(strings.ToLower(serial), "._adb-tls-connect.") || strings.Contains(serial, ":")
+			suffix := " · USB"
+			if isTCP {
+				suffix = " · 无线"
+			}
+			connectedLabels = append(connectedLabels, model+suffix)
+		case strings.EqualFold(state, "unauthorized"):
+			hasUnauthorized = true
+		case strings.EqualFold(state, "offline"):
+			hasOffline = true
+		}
+	}
+
+	switch {
+	case len(connectedLabels) == 1:
+		return DeviceStatus{State: StateConnected, Text: connectedLabels[0]}
+	case len(connectedLabels) > 1:
+		return DeviceStatus{State: StateConnected, Text: fmt.Sprintf("已连接 %d 台设备", len(connectedLabels))}
+	case hasUnauthorized:
+		return DeviceStatus{State: StateUnauthorized, Text: "设备未授权（请在手机点允许）"}
+	case hasOffline:
+		return DeviceStatus{State: StateDisconnected, Text: "设备离线（请重新连接）"}
+	default:
+		return DeviceStatus{State: StateDisconnected, Text: "未检测到设备"}
+	}
+}
+
+func extractTokenValue(tokens []string, prefix string) string {
+	for i := 2; i < len(tokens); i++ {
+		if strings.HasPrefix(tokens[i], prefix) {
+			return strings.TrimSpace(strings.ReplaceAll(tokens[i][len(prefix):], "_", " "))
+		}
+	}
+	return ""
+}
+
+// FetchInstalledApps invokes `scrcpy --list-apps` and returns sorted user+system apps.
+func FetchInstalledApps(ctx context.Context, p *paths.Paths) ([]DeviceAppItem, error) {
+	scrcpyExe := runtime.ScrcpyExe(p)
+	res := RunCommandCapture(ctx, scrcpyExe, []string{"--list-apps"}, filepath.Dir(scrcpyExe), 25*time.Second)
+	items := ParseInstalledAppsOutput(res.Output)
+	if len(items) == 0 {
+		if res.TimedOut {
+			return nil, errors.New("读取手机应用超时。")
+		}
+		trimmed := strings.TrimSpace(res.Output)
+		if trimmed != "" {
+			return nil, errors.New(trimmed)
+		}
+		return nil, errors.New("未能获取应用列表，请确认手机已连接并开启 USB 调试。")
+	}
+	return items, nil
+}
+
+// ParseInstalledAppsOutput parses `scrcpy --list-apps` output and sorts user apps before system apps.
+func ParseInstalledAppsOutput(output string) []DeviceAppItem {
+	var items []DeviceAppItem
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, raw := range lines {
+		var isSystem bool
+		switch {
+		case strings.HasPrefix(raw, " * "):
+			isSystem = true
+		case strings.HasPrefix(raw, " - "):
+			isSystem = false
+		default:
+			continue
+		}
+
+		body := strings.TrimRightFunc(raw[3:], unicode.IsSpace)
+		splitIdx := strings.LastIndexAny(body, " \t")
+		if splitIdx <= 0 {
+			continue
+		}
+
+		appName := strings.TrimSpace(body[:splitIdx])
+		pkg := strings.TrimSpace(body[splitIdx+1:])
+		if pkg == "" || strings.Contains(pkg, " ") {
+			continue
+		}
+		if appName == "" {
+			appName = pkg
+		}
+		items = append(items, DeviceAppItem{
+			Name:     appName,
+			Package:  pkg,
+			IsSystem: isSystem,
+		})
+	}
+
+	slices.SortFunc(items, func(a, b DeviceAppItem) int {
+		if a.IsSystem != b.IsSystem {
+			if !a.IsSystem {
+				return -1
+			}
+			return 1
+		}
+		la := strings.ToLower(a.Name)
+		lb := strings.ToLower(b.Name)
+		if la < lb {
+			return -1
+		}
+		if la > lb {
+			return 1
+		}
+		return strings.Compare(a.Package, b.Package)
+	})
+	return items
+}

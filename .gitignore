@@ -1,0 +1,15 @@
+# Compiled launcher output & packaging
+/ScrcpyApps.exe
+/build/
+/.mygo/
+
+# Personal state (app list, settings, extracted/custom icons)
+/data/
+
+# Upstream scrcpy win64 runtimes
+/runtime/
+
+# Temporary build & log artifacts
+/android/_dex_tmp/
+*.log
+*.tmp

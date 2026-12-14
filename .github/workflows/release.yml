@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go tool mygo vet ./...
+
+      - name: Test
+        run: go test -v -count=1 ./...
+
+      - name: Build release binary
+        run: go tool mygo build -skip-installer -version "$env:GITHUB_REF_NAME"
+
+      - name: Package artifacts and SHA256SUMS
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "GITHUB_REF_NAME is empty"
+          }
+          $builtExe = "build/windows-amd64/ScrcpyApps.exe"
+          if (-not (Test-Path $builtExe)) {
+            throw "Missing built binary: $builtExe"
+          }
+
+          Remove-Item -Recurse -Force dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path dist/stage | Out-Null
+
+          Copy-Item $builtExe dist/ScrcpyApps.exe
+          Copy-Item $builtExe dist/stage/ScrcpyApps.exe
+          Copy-Item README.md dist/stage/README.md
+          Copy-Item LICENSE dist/stage/LICENSE
+
+          $zipName = "ScrcpyApps-win64-$tag.zip"
+          $zipPath = "dist/$zipName"
+          Compress-Archive -Path dist/stage/* -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force dist/stage
+
+          $exeHash = (Get-FileHash -Path dist/ScrcpyApps.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = "$exeHash  ScrcpyApps.exe`n$zipHash  $zipName`n"
+          $sumsPath = Join-Path (Resolve-Path dist) "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, $sums, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release create "$tag" `
+            "dist/ScrcpyApps.exe" `
+            "dist/ScrcpyApps-win64-$tag.zip" `
+            "dist/SHA256SUMS.txt" `
+            --title "$tag" `
+            --generate-notes

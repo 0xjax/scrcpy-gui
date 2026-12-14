@@ -1,0 +1,14 @@
+{
+  "name": "ScrcpyApps",
+  "slug": "scrcpy-apps",
+  "identifier": "dev.scrcpy.gui",
+  "version": "1.0.0",
+  "icon": "resources/icon.png",
+  "out": "build",
+  "windows": {
+    "displayName": "Scrcpy 应用启动器"
+  },
+  "linux": {
+    "webview": false
+  }
+}
