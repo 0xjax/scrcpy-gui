@@ -152,6 +152,168 @@ func TestParseDeviceStatusOutput(t *testing.T) {
 	}
 }
 
+func TestDeduplicateDeviceStatusAndEndpointMatching(t *testing.T) {
+	// 1. Exact duplicate wireless transports (IP:port + native mDNS TLS for same phone)
+	dupOut := "List of devices attached\n" +
+		"192.168.15.234:42521\tdevice product:PD2507 model:V2507A device:PD2507 transport_id:22\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp\tdevice product:PD2507 model:V2507A device:PD2507 transport_id:21\n"
+	services := ParseMDNSServicesOutput("List of discovered mdns services\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG\t_adb-tls-connect._tcp\t192.168.15.234:42521\n")
+
+	dedup := DeduplicateDeviceStatus(ParseDeviceStatusOutput(dupOut), services)
+	if dedup.State != StateConnected || len(dedup.Devices) != 1 {
+		t.Fatalf("expected duplicate wireless transports collapsed to 1 device, got %+v", dedup)
+	}
+	if dedup.Devices[0].Serial != "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp" {
+		t.Fatalf("expected native mDNS transport preserved, got %q", dedup.Devices[0].Serial)
+	}
+	if dedup.Devices[0].Address != "192.168.15.234:42521" {
+		t.Fatalf("expected mDNS Address populated, got %q", dedup.Devices[0].Address)
+	}
+	if dedup.Text != "V2507A · 无线" || dedup.SelectedSerial != dedup.Devices[0].Serial {
+		t.Fatalf("unexpected dedup header/selection: %+v", dedup)
+	}
+
+	// 2. Trailing dot normalization in both mDNS type and device serial
+	dotOut := "List of devices attached\n" +
+		"192.168.15.234:42521\tdevice product:PD2507 model:V2507A device:PD2507\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp.\tdevice product:PD2507 model:V2507A device:PD2507\n"
+	dotServices := ParseMDNSServicesOutput("List of discovered mdns services\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG\t_adb-tls-connect._tcp.\t192.168.15.234:42521\n")
+	dotDedup := DeduplicateDeviceStatus(ParseDeviceStatusOutput(dotOut), dotServices)
+	if len(dotDedup.Devices) != 1 || dotDedup.Devices[0].Address != "192.168.15.234:42521" {
+		t.Fatalf("expected trailing-dot mDNS dedup to collapse to 1 device, got %+v", dotDedup)
+	}
+
+	// 3. Same phone over USB + mDNS wireless keeps both channels
+	usbAndWirelessOut := "List of devices attached\n" +
+		"10AF9P0L2C0057C\tdevice product:PD2507 model:V2507A device:PD2507\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp\tdevice product:PD2507 model:V2507A device:PD2507\n"
+	usbWirelessSt := DeduplicateDeviceStatus(ParseDeviceStatusOutput(usbAndWirelessOut), services)
+	if len(usbWirelessSt.Devices) != 2 || usbWirelessSt.Text != "已连接 2 台设备" {
+		t.Fatalf("expected USB + wireless to remain 2 transports, got %+v", usbWirelessSt)
+	}
+	if usbWirelessSt.Devices[1].Address != "192.168.15.234:42521" {
+		t.Fatalf("expected mDNS Address populated alongside USB, got %+v", usbWirelessSt.Devices[1])
+	}
+
+	// 4. Two genuinely distinct wireless phones with identical model remain 2 devices
+	twoPhonesOut := "List of devices attached\n" +
+		"192.168.15.100:5555\tdevice product:PD2507 model:V2507A device:PD2507\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp\tdevice product:PD2507 model:V2507A device:PD2507\n"
+	twoPhonesSt := DeduplicateDeviceStatus(ParseDeviceStatusOutput(twoPhonesOut), services)
+	if len(twoPhonesSt.Devices) != 2 || twoPhonesSt.Text != "已连接 2 台设备" {
+		t.Fatalf("expected 2 distinct phones to remain 2 devices, got %+v", twoPhonesSt)
+	}
+
+	// 5. FindOnlineSerialForEndpoint prefers mDNS serial, falls back to IP:port, misses mismatched port
+	bothDevices := ParseDeviceStatusOutput(dupOut).Devices
+	if got := FindOnlineSerialForEndpoint(bothDevices, services, "192.168.15.234:42521"); got != "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp" {
+		t.Fatalf("expected mDNS serial preferred, got %q", got)
+	}
+	ipOnlyDevices := []ConnectedDevice{{Serial: "192.168.15.234:42521", IsWireless: true}}
+	if got := FindOnlineSerialForEndpoint(ipOnlyDevices, nil, "192.168.15.234:42521"); got != "192.168.15.234:42521" {
+		t.Fatalf("expected ip:port fallback serial, got %q", got)
+	}
+	if got := FindOnlineSerialForEndpoint(bothDevices, services, "192.168.15.234:5555"); got != "" {
+		t.Fatalf("expected empty serial on port mismatch, got %q", got)
+	}
+
+	// 6. IsMDNSServiceConnected matches by mDNS serial, Address, or ip:port serial
+	svcConnected := MDNSService{Name: "adb-10AF9P0L2C0057C-vKLRMG", Type: "_adb-tls-connect._tcp.", Address: "192.168.15.234:42521"}
+	svcOther := MDNSService{Name: "adb-OTHER002-abc123", Type: "_adb-tls-connect._tcp", Address: "192.168.15.200:41111"}
+	if !IsMDNSServiceConnected(dedup.Devices, svcConnected) {
+		t.Fatal("expected mDNS service connected via mDNS serial / Address")
+	}
+	if !IsMDNSServiceConnected(ipOnlyDevices, svcConnected) {
+		t.Fatal("expected mDNS service connected via ip:port serial")
+	}
+	if !IsMDNSServiceConnected([]ConnectedDevice{{Serial: "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp", IsWireless: true}}, svcConnected) {
+		t.Fatal("expected mDNS service connected by canonical mDNS serial without Address")
+	}
+	if IsMDNSServiceConnected(dedup.Devices, svcOther) {
+		t.Fatal("did not expect unconnected mDNS service to match")
+	}
+
+	// 7. FormatDeviceSubtitle formatting cases
+	if got := FormatDeviceSubtitle(ConnectedDevice{Serial: "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp", Address: "192.168.15.234:42521"}); got != "192.168.15.234:42521" {
+		t.Fatalf("expected Address subtitle, got %q", got)
+	}
+	if got := FormatDeviceSubtitle(ConnectedDevice{Serial: "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp"}); got != "mDNS · 10AF9P0L2C0057C" {
+		t.Fatalf("expected short mDNS subtitle, got %q", got)
+	}
+	if got := FormatDeviceSubtitle(ConnectedDevice{Serial: "192.168.15.100:5555"}); got != "192.168.15.100:5555" {
+		t.Fatalf("expected ip:port subtitle, got %q", got)
+	}
+	if got := FormatDeviceSubtitle(ConnectedDevice{Serial: "USB0001"}); got != "USB0001" {
+		t.Fatalf("expected USB serial subtitle, got %q", got)
+	}
+}
+
+func TestDeduplicateWirelessByHardwareSerial(t *testing.T) {
+	// 1. Empty mDNS services + duplicate wireless transports sharing ro.serialno prefers native mDNS
+	dupOut := "List of devices attached\n" +
+		"192.168.15.234:42521\tdevice product:PD2507 model:V2507A device:PD2507 transport_id:22\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp\tdevice product:PD2507 model:V2507A device:PD2507 transport_id:21\n"
+	hwSame := map[string]string{
+		"192.168.15.234:42521":                             "10AF9P0L2C0057C",
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp": "10AF9P0L2C0057C",
+	}
+	dedup := DeduplicateWirelessByHardwareSerial(ParseDeviceStatusOutput(dupOut), hwSame)
+	if dedup.State != StateConnected || len(dedup.Devices) != 1 {
+		t.Fatalf("expected hardware-serial fallback to collapse to 1 device, got %+v", dedup)
+	}
+	if dedup.Devices[0].Serial != "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp" {
+		t.Fatalf("expected native mDNS serial preserved, got %q", dedup.Devices[0].Serial)
+	}
+	if dedup.Text != "V2507A · 无线" || dedup.SelectedSerial != dedup.Devices[0].Serial {
+		t.Fatalf("unexpected dedup status after hardware-serial fallback: %+v", dedup)
+	}
+
+	// 2. Two ip:port wireless endpoints on the same phone preserve current SelectedSerial
+	twoPorts := ParseDeviceStatusOutput("List of devices attached\n" +
+		"192.168.15.234:5555\tdevice product:PD2507 model:V2507A device:PD2507\n" +
+		"192.168.15.234:42521\tdevice product:PD2507 model:V2507A device:PD2507\n")
+	twoPorts.SelectedSerial = "192.168.15.234:42521"
+	twoPortsDedup := DeduplicateWirelessByHardwareSerial(twoPorts, map[string]string{
+		"192.168.15.234:5555":  "10AF9P0L2C0057C",
+		"192.168.15.234:42521": "10AF9P0L2C0057C",
+	})
+	if len(twoPortsDedup.Devices) != 1 || twoPortsDedup.SelectedSerial != "192.168.15.234:42521" {
+		t.Fatalf("expected SelectedSerial :42521 preserved when deduping ip:port transports, got %+v", twoPortsDedup)
+	}
+
+	// 3. Same phone connected via USB + wireless keeps both transports
+	usbAndWireless := ParseDeviceStatusOutput("List of devices attached\n" +
+		"10AF9P0L2C0057C\tdevice product:PD2507 model:V2507A device:PD2507\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp\tdevice product:PD2507 model:V2507A device:PD2507\n")
+	usbAndWirelessDedup := DeduplicateWirelessByHardwareSerial(usbAndWireless, map[string]string{
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp": "10AF9P0L2C0057C",
+	})
+	if len(usbAndWirelessDedup.Devices) != 2 || usbAndWirelessDedup.Text != "已连接 2 台设备" {
+		t.Fatalf("expected USB + wireless to remain 2 transports, got %+v", usbAndWirelessDedup)
+	}
+
+	// 4. Distinct hardware serials or unknown/empty values are never merged
+	distinctPhones := ParseDeviceStatusOutput("List of devices attached\n" +
+		"192.168.15.100:5555\tdevice product:PD2507 model:V2507A device:PD2507\n" +
+		"192.168.15.234:42521\tdevice product:PD2507 model:V2507A device:PD2507\n")
+	distinctRes := DeduplicateWirelessByHardwareSerial(distinctPhones, map[string]string{
+		"192.168.15.100:5555":  "SERIAL_A",
+		"192.168.15.234:42521": "SERIAL_B",
+	})
+	if len(distinctRes.Devices) != 2 {
+		t.Fatalf("expected distinct hardware serials preserved, got %+v", distinctRes)
+	}
+	unknownRes := DeduplicateWirelessByHardwareSerial(distinctPhones, map[string]string{
+		"192.168.15.100:5555":  "unknown",
+		"192.168.15.234:42521": "unknown",
+	})
+	if len(unknownRes.Devices) != 2 {
+		t.Fatalf("expected unknown hardware serials preserved, got %+v", unknownRes)
+	}
+}
+
 func TestWirelessParsersAndValidation(t *testing.T) {
 	mdnsRaw := "List of discovered mdns services\n" +
 		"adb-DEMO0001-pair\t_adb-tls-pairing._tcp\t192.168.1.50:39999\n" +

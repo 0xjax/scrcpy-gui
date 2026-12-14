@@ -144,7 +144,7 @@ func Run() int {
 		for _, a := range cfg.Apps {
 			pkgs = append(pkgs, a.Package)
 		}
-		fetched, iconErr := scrcpy.FetchAppIcons(context.Background(), p, pkgs)
+		fetched, iconErr := scrcpy.FetchAppIconsForDevice(context.Background(), p, dev.SelectedSerial, pkgs)
 		iconErrText := "none"
 		if iconErr != nil {
 			iconErrText = iconErr.Error()

@@ -618,14 +618,20 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 					ui.Show(func() bool { return len(devicesMemo.Get()) > 1 }, func() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Padding(8), s.Radius(10), s.Background(surfaceSubtle), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
 							ui.Text("已连接设备（点击切换）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-							ui.For(devicesMemo, func(d scrcpy.ConnectedDevice) string { return d.Serial }, func(d scrcpy.ConnectedDevice) {
+							ui.For(devicesMemo, func(d scrcpy.ConnectedDevice) string { return d.Serial + "|" + d.Address }, func(d scrcpy.ConnectedDevice) {
 								serial := d.Serial
+								subtitle := scrcpy.FormatDeviceSubtitle(d)
+								tooltip := d.Label
+								if serial != "" {
+									tooltip = d.Label + "\n" + serial
+								}
 								devIcon := icoUsb
 								if d.IsWireless {
 									devIcon = icoWifi
 								}
 								ui.ButtonBase().
 									Label(d.Label).
+									Tooltip(tooltip).
 									Style(
 										s.Direction(s.Horizontal),
 										s.Width(s.Fill),
@@ -648,7 +654,10 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 									}).
 									Children(func() {
 										ui.Icon(devIcon).Style(s.Width(13), s.Height(13), s.NoShrink(true))
-										ui.Text(d.Label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.Grow(1), s.SingleLine(true))
+										ui.Text(d.Label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+										if subtitle != "" {
+											ui.Text(subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.MaxWidth(145), s.SingleLine(true), s.NoShrink(true))
+										}
 										ui.Show(func() bool { return a.device.Get().SelectedSerial == serial }, func() {
 											ui.Icon(icoCheck).Style(s.Width(13), s.Height(13), s.NoShrink(true))
 										})

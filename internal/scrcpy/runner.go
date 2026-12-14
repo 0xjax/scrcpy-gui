@@ -428,7 +428,10 @@ func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 		return DeviceStatus{State: StateDisconnected, Text: "ADB 检测超时"}
 	}
 	st := ParseDeviceStatusOutput(res.Output)
-	if st.State == StateConnected || st.State == StateUnauthorized {
+	if st.State == StateConnected {
+		return deduplicateLiveDeviceStatus(ctx, p, st, nil)
+	}
+	if st.State == StateUnauthorized {
 		return st
 	}
 
@@ -438,7 +441,7 @@ func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 		allRefused := true
 		var liveCandidates []MDNSService
 		for i := 0; i < len(services) && i < 3; i++ {
-			if _, connErr := ConnectWireless(ctx, p, services[i].Address); connErr == nil {
+			if _, connErr := connectWirelessWithServices(ctx, p, services[i].Address, services); connErr == nil {
 				reconnected = true
 				break
 			} else if !errors.Is(connErr, ErrWirelessPortClosed) {
@@ -449,7 +452,7 @@ func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 		if reconnected {
 			res2 := RunCommandCapture(ctx, adbExe, []string{"devices", "-l"}, filepath.Dir(adbExe), 3*time.Second)
 			if !res2.TimedOut {
-				st2 := ParseDeviceStatusOutput(res2.Output)
+				st2 := deduplicateLiveDeviceStatus(ctx, p, ParseDeviceStatusOutput(res2.Output), services)
 				if st2.State == StateConnected {
 					st2.AutoConnected = true
 					st2.MDNSServices = services
@@ -505,7 +508,7 @@ func ParseDeviceStatusOutput(output string) DeviceStatus {
 					model = serial
 				}
 			}
-			isTCP := strings.Contains(strings.ToLower(serial), "._adb-tls-connect.") || strings.Contains(serial, ":")
+			isTCP := isMDNSSerial(serial) || strings.Contains(serial, ":")
 			suffix := " · USB"
 			if isTCP {
 				suffix = " · 无线"
@@ -546,6 +549,206 @@ func ParseDeviceStatusOutput(output string) DeviceStatus {
 	default:
 		return DeviceStatus{State: StateDisconnected, Text: "未检测到设备"}
 	}
+}
+
+// DeduplicateDeviceStatus collapses duplicate ip:port + mDNS wireless transports that target the same endpoint.
+func DeduplicateDeviceStatus(st DeviceStatus, services []MDNSService) DeviceStatus {
+	if st.State != StateConnected || len(st.Devices) == 0 || len(services) == 0 {
+		return st
+	}
+
+	mdnsByAddr := make(map[string][]string, len(services))
+	addrByMDNS := make(map[string]string, len(services))
+	for _, svc := range services {
+		addr := strings.TrimSpace(svc.Address)
+		addrKey := strings.ToLower(addr)
+		mdnsSerial := canonicalMDNSSerial(svc)
+		if addrKey == "" || mdnsSerial == "" {
+			continue
+		}
+		mdnsByAddr[addrKey] = append(mdnsByAddr[addrKey], mdnsSerial)
+		if _, exists := addrByMDNS[mdnsSerial]; !exists {
+			addrByMDNS[mdnsSerial] = addr
+		}
+	}
+
+	onlineNorm := make(map[string]struct{}, len(st.Devices))
+	for _, d := range st.Devices {
+		onlineNorm[normalizeADBSerial(d.Serial)] = struct{}{}
+	}
+
+	dedup := make([]ConnectedDevice, 0, len(st.Devices))
+	for _, d := range st.Devices {
+		norm := normalizeADBSerial(d.Serial)
+		if isMDNSSerial(d.Serial) {
+			if addr, ok := addrByMDNS[norm]; ok && d.Address == "" {
+				d.Address = addr
+			}
+			dedup = append(dedup, d)
+			continue
+		}
+		if d.IsWireless {
+			duplicate := false
+			for _, mdnsSerial := range mdnsByAddr[norm] {
+				if _, ok := onlineNorm[mdnsSerial]; ok {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
+				continue
+			}
+		}
+		dedup = append(dedup, d)
+	}
+	return finalizeDeviceStatus(st, dedup)
+}
+
+func finalizeDeviceStatus(st DeviceStatus, dedup []ConnectedDevice) DeviceStatus {
+	if len(dedup) == 0 {
+		return st
+	}
+
+	st.Devices = dedup
+	if len(dedup) == 1 {
+		st.Text = dedup[0].Label
+		st.SelectedSerial = dedup[0].Serial
+		return st
+	}
+
+	st.Text = fmt.Sprintf("已连接 %d 台设备", len(dedup))
+	selected := dedup[0].Serial
+	for _, d := range dedup {
+		if d.Serial == st.SelectedSerial {
+			selected = d.Serial
+			break
+		}
+	}
+	st.SelectedSerial = selected
+	return st
+}
+
+func countWirelessDevices(devices []ConnectedDevice) int {
+	n := 0
+	for _, d := range devices {
+		if d.IsWireless {
+			n++
+		}
+	}
+	return n
+}
+
+func sanitizeHardwareSerial(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.EqualFold(v, "unknown") || strings.IndexFunc(v, unicode.IsSpace) >= 0 {
+		return ""
+	}
+	return strings.ToLower(v)
+}
+
+func queryWirelessHardwareSerials(ctx context.Context, p *paths.Paths, devices []ConnectedDevice) map[string]string {
+	if countWirelessDevices(devices) < 2 {
+		return nil
+	}
+
+	out := make(map[string]string, len(devices))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	for _, d := range devices {
+		if !d.IsWireless {
+			continue
+		}
+		serial := d.Serial
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := runADBCommand(ctx, p, 2*time.Second, adbArgs(serial, "shell", "getprop", "ro.serialno")...)
+			if err != nil || res.ExitCode != 0 {
+				return
+			}
+			if hw := sanitizeHardwareSerial(res.Output); hw != "" {
+				mu.Lock()
+				out[serial] = hw
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+// DeduplicateWirelessByHardwareSerial collapses duplicate wireless transports sharing the same ro.serialno,
+// preserving USB transports and preferring native mDNS connections.
+func DeduplicateWirelessByHardwareSerial(st DeviceStatus, hwSerialByADB map[string]string) DeviceStatus {
+	if st.State != StateConnected || len(st.Devices) < 2 || len(hwSerialByADB) == 0 {
+		return st
+	}
+
+	lookupHW := func(serial string) string {
+		if v, ok := hwSerialByADB[serial]; ok {
+			return sanitizeHardwareSerial(v)
+		}
+		if v, ok := hwSerialByADB[normalizeADBSerial(serial)]; ok {
+			return sanitizeHardwareSerial(v)
+		}
+		return ""
+	}
+
+	bestIdxByHW := make(map[string]int, len(st.Devices))
+	for i, d := range st.Devices {
+		if !d.IsWireless {
+			continue
+		}
+		hw := lookupHW(d.Serial)
+		if hw == "" {
+			continue
+		}
+		prevIdx, seen := bestIdxByHW[hw]
+		if !seen {
+			bestIdxByHW[hw] = i
+			continue
+		}
+		prev := st.Devices[prevIdx]
+		prevMDNS := isMDNSSerial(prev.Serial)
+		curMDNS := isMDNSSerial(d.Serial)
+		if !prevMDNS && curMDNS {
+			bestIdxByHW[hw] = i
+		} else if prevMDNS == curMDNS && d.Serial == st.SelectedSerial {
+			bestIdxByHW[hw] = i
+		}
+	}
+
+	dedup := make([]ConnectedDevice, 0, len(st.Devices))
+	for i, d := range st.Devices {
+		if !d.IsWireless {
+			dedup = append(dedup, d)
+			continue
+		}
+		hw := lookupHW(d.Serial)
+		if hw == "" || bestIdxByHW[hw] == i {
+			dedup = append(dedup, d)
+		}
+	}
+	return finalizeDeviceStatus(st, dedup)
+}
+
+func deduplicateLiveDeviceStatus(ctx context.Context, p *paths.Paths, st DeviceStatus, knownServices []MDNSService) DeviceStatus {
+	if st.State != StateConnected || len(st.Devices) < 2 {
+		return st
+	}
+	if hasAnyMDNSDevice(st.Devices) {
+		services := knownServices
+		if len(services) == 0 {
+			services = QueryMDNSServices(ctx, p)
+		}
+		st = DeduplicateDeviceStatus(st, services)
+	}
+	if countWirelessDevices(st.Devices) >= 2 {
+		hwSerials := queryWirelessHardwareSerials(ctx, p, st.Devices)
+		st = DeduplicateWirelessByHardwareSerial(st, hwSerials)
+	}
+	return st
 }
 
 func extractTokenValue(tokens []string, prefix string) string {

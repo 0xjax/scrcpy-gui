@@ -361,6 +361,80 @@ func TestDeviceMenuAndQuickActions(t *testing.T) {
 	assertNoViewBugs(t, tt)
 }
 
+func TestMultiDeviceSubtitleAndConnectedMDNSState(t *testing.T) {
+	a, _ := newTestApp(t)
+	mockSt := scrcpy.DeviceStatus{
+		State: scrcpy.StateConnected,
+		Devices: []scrcpy.ConnectedDevice{
+			{
+				Serial:     "192.168.15.100:5555",
+				State:      "device",
+				Model:      "V2507A",
+				IsWireless: true,
+				Label:      "V2507A · 无线",
+			},
+			{
+				Serial:     "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp",
+				State:      "device",
+				Model:      "V2507A",
+				IsWireless: true,
+				Label:      "V2507A · 无线",
+				Address:    "192.168.15.234:42521",
+			},
+		},
+		SelectedSerial: "192.168.15.100:5555",
+		MDNSServices: []scrcpy.MDNSService{
+			{
+				Name:    "adb-10AF9P0L2C0057C-vKLRMG",
+				Type:    "_adb-tls-connect._tcp",
+				Address: "192.168.15.234:42521",
+			},
+			{
+				Name:    "adb-OTHER002-abc123",
+				Type:    "_adb-tls-connect._tcp",
+				Address: "192.168.15.200:41111",
+			},
+		},
+	}
+	a.mu.Lock()
+	resolved := a.resolveDeviceStatusLocked(mockSt)
+	a.mu.Unlock()
+	a.device.Set(resolved)
+
+	tt := ui.NewTester(a.View, 760, 560)
+	t.Cleanup(tt.Close)
+
+	// Open Device Control Center and verify secondary identifiers disambiguate identical model labels
+	if err := tt.Click("设备连接与快捷控制"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("192.168.15.100:5555") || !tt.HasText("192.168.15.234:42521") {
+		t.Fatalf("expected both device subtitles rendered, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("192.168.15.234:42521"); err != nil {
+		t.Fatalf("failed to click second device by subtitle: %v", err)
+	}
+	if got := a.SelectedSerial(); got != "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp" {
+		t.Fatalf("expected SelectedSerial switched to mDNS transport, got %q", got)
+	}
+
+	// Open Wireless Dialog and verify connected vs unconnected mDNS button state
+	if err := tt.Click("无线连接"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("无线连接与配对") {
+		t.Fatalf("expected wireless dialog open, texts=%q", tt.Texts())
+	}
+	if !tt.HasExactText("已连接") || !tt.HasExactText("连接") {
+		t.Fatalf("expected both connected and connectable mDNS actions, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatal(err)
+	}
+
+	assertNoViewBugs(t, tt)
+}
+
 func TestMirrorSplitMenuAndCardScreenOffLaunch(t *testing.T) {
 	a, _ := newTestApp(t)
 	tt := ui.NewTester(a.View, 760, 560)

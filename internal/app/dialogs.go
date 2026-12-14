@@ -1499,14 +1499,25 @@ func (a *App) renderWirelessDialog() {
 					}, func() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 							ui.For(mdnsList, func(svc scrcpy.MDNSService) string { return svc.Address }, func(svc scrcpy.MDNSService) {
-								addr := svc.Address
+								service := svc
+								addr := service.Address
+								isSvcConnected := func() bool {
+									return scrcpy.IsMDNSServiceConnected(a.device.Get().Devices, service)
+								}
 								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(6, 8), s.Radius(8), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
 									ui.Icon(icoWifi).Style(s.Width(14), s.Height(14), s.TextColor(accentSoftText), s.NoShrink(true))
 									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 										ui.Text(addr).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
-										ui.Text(svc.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+										ui.Text(service.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 									})
-									ui.PrimaryButton("连接").Style(smallBtnStyle).Disabled(busy).OnClick(func() {
+									ui.PrimaryButton(func() string {
+										if isSvcConnected() {
+											return "已连接"
+										}
+										return "连接"
+									}).Style(smallBtnStyle).Disabled(func() bool {
+										return busy.Get() || isSvcConnected()
+									}).OnClick(func() {
 										runConnect(addr)
 									})
 								})

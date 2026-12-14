@@ -22,6 +22,126 @@ type ConnectedDevice struct {
 	Model      string `json:"model"`
 	IsWireless bool   `json:"isWireless"`
 	Label      string `json:"label"`
+	Address    string `json:"address,omitempty"`
+}
+
+func normalizeADBSerial(serial string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(serial)), ".")
+}
+
+func isMDNSSerial(serial string) bool {
+	norm := normalizeADBSerial(serial)
+	return strings.HasSuffix(norm, "._adb-tls-connect._tcp") || strings.HasSuffix(norm, "._adb._tcp")
+}
+
+func canonicalMDNSSerial(svc MDNSService) string {
+	name := strings.ToLower(strings.TrimSpace(svc.Name))
+	svcType := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(svc.Type)), ".")
+	if name == "" || svcType == "" {
+		return ""
+	}
+	return name + "." + svcType
+}
+
+func hasAnyMDNSDevice(devices []ConnectedDevice) bool {
+	for _, d := range devices {
+		if isMDNSSerial(d.Serial) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractMDNSDeviceID(serial string) string {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(serial), ".")
+	lower := strings.ToLower(trimmed)
+	var prefix string
+	switch {
+	case strings.HasSuffix(lower, "._adb-tls-connect._tcp"):
+		prefix = trimmed[:len(trimmed)-len("._adb-tls-connect._tcp")]
+	case strings.HasSuffix(lower, "._adb._tcp"):
+		prefix = trimmed[:len(trimmed)-len("._adb._tcp")]
+	default:
+		prefix = trimmed
+	}
+	if len(prefix) > 4 && strings.EqualFold(prefix[:4], "adb-") {
+		rest := prefix[4:]
+		if lastDash := strings.LastIndexByte(rest, '-'); lastDash > 0 {
+			return rest[:lastDash]
+		}
+		return rest
+	}
+	return prefix
+}
+
+// FormatDeviceSubtitle returns a concise secondary identifier (LAN endpoint, short mDNS ID, or serial) for multi-device lists.
+func FormatDeviceSubtitle(d ConnectedDevice) string {
+	if addr := strings.TrimSpace(d.Address); addr != "" {
+		return addr
+	}
+	serial := strings.TrimSpace(d.Serial)
+	if serial == "" {
+		return ""
+	}
+	if isMDNSSerial(serial) {
+		if core := extractMDNSDeviceID(serial); core != "" {
+			return "mDNS · " + core
+		}
+		return "mDNS"
+	}
+	return serial
+}
+
+// IsMDNSServiceConnected reports whether an mDNS wireless service is already represented among online ADB devices.
+func IsMDNSServiceConnected(devices []ConnectedDevice, svc MDNSService) bool {
+	wantMDNS := canonicalMDNSSerial(svc)
+	wantAddr := strings.ToLower(strings.TrimSpace(svc.Address))
+	if wantMDNS == "" && wantAddr == "" {
+		return false
+	}
+	for _, d := range devices {
+		serialNorm := normalizeADBSerial(d.Serial)
+		if wantMDNS != "" && serialNorm == wantMDNS {
+			return true
+		}
+		if wantAddr != "" && (serialNorm == wantAddr || strings.ToLower(strings.TrimSpace(d.Address)) == wantAddr) {
+			return true
+		}
+	}
+	return false
+}
+
+// FindOnlineSerialForEndpoint finds an already-online ADB serial matching targetAddr, preferring native mDNS transports.
+func FindOnlineSerialForEndpoint(devices []ConnectedDevice, services []MDNSService, targetAddr string) string {
+	wantAddr := strings.ToLower(strings.TrimSpace(targetAddr))
+	if wantAddr == "" || len(devices) == 0 {
+		return ""
+	}
+	for _, svc := range services {
+		if strings.ToLower(strings.TrimSpace(svc.Address)) != wantAddr {
+			continue
+		}
+		wantMDNS := canonicalMDNSSerial(svc)
+		if wantMDNS == "" {
+			continue
+		}
+		for _, d := range devices {
+			if normalizeADBSerial(d.Serial) == wantMDNS {
+				return d.Serial
+			}
+		}
+	}
+	for _, d := range devices {
+		if isMDNSSerial(d.Serial) && strings.ToLower(strings.TrimSpace(d.Address)) == wantAddr {
+			return d.Serial
+		}
+	}
+	for _, d := range devices {
+		if normalizeADBSerial(d.Serial) == wantAddr {
+			return d.Serial
+		}
+	}
+	return ""
 }
 
 // MDNSService describes an ADB mDNS service advertised on the local network.
@@ -289,10 +409,29 @@ func CheckDeviceAlive(ctx context.Context, p *paths.Paths, serial string) bool {
 
 // ConnectWireless connects to a wireless ADB endpoint (`ip:port`, defaulting to 5555).
 func ConnectWireless(ctx context.Context, p *paths.Paths, rawAddr string) (string, error) {
+	return connectWirelessWithServices(ctx, p, rawAddr, nil)
+}
+
+func connectWirelessWithServices(ctx context.Context, p *paths.Paths, rawAddr string, knownServices []MDNSService) (string, error) {
 	addr, err := NormalizeWirelessAddr(rawAddr, "5555")
 	if err != nil {
 		return "", err
 	}
+
+	// Avoid creating a duplicate ip:port transport when an mDNS or direct channel for this endpoint is already online.
+	if devRes, devErr := runADBCommand(ctx, p, 2500*time.Millisecond, "devices", "-l"); devErr == nil && devRes.ExitCode == 0 {
+		st := ParseDeviceStatusOutput(devRes.Output)
+		if st.State == StateConnected {
+			services := knownServices
+			if len(services) == 0 && hasAnyMDNSDevice(st.Devices) {
+				services = QueryMDNSServices(ctx, p)
+			}
+			if existing := FindOnlineSerialForEndpoint(st.Devices, services, addr); existing != "" && CheckDeviceAlive(ctx, p, existing) {
+				return addr, nil
+			}
+		}
+	}
+
 	res, err := runADBCommand(ctx, p, 6*time.Second, "connect", addr)
 	if err != nil {
 		return addr, err
@@ -335,7 +474,7 @@ func PairWireless(ctx context.Context, p *paths.Paths, rawAddr, code string) (st
 
 	services := QueryMDNSServices(ctx, p)
 	for i := 0; i < len(services) && i < 3; i++ {
-		if connectedAddr, connErr := ConnectWireless(ctx, p, services[i].Address); connErr == nil {
+		if connectedAddr, connErr := connectWirelessWithServices(ctx, p, services[i].Address, services); connErr == nil {
 			return connectedAddr, "已配对并连接：" + connectedAddr, nil
 		}
 	}
