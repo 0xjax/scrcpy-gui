@@ -8,6 +8,9 @@ Minimal portable Windows desktop companion launcher for [Genymobile/scrcpy](http
 
 - Native GPU UI (`mygo/ui` + `mygo/style`): fast startup, low resident memory, Windows Light/Dark theme sync with brand accent
 - Per-app independent resizable virtual display windows (`--new-display` + `-x` flex display, auto-clamped to physical monitor work-area bounds on startup to prevent unscaled clipping)
+- Screen-off & wireless workflow options (`--keep-active` default-on to prevent sleep/lock over Wi-Fi, optional `--turn-screen-off` / `--power-off-on-close`, plus per-app/mirror screen-off launch)
+- Multi-device `-s` switching, automatic `adb mdns` discovery/reconnect, wireless pairing & USB-to-TCP/IP (`5555`) dialog, and lightweight wireless heartbeat
+- Quick desktop-to-phone controls: 1-click main-screen notification & quick-settings expansion, Do Not Disturb toggle, volume/mute, media play/pause, and idempotent sleep
 - Automatic real Android app icon extraction via embedded `app_process` helper (no APK install, no root), plus drag-and-drop OS file icon replacement
 - Built-in upstream `scrcpy` (`win64`) release manager: check GitHub releases, download with streaming progress + SHA-256 verification, switch/rollback across `runtime/<tag>/`, and delete old versions
 - Close-to-tray resident mode with native quick-launch tray menu and configurable post-launch behavior (`keep` / `minimize` / `exit`)
@@ -17,6 +20,7 @@ Minimal portable Windows desktop companion launcher for [Genymobile/scrcpy](http
 1. Download the portable `ScrcpyApps-win64-<version>.zip` from [GitHub Releases](https://github.com/0xjax/scrcpy-gui/releases) and extract `ScrcpyApps.exe` into an empty folder (or build from source below).
 2. Run `ScrcpyApps.exe`. On first launch without a local runtime, click **`安装 scrcpy`** in the bottom-right corner to download and verify an official `scrcpy-win64` release into `runtime/`.
 3. Connect your Android device with USB or wireless ADB debugging enabled, then click **`+ 添加`** to browse installed apps and create virtual-display app cards.
+4. Optional (Windows Search): open **`设置`** → click **`添加到开始菜单`** (or build with `scripts\build.bat --shortcut`) so `ScrcpyApps` appears in Windows Search while keeping portable files in place.
 
 All launcher state (`data/apps.json`, `data/icons/`) and downloaded runtimes (`runtime/`) stay self-contained alongside `ScrcpyApps.exe`.
 
@@ -53,7 +57,7 @@ Production build & full checks:
 ```cmd
 go tool mygo vet ./...
 go test -v -count=1 ./...
-scripts\build.bat
+scripts\build.bat --shortcut
 ScrcpyApps.exe --self-test
 ```
 

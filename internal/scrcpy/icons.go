@@ -170,6 +170,11 @@ func extractIconDexToTemp() (string, error) {
 
 // FetchAppIcons extracts 192x192 PNG icons from the connected Android phone via embedded icon-helper.dex.
 func FetchAppIcons(ctx context.Context, p *paths.Paths, packages []string) (int, error) {
+	return FetchAppIconsForDevice(ctx, p, "", packages)
+}
+
+// FetchAppIconsForDevice extracts 192x192 PNG icons from the selected ADB device via embedded icon-helper.dex.
+func FetchAppIconsForDevice(ctx context.Context, p *paths.Paths, serial string, packages []string) (int, error) {
 	adbExe := runtime.AdbExe(p)
 	if _, err := os.Stat(adbExe); err != nil {
 		return 0, errors.New("未找到 adb.exe")
@@ -202,7 +207,7 @@ func FetchAppIcons(ctx context.Context, p *paths.Paths, packages []string) (int,
 	defer iconDexMu.Unlock()
 
 	scrcpyDir := filepath.Dir(adbExe)
-	pushRes := RunCommandCapture(ctx, adbExe, []string{"push", tempDex, remoteIconDexPath}, scrcpyDir, 8*time.Second)
+	pushRes := RunCommandCapture(ctx, adbExe, adbArgs(serial, "push", tempDex, remoteIconDexPath), scrcpyDir, 8*time.Second)
 	if pushRes.ExitCode != 0 {
 		msg := strings.TrimSpace(pushRes.Output)
 		if msg == "" {
@@ -214,7 +219,7 @@ func FetchAppIcons(ctx context.Context, p *paths.Paths, packages []string) (int,
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		_ = RunCommandCapture(cleanCtx, adbExe, []string{"shell", "rm", "-f", remoteIconDexPath}, scrcpyDir, 4*time.Second)
+		_ = RunCommandCapture(cleanCtx, adbExe, adbArgs(serial, "shell", "rm", "-f", remoteIconDexPath), scrcpyDir, 4*time.Second)
 	}()
 
 	if err := os.MkdirAll(p.IconsDir(), 0o755); err != nil {
@@ -234,7 +239,7 @@ func FetchAppIcons(ctx context.Context, p *paths.Paths, packages []string) (int,
 			strings.Join(chunk, " "),
 		)
 
-		runRes := RunCommandCapture(ctx, adbExe, []string{"shell", shellCmd}, scrcpyDir, 25*time.Second)
+		runRes := RunCommandCapture(ctx, adbExe, adbArgs(serial, "shell", shellCmd), scrcpyDir, 25*time.Second)
 		lines := strings.FieldsFunc(runRes.Output, func(r rune) bool { return r == '\r' || r == '\n' })
 		for _, rawLine := range lines {
 			line := strings.TrimSpace(rawLine)

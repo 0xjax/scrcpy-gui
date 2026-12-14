@@ -93,8 +93,28 @@ func Run() int {
 
 	wantPortrait := "--new-display=" + scrcpy.ClampDisplayForFlex("600x1000/160")
 	if !gotBounds ||
+		!strings.Contains(normalArgs, "--keep-active") ||
 		!strings.Contains(fsArgs, "--new-display=1920x1200/160") ||
 		!strings.Contains(portraitArgs, wantPortrait) {
+		failures++
+	}
+
+	screenOffDefaults := sampleDefaults
+	screenOffDefaults.TurnScreenOff = true
+	screenOffDefaults.PowerOffOnClose = true
+	screenOffArgs := scrcpy.BuildAppArgsWithOptions(screenOffDefaults, config.AppEntry{Name: "Test", Package: "com.example.test"}, scrcpy.LaunchOptions{
+		Serial: "DEMO0001",
+	})
+	screenOffStr := strings.Join(screenOffArgs, " ")
+	fmt.Println("ScreenOff args:", screenOffStr)
+	if !strings.Contains(screenOffStr, "-s DEMO0001") ||
+		!strings.Contains(screenOffStr, "--turn-screen-off") ||
+		!strings.Contains(screenOffStr, "--power-off-on-close") {
+		failures++
+	}
+	screenOffVerRes := scrcpy.RunCommandCapture(context.Background(), scrcpyExe, append(screenOffArgs, "--version"), scrcpyDir, 5*time.Second)
+	if screenOffVerRes.ExitCode != 0 {
+		fmt.Printf("ScreenOff flags version probe failed: exit=%d out=%s\n", screenOffVerRes.ExitCode, strings.TrimSpace(screenOffVerRes.Output))
 		failures++
 	}
 

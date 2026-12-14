@@ -1,6 +1,12 @@
 @echo off
 setlocal
 
+set "MAKE_SHORTCUT=0"
+for %%A in (%*) do (
+  if /I "%%~A"=="--shortcut" set "MAKE_SHORTCUT=1"
+  if /I "%%~A"=="-shortcut" set "MAKE_SHORTCUT=1"
+)
+
 for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 set "OUT=%ROOT%\ScrcpyApps.exe"
 set "DEX_JAVA=%ROOT%\android\IconHelper.java"
@@ -104,3 +110,7 @@ if errorlevel 1 (
 )
 
 echo Built: %OUT%
+if not "%MAKE_SHORTCUT%"=="1" exit /b 0
+
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $sm=[Environment]::GetFolderPath('Programs'); $lnk=Join-Path $sm 'ScrcpyApps.lnk'; $w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut($lnk); $s.TargetPath=$env:OUT; $s.WorkingDirectory=$env:ROOT; $s.IconLocation=$env:OUT + ',0'; $s.Description='ScrcpyApps'; $s.Save(); Write-Host ('Start Menu shortcut updated: ' + $lnk)"
+if errorlevel 1 exit /b 1

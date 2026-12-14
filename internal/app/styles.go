@@ -53,7 +53,7 @@ var (
 		s.Background(s.Palette.Background),
 		s.BorderWidth(1),
 		s.BorderColor(s.Palette.Border),
-		s.MaxWidth(250),
+		s.MaxWidth(245),
 		s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(s.Palette.SurfaceHover)),
 		s.Pressed(s.Background(s.Palette.SurfacePressed)),

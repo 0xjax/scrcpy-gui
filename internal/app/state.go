@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -62,11 +63,19 @@ type App struct {
 	quitting          atomic.Bool
 	checkingDevice    atomic.Bool
 	lastDeviceCheck   time.Time
+	selectedSerial    string
+	lastDevice        scrcpy.DeviceStatus
+	lastDND           bool
 	autoIconAttempted map[string]bool
 	iconCache         map[string]cachedBitmap
 	trayIconPNG       []byte
 
-	disableNativeLaunch bool
+	monitorMu   sync.Mutex
+	monitorStop chan struct{}
+
+	disableNativeLaunch           bool
+	disableDeviceActions          bool
+	startMenuShortcutPathOverride string
 
 	// Reactive UI signals (written only on the UI thread via post/handlers)
 	cards            *ui.Signal[[]AppCard]
@@ -75,12 +84,23 @@ type App struct {
 	footerTip        *ui.Signal[string]
 	footerKind       *ui.Signal[string]
 	refreshingDevice *ui.Signal[bool]
+	dndEnabled       *ui.Signal[bool]
 
 	showAdd          *ui.Signal[bool]
 	editingCard      *ui.Signal[*AppCard]
 	showSettings     *ui.Signal[bool]
 	showRuntime      *ui.Signal[bool]
+	showWireless     *ui.Signal[bool]
 	upstreamReleases *ui.Signal[[]runtime.UpstreamRelease]
+}
+
+func deviceStatusEqual(a, b scrcpy.DeviceStatus) bool {
+	return a.State == b.State &&
+		a.Text == b.Text &&
+		a.SelectedSerial == b.SelectedSerial &&
+		a.AutoConnected == b.AutoConnected &&
+		slices.Equal(a.Devices, b.Devices) &&
+		slices.Equal(a.MDNSServices, b.MDNSServices)
 }
 
 // New initializes the Native UI application state from paths and persisted config.
@@ -88,22 +108,26 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 	if cfg == nil {
 		cfg = config.CreateDefault()
 	}
+	initDevice := scrcpy.DeviceStatus{State: scrcpy.StateDisconnected, Text: "正在检测设备..."}
 	a := &App{
 		paths:             p,
 		cfg:               cfg,
+		lastDevice:        initDevice,
 		autoIconAttempted: make(map[string]bool),
 		iconCache:         make(map[string]cachedBitmap),
 		trayIconPNG:       trayIconPNG,
 		cards:             ui.NewSignalFunc([]AppCard(nil), nil),
-		device:            ui.NewSignal(scrcpy.DeviceStatus{State: scrcpy.StateDisconnected, Text: "正在检测设备..."}),
+		device:            ui.NewSignalFunc(initDevice, deviceStatusEqual),
 		activeVersion:     ui.NewSignal(runtime.ActiveVersion(p)),
 		footerTip:         ui.NewSignal(defaultFooterTip),
 		footerKind:        ui.NewSignal(""),
 		refreshingDevice:  ui.NewSignal(false),
+		dndEnabled:        ui.NewSignal(false),
 		showAdd:           ui.NewSignal(false),
 		editingCard:       ui.NewSignal[*AppCard](nil),
 		showSettings:      ui.NewSignal(false),
 		showRuntime:       ui.NewSignal(false),
+		showWireless:      ui.NewSignal(false),
 		upstreamReleases:  ui.NewSignalFunc([]runtime.UpstreamRelease(nil), nil),
 	}
 	a.mu.Lock()
@@ -209,12 +233,169 @@ func (a *App) loadBitmapCachedLocked(iconPath string) *ui.Bitmap {
 	return bmp
 }
 
-// RefreshDeviceAsync polls `adb devices -l` off the main thread unless throttled.
+func (a *App) setDNDState(enabled bool) {
+	a.mu.Lock()
+	a.lastDND = enabled
+	a.mu.Unlock()
+	a.post(func() {
+		a.dndEnabled.Set(enabled)
+	})
+}
+
+func (a *App) resolveDeviceStatusLocked(st scrcpy.DeviceStatus) scrcpy.DeviceStatus {
+	if len(st.Devices) == 0 {
+		a.selectedSerial = ""
+		st.SelectedSerial = ""
+		a.lastDevice = st
+		return st
+	}
+	if len(st.Devices) == 1 {
+		a.selectedSerial = st.Devices[0].Serial
+		st.SelectedSerial = a.selectedSerial
+		st.Text = st.Devices[0].Label
+		a.lastDevice = st
+		return st
+	}
+
+	chosen := st.Devices[0]
+	for _, d := range st.Devices {
+		if d.Serial == a.selectedSerial {
+			chosen = d
+			break
+		}
+	}
+	a.selectedSerial = chosen.Serial
+	st.SelectedSerial = chosen.Serial
+	st.Text = fmt.Sprintf("%s · %d台", chosen.Model, len(st.Devices))
+	a.lastDevice = st
+	return st
+}
+
+// SelectedSerial returns the currently targeted ADB device serial, or empty if none is selected.
+func (a *App) SelectedSerial() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.selectedSerial
+}
+
+// SelectDevice switches the active target ADB device when multiple devices are connected.
+func (a *App) SelectDevice(serial string) {
+	clean := strings.TrimSpace(serial)
+	if clean == "" {
+		return
+	}
+
+	a.mu.Lock()
+	st := a.lastDevice
+	a.mu.Unlock()
+	if len(st.Devices) == 0 {
+		st = a.device.Peek()
+	}
+
+	var chosen *scrcpy.ConnectedDevice
+	for i := range st.Devices {
+		if st.Devices[i].Serial == clean {
+			d := st.Devices[i]
+			chosen = &d
+			break
+		}
+	}
+	if chosen == nil {
+		return
+	}
+
+	a.mu.Lock()
+	a.selectedSerial = chosen.Serial
+	resolved := a.resolveDeviceStatusLocked(st)
+	disableActions := a.disableDeviceActions
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.device.Set(resolved)
+	})
+	a.setFooter("info", "已切换目标设备："+chosen.Label)
+
+	if !disableActions {
+		go func(targetSerial string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			if dnd, err := scrcpy.GetDNDEnabled(ctx, a.paths, targetSerial); err == nil {
+				a.setDNDState(dnd)
+			}
+			a.fetchMissingIconsAsync(nil, false)
+		}(chosen.Serial)
+	}
+}
+
+// StartDeviceMonitor runs a lightweight 45s wireless ADB heartbeat to recover idle drops via mDNS.
+func (a *App) StartDeviceMonitor() {
+	a.monitorMu.Lock()
+	if a.monitorStop != nil {
+		a.monitorMu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	a.monitorStop = stop
+	a.monitorMu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(45 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if a.quitting.Load() || a.checkingDevice.Load() {
+					continue
+				}
+				a.mu.Lock()
+				disable := a.disableDeviceActions
+				st := a.lastDevice
+				serial := a.selectedSerial
+				a.mu.Unlock()
+				if disable || st.State != scrcpy.StateConnected {
+					continue
+				}
+				isWireless := false
+				for _, d := range st.Devices {
+					if d.Serial == serial {
+						isWireless = d.IsWireless
+						break
+					}
+				}
+				if !isWireless {
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				alive := scrcpy.CheckDeviceAlive(ctx, a.paths, serial)
+				cancel()
+				if !alive {
+					a.RefreshDeviceAsync(true)
+				}
+			}
+		}
+	}()
+}
+
+// StopDeviceMonitor terminates the background wireless ADB heartbeat goroutine.
+func (a *App) StopDeviceMonitor() {
+	a.monitorMu.Lock()
+	stop := a.monitorStop
+	a.monitorStop = nil
+	a.monitorMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+}
+
+// RefreshDeviceAsync polls `adb devices -l` (with mDNS auto-reconnect) off the main thread unless throttled.
 func (a *App) RefreshDeviceAsync(force bool) {
 	a.mu.Lock()
 	recent := !force && !a.lastDeviceCheck.IsZero() && time.Since(a.lastDeviceCheck) < 2*time.Second
+	disableActions := a.disableDeviceActions
 	a.mu.Unlock()
-	if recent {
+	if recent || disableActions {
 		return
 	}
 	if !a.checkingDevice.CompareAndSwap(false, true) {
@@ -228,21 +409,42 @@ func (a *App) RefreshDeviceAsync(force bool) {
 
 	go func() {
 		defer a.checkingDevice.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		st := scrcpy.QueryDeviceStatus(ctx, a.paths)
+
+		a.mu.Lock()
+		resolved := a.resolveDeviceStatusLocked(st)
+		a.mu.Unlock()
+
 		a.post(func() {
-			a.device.Set(st)
+			a.device.Set(resolved)
 			a.refreshingDevice.Set(false)
 		})
-		if st.State == scrcpy.StateConnected {
+		if resolved.AutoConnected {
+			a.setFooter("success", "已通过局域网自动重连："+resolved.Text)
+		}
+		if resolved.State == scrcpy.StateConnected {
+			dndCtx, dndCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			dnd, dndErr := scrcpy.GetDNDEnabled(dndCtx, a.paths, resolved.SelectedSerial)
+			dndCancel()
+			if dndErr == nil {
+				a.setDNDState(dnd)
+			}
 			a.fetchMissingIconsAsync(nil, false)
+		} else {
+			a.setDNDState(false)
 		}
 	}()
 }
 
 // LaunchApp launches app at index in a new scrcpy virtual display window.
 func (a *App) LaunchApp(index int, forceNoAudio bool) {
+	a.LaunchAppWithOptions(index, forceNoAudio, false)
+}
+
+// LaunchAppWithOptions launches app at index with optional audio and screen-off overrides.
+func (a *App) LaunchAppWithOptions(index int, forceNoAudio, forceTurnScreenOff bool) {
 	a.mu.Lock()
 	if index < 0 || index >= len(a.cfg.Apps) {
 		a.mu.Unlock()
@@ -250,9 +452,14 @@ func (a *App) LaunchApp(index int, forceNoAudio bool) {
 	}
 	appEntry := a.cfg.Apps[index]
 	defaults := a.cfg.Defaults
+	serial := a.selectedSerial
 	a.mu.Unlock()
 
-	args := scrcpy.BuildAppArgs(defaults, appEntry, forceNoAudio)
+	args := scrcpy.BuildAppArgsWithOptions(defaults, appEntry, scrcpy.LaunchOptions{
+		ForceNoAudio:       forceNoAudio,
+		ForceTurnScreenOff: forceTurnScreenOff,
+		Serial:             serial,
+	})
 	label := strings.TrimSpace(appEntry.Name)
 	if label == "" {
 		label = appEntry.Package
@@ -262,11 +469,194 @@ func (a *App) LaunchApp(index int, forceNoAudio bool) {
 
 // LaunchMainDisplay mirrors the phone's primary display.
 func (a *App) LaunchMainDisplay() {
+	a.LaunchMainDisplayWithOptions(false)
+}
+
+// LaunchMainDisplayWithOptions mirrors the phone's primary display with optional screen-off override.
+func (a *App) LaunchMainDisplayWithOptions(forceTurnScreenOff bool) {
 	a.mu.Lock()
 	defaults := a.cfg.Defaults
+	serial := a.selectedSerial
 	a.mu.Unlock()
 
-	a.launchWithArgs(scrcpy.BuildMirrorArgs(defaults), "手机主屏")
+	args := scrcpy.BuildMirrorArgsWithOptions(defaults, scrcpy.LaunchOptions{
+		ForceTurnScreenOff: forceTurnScreenOff,
+		Serial:             serial,
+	})
+	a.launchWithArgs(args, "手机主屏")
+}
+
+// LaunchNotifications opens the main display mirror and expands the Android notification shade.
+func (a *App) LaunchNotifications() {
+	a.launchMainAndExpand("已打开主屏并展开通知栏", scrcpy.ExpandNotifications)
+}
+
+// LaunchQuickSettings opens the main display mirror and expands the Android quick settings shade.
+func (a *App) LaunchQuickSettings() {
+	a.launchMainAndExpand("已打开主屏并展开快捷设置", scrcpy.ExpandQuickSettings)
+}
+
+func (a *App) launchMainAndExpand(footerMsg string, expand func(context.Context, *paths.Paths, string) error) {
+	a.LaunchMainDisplayWithOptions(false)
+	a.setFooter("info", footerMsg)
+
+	a.mu.Lock()
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	a.mu.Unlock()
+	if disable {
+		return
+	}
+
+	go func() {
+		time.Sleep(650 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if err := expand(ctx, a.paths, serial); err != nil {
+			a.setFooter("info", "已打开主屏（若手机已锁屏请先解锁）")
+		}
+	}()
+}
+
+// ToggleDNDAsync toggles Do Not Disturb mode on the active Android device.
+func (a *App) ToggleDNDAsync() {
+	a.mu.Lock()
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	a.mu.Unlock()
+
+	next := !a.dndEnabled.Peek()
+	successMsg := "已关闭手机勿扰模式"
+	successKind := "info"
+	if next {
+		successMsg = "已开启手机勿扰模式"
+		successKind = "success"
+	}
+	if disable {
+		a.setDNDState(next)
+		a.setFooter(successKind, successMsg)
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := scrcpy.SetDNDEnabled(ctx, a.paths, serial, next); err != nil {
+			a.setFooter("error", "切换勿扰模式失败")
+			return
+		}
+		a.setDNDState(next)
+		a.setFooter(successKind, successMsg)
+	}()
+}
+
+func (a *App) runDeviceQuickAction(successKind, successMsg, failMsg string, fn func(context.Context, *paths.Paths, string) error) {
+	a.mu.Lock()
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	a.mu.Unlock()
+
+	if disable {
+		a.setFooter(successKind, successMsg)
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := fn(ctx, a.paths, serial); err != nil {
+			a.setFooter("error", failMsg)
+			return
+		}
+		a.setFooter(successKind, successMsg)
+	}()
+}
+
+// AdjustVolumeAsync sends a volume up or down key event to the active device.
+func (a *App) AdjustVolumeAsync(delta int) {
+	msg := "音量 +"
+	if delta < 0 {
+		msg = "音量 -"
+	}
+	a.runDeviceQuickAction("info", msg, "调节音量失败", func(ctx context.Context, p *paths.Paths, serial string) error {
+		return scrcpy.AdjustVolume(ctx, p, serial, delta)
+	})
+}
+
+// ToggleMuteAsync toggles device audio mute state.
+func (a *App) ToggleMuteAsync() {
+	a.runDeviceQuickAction("info", "已切换静音", "切换静音失败", scrcpy.ToggleMute)
+}
+
+// MediaPlayPauseAsync sends a media play/pause key event to the active device.
+func (a *App) MediaPlayPauseAsync() {
+	a.runDeviceQuickAction("info", "已切换播放/暂停", "媒体控制失败", scrcpy.MediaPlayPause)
+}
+
+// SleepDeviceAsync puts the active device to sleep via idempotent KEYCODE_SLEEP.
+func (a *App) SleepDeviceAsync() {
+	a.runDeviceQuickAction("info", "已发送锁屏休眠指令", "发送锁屏休眠失败", scrcpy.SleepDevice)
+}
+
+// ConnectWirelessAsync connects to an IP:port wireless ADB endpoint and refreshes device state.
+func (a *App) ConnectWirelessAsync(addr string) {
+	clean := strings.TrimSpace(addr)
+	if clean == "" {
+		return
+	}
+	a.setFooter("info", "正在连接无线设备 "+clean+"...")
+
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	a.mu.Unlock()
+	if disable {
+		a.setFooter("success", "已连接无线设备："+clean)
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		connectedAddr, err := scrcpy.ConnectWireless(ctx, a.paths, clean)
+		if err != nil {
+			a.setFooter("error", err.Error())
+			return
+		}
+		a.setFooter("success", "已连接无线设备："+connectedAddr)
+		a.RefreshDeviceAsync(true)
+	}()
+}
+
+// EnableTCPIPAsync switches a USB-connected phone to wireless ADB port 5555 and connects.
+func (a *App) EnableTCPIPAsync() {
+	a.mu.Lock()
+	var usbSerial string
+	for _, d := range a.lastDevice.Devices {
+		if !d.IsWireless {
+			usbSerial = d.Serial
+			break
+		}
+	}
+	disable := a.disableDeviceActions
+	a.mu.Unlock()
+
+	if disable {
+		a.setFooter("success", "已开启无线调试 (5555)")
+		return
+	}
+
+	a.setFooter("info", "正在开启 USB 转无线 (5555)...")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		addr, err := scrcpy.EnableTCPIP(ctx, a.paths, usbSerial)
+		if err != nil {
+			a.setFooter("error", err.Error())
+			return
+		}
+		a.setFooter("success", "已连接无线设备："+addr)
+		a.RefreshDeviceAsync(true)
+	}()
 }
 
 func (a *App) launchWithArgs(args []string, label string) {
@@ -683,6 +1073,76 @@ func (a *App) OpenExternalURL(rawURL string) {
 	_ = mygo.Shell.OpenExternal(trimmed)
 }
 
+func (a *App) resolveStartMenuShortcutPath() (string, error) {
+	a.mu.Lock()
+	override := strings.TrimSpace(a.startMenuShortcutPathOverride)
+	a.mu.Unlock()
+	if override != "" {
+		return override, nil
+	}
+	return defaultStartMenuShortcutPath()
+}
+
+// StartMenuShortcutExists reports whether the Windows Start Menu shortcut currently exists.
+func (a *App) StartMenuShortcutExists() bool {
+	if !startMenuShortcutSupported() {
+		return false
+	}
+	lnkPath, err := a.resolveStartMenuShortcutPath()
+	if err != nil {
+		return false
+	}
+	return startMenuShortcutExists(lnkPath)
+}
+
+// InstallStartMenuShortcut creates or updates the Start Menu .lnk pointing at ScrcpyApps.exe.
+func (a *App) InstallStartMenuShortcut(ctx context.Context) (string, error) {
+	if !startMenuShortcutSupported() {
+		return "", errors.New("开始菜单快捷方式仅支持 Windows。")
+	}
+	lnkPath, err := a.resolveStartMenuShortcutPath()
+	if err != nil {
+		return "", err
+	}
+
+	targetExe := ""
+	if exePath, exeErr := os.Executable(); exeErr == nil && strings.EqualFold(filepath.Base(exePath), "ScrcpyApps.exe") {
+		if info, statErr := os.Stat(exePath); statErr == nil && !info.IsDir() {
+			targetExe = exePath
+		}
+	}
+	if targetExe == "" {
+		targetExe = filepath.Join(a.paths.RootDir(), "ScrcpyApps.exe")
+	}
+
+	a.mu.Lock()
+	allowMissingExe := a.disableDeviceActions && strings.TrimSpace(a.startMenuShortcutPathOverride) != ""
+	a.mu.Unlock()
+	if !allowMissingExe {
+		if info, statErr := os.Stat(targetExe); statErr != nil || info.IsDir() {
+			return "", errors.New("未找到 ScrcpyApps.exe，请先构建便携程序后再创建快捷方式。")
+		}
+	}
+
+	workDir := filepath.Dir(targetExe)
+	if err := createOrUpdateStartMenuShortcut(ctx, lnkPath, targetExe, workDir, "ScrcpyApps"); err != nil {
+		return "", err
+	}
+	return lnkPath, nil
+}
+
+// RemoveStartMenuShortcut removes the Windows Start Menu shortcut if present.
+func (a *App) RemoveStartMenuShortcut() error {
+	if !startMenuShortcutSupported() {
+		return nil
+	}
+	lnkPath, err := a.resolveStartMenuShortcutPath()
+	if err != nil {
+		return err
+	}
+	return removeStartMenuShortcut(lnkPath)
+}
+
 func (a *App) fetchMissingIconsAsync(explicitPkgs []string, forceRefetch bool) {
 	var toFetch []string
 	dedup := make(map[string]struct{})
@@ -728,9 +1188,10 @@ func (a *App) fetchMissingIconsAsync(explicitPkgs []string, forceRefetch bool) {
 		return
 	}
 
+	serial := a.SelectedSerial()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	saved, err := scrcpy.FetchAppIcons(ctx, a.paths, toFetch)
+	saved, err := scrcpy.FetchAppIconsForDevice(ctx, a.paths, serial, toFetch)
 	if saved > 0 {
 		a.mu.Lock()
 		if forceRefetch {

@@ -49,11 +49,14 @@ func main() {
 	mygo.App.OnBeforeQuit(a.HandleBeforeQuit)
 	mygo.App.OnQuitCanceled(a.HandleQuitCanceled)
 	mygo.App.OnWindowAllClosed(a.HandleWindowAllClosed)
-	mygo.App.OnQuit(a.DestroyTray)
+	mygo.App.OnQuit(func() {
+		a.StopDeviceMonitor()
+		a.DestroyTray()
+	})
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:     "Scrcpy 应用启动器",
+			Title:     "ScrcpyApps",
 			Width:     640,
 			Height:    490,
 			MinWidth:  520,
@@ -64,6 +67,7 @@ func main() {
 
 		a.AttachWindow(win)
 		a.InitTray(appIconPNG)
+		a.StartDeviceMonitor()
 		a.RefreshDeviceAsync(true)
 	})
 

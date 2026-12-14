@@ -80,7 +80,7 @@ func (a *App) renderAddDialog() {
 			activeCancel = cancel
 			go func() {
 				defer cancel()
-				items, err := scrcpy.FetchInstalledApps(ctx, a.paths)
+				items, err := scrcpy.FetchInstalledAppsForDevice(ctx, a.paths, a.SelectedSerial())
 				if closed.Load() {
 					return
 				}
@@ -370,15 +370,26 @@ func (a *App) renderSettingsDialog() {
 	ui.Dialog(a.showSettings, func(panel ui.Element) {
 		panel.Label("全局默认设置")
 		panel.Style(
-			s.Width(430),
+			s.Width(460),
 			s.MaxWidth(s.Percent(92)),
 			s.MaxHeight(s.Percent(92)),
 			s.Padding(16),
 			s.Gap(10),
 		)
 
+		c := ui.Current()
+		var closed atomic.Bool
+		var shortcutCancel context.CancelFunc
+		ui.OnCleanup(func() {
+			closed.Store(true)
+			if shortcutCancel != nil {
+				shortcutCancel()
+			}
+		})
+
 		a.mu.Lock()
 		d := a.cfg.Defaults
+		disableActions := a.disableDeviceActions
 		a.mu.Unlock()
 
 		themeSig := ui.NewSignal(d.Theme)
@@ -386,10 +397,72 @@ func (a *App) renderSettingsDialog() {
 		bitrateSig := ui.NewSignal(d.Bitrate)
 		flexSig := ui.NewSignal(d.FlexDisplay)
 		awakeSig := ui.NewSignal(d.StayAwake)
+		keepActiveSig := ui.NewSignal(d.KeepActive)
+		turnOffSig := ui.NewSignal(d.TurnScreenOff)
+		powerOffSig := ui.NewSignal(d.PowerOffOnClose)
 		noDecorSig := ui.NewSignal(d.NoSystemDecorations)
 		traySig := ui.NewSignal(d.CloseToTray)
 		afterSig := ui.NewSignal(d.AfterLaunch)
+		shortcutExists := ui.NewSignal(a.StartMenuShortcutExists())
+		shortcutBusy := ui.NewSignal(false)
 		errText := ui.NewSignal("")
+
+		installShortcut := func() {
+			if shortcutBusy.Peek() {
+				return
+			}
+			errText.Set("")
+			if disableActions {
+				if _, err := a.InstallStartMenuShortcut(context.Background()); err != nil {
+					errText.Set(err.Error())
+					return
+				}
+				shortcutExists.Set(true)
+				a.setFooter("success", "已创建开始菜单快捷方式")
+				return
+			}
+			if shortcutCancel != nil {
+				shortcutCancel()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			shortcutCancel = cancel
+			shortcutBusy.Set(true)
+
+			go func() {
+				defer cancel()
+				_, err := a.InstallStartMenuShortcut(ctx)
+				if closed.Load() {
+					return
+				}
+				c.Post(func() {
+					if closed.Load() {
+						return
+					}
+					shortcutBusy.Set(false)
+					if err != nil {
+						if ctx.Err() == nil {
+							errText.Set(err.Error())
+						}
+						return
+					}
+					shortcutExists.Set(true)
+					a.setFooter("success", "已创建开始菜单快捷方式")
+				})
+			}()
+		}
+
+		removeShortcut := func() {
+			if shortcutBusy.Peek() {
+				return
+			}
+			errText.Set("")
+			if err := a.RemoveStartMenuShortcut(); err != nil {
+				errText.Set(err.Error())
+				return
+			}
+			shortcutExists.Set(false)
+			a.setFooter("info", "已移除开始菜单快捷方式")
+		}
 
 		save := func() {
 			next := config.DefaultsConfig{
@@ -398,6 +471,9 @@ func (a *App) renderSettingsDialog() {
 				Bitrate:             strings.TrimSpace(bitrateSig.Peek()),
 				FlexDisplay:         flexSig.Peek(),
 				StayAwake:           awakeSig.Peek(),
+				KeepActive:          keepActiveSig.Peek(),
+				TurnScreenOff:       turnOffSig.Peek(),
+				PowerOffOnClose:     powerOffSig.Peek(),
 				NoSystemDecorations: noDecorSig.Peek(),
 				CloseToTray:         traySig.Peek(),
 				AfterLaunch:         afterSig.Peek(),
@@ -447,7 +523,12 @@ func (a *App) renderSettingsDialog() {
 				})
 
 				ui.Checkbox(flexSig, "随窗口实时缩放 (-x)")
-				ui.Checkbox(awakeSig, "保持设备常亮 (--stay-awake)")
+				ui.Checkbox(awakeSig, "插线保持常亮 (--stay-awake，仅 USB/充电生效)")
+				ui.Checkbox(keepActiveSig, "保持活跃防休眠 (--keep-active，无线也防锁屏)")
+				ui.Checkbox(turnOffSig, "启动时熄灭手机屏幕 (-S / --turn-screen-off)")
+				ui.Checkbox(powerOffSig, "关闭窗口时熄灭屏幕 (--power-off-on-close)")
+				ui.Text("已锁屏设备需先解锁 1 次；窗口内可随时按 Alt+O 息屏、Alt+Shift+O 亮屏、Alt+N 展开通知。").
+					Style(mutedLabelStyle, s.Width(s.Fill))
 				ui.Checkbox(noDecorSig, "禁用虚拟屏系统装饰 (--no-vd-system-decorations)")
 				ui.Checkbox(traySig, "关闭窗口时最小化到系统托盘")
 
@@ -458,7 +539,7 @@ func (a *App) renderSettingsDialog() {
 						case "minimize":
 							return "最小化到托盘 / 任务栏"
 						case "exit":
-							return "立即关闭退出启动器"
+							return "立即关闭并退出"
 						default:
 							return "保持窗口打开"
 						}
@@ -480,6 +561,29 @@ func (a *App) renderSettingsDialog() {
 						a.showRuntime.Set(true)
 					})
 				})
+
+				if startMenuShortcutSupported() {
+					ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+							ui.Text("开始菜单快捷方式（Windows 搜索）").Style(mutedLabelStyle)
+							ui.Text(func() string {
+								if shortcutExists.Get() {
+									return "已添加到开始菜单（支持 Windows 搜索）"
+								}
+								return "未添加（添加后可在 Windows 搜索启动）"
+							}).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
+						})
+						ui.Button(func() string {
+							if shortcutExists.Get() {
+								return "更新快捷方式"
+							}
+							return "添加到开始菜单"
+						}).Disabled(shortcutBusy).OnClick(installShortcut)
+						ui.Show(shortcutExists, func() {
+							ui.Button("移除").Style(smallBtnStyle).Disabled(shortcutBusy).OnClick(removeShortcut)
+						})
+					})
+				}
 			})
 		})
 
@@ -871,6 +975,360 @@ func (a *App) renderRuntimeDialog() {
 				}
 				return "关闭"
 			}).OnClick(func() { a.showRuntime.Set(false) })
+		})
+	})
+}
+
+func (a *App) renderWirelessDialog() {
+	ui.Dialog(a.showWireless, func(panel ui.Element) {
+		panel.Label("无线连接与配对")
+		panel.Style(
+			s.Width(460),
+			s.MaxWidth(s.Percent(92)),
+			s.MaxHeight(s.Percent(92)),
+			s.Padding(16),
+			s.Gap(10),
+		)
+
+		c := ui.Current()
+		var closed atomic.Bool
+		var activeCancel context.CancelFunc
+		ui.OnCleanup(func() {
+			closed.Store(true)
+			if activeCancel != nil {
+				activeCancel()
+			}
+		})
+
+		a.mu.Lock()
+		disableActions := a.disableDeviceActions
+		initMDNS := append([]scrcpy.MDNSService(nil), a.lastDevice.MDNSServices...)
+		a.mu.Unlock()
+
+		initBusy := !disableActions
+		initStatus := ""
+		if initBusy {
+			initStatus = "正在扫描局域网无线调试服务..."
+		}
+
+		busy := ui.NewSignal(initBusy)
+		statusText := ui.NewSignal(initStatus)
+		errText := ui.NewSignal("")
+		mdnsList := ui.NewSignalFunc(initMDNS, nil)
+		connectAddr := ui.NewSignal("")
+		pairAddr := ui.NewSignal("")
+		pairCode := ui.NewSignal("")
+
+		hasUSB := func() bool {
+			for _, d := range a.device.Get().Devices {
+				if !d.IsWireless {
+					return true
+				}
+			}
+			return false
+		}
+
+		beginScan := func() {
+			if activeCancel != nil {
+				activeCancel()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			activeCancel = cancel
+
+			go func() {
+				defer cancel()
+				services := scrcpy.QueryMDNSServices(ctx, a.paths)
+				if closed.Load() {
+					return
+				}
+				c.Post(func() {
+					if closed.Load() {
+						return
+					}
+					busy.Set(false)
+					mdnsList.Set(services)
+					if len(services) > 0 {
+						statusText.Set(fmt.Sprintf("发现 %d 个局域网无线调试服务。", len(services)))
+					} else {
+						statusText.Set("未发现局域网无线调试服务。")
+					}
+				})
+			}()
+		}
+
+		triggerScan := func() {
+			if busy.Peek() {
+				return
+			}
+			errText.Set("")
+			if disableActions {
+				statusText.Set("当前测试模式已跳过真实设备扫描。")
+				return
+			}
+			busy.Set(true)
+			statusText.Set("正在扫描局域网无线调试服务...")
+			beginScan()
+		}
+
+		runConnect := func(rawAddr string) {
+			if busy.Peek() {
+				return
+			}
+			errText.Set("")
+			norm, normErr := scrcpy.NormalizeWirelessAddr(rawAddr, "5555")
+			if normErr != nil {
+				errText.Set(normErr.Error())
+				return
+			}
+			if disableActions {
+				statusText.Set("已连接无线设备：" + norm)
+				return
+			}
+			if activeCancel != nil {
+				activeCancel()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			activeCancel = cancel
+			busy.Set(true)
+			statusText.Set("正在连接 " + norm + "...")
+
+			go func() {
+				defer cancel()
+				addr, err := scrcpy.ConnectWireless(ctx, a.paths, norm)
+				if closed.Load() {
+					return
+				}
+				c.Post(func() {
+					if closed.Load() {
+						return
+					}
+					busy.Set(false)
+					if err != nil {
+						if ctx.Err() == nil {
+							errText.Set(err.Error())
+						}
+						return
+					}
+					statusText.Set("已连接：" + addr)
+					a.setFooter("success", "已连接无线设备："+addr)
+					a.RefreshDeviceAsync(true)
+				})
+			}()
+		}
+
+		runPair := func() {
+			if busy.Peek() {
+				return
+			}
+			errText.Set("")
+			rawAddr := pairAddr.Peek()
+			rawCode := pairCode.Peek()
+			norm, normErr := scrcpy.NormalizeWirelessAddr(rawAddr, "")
+			if normErr != nil {
+				errText.Set(normErr.Error())
+				return
+			}
+			if !scrcpy.IsValidPairingCode(rawCode) {
+				errText.Set("请输入 4–8 位数字配对码。")
+				return
+			}
+			if disableActions {
+				statusText.Set("已提交配对：" + norm)
+				return
+			}
+			if activeCancel != nil {
+				activeCancel()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			activeCancel = cancel
+			busy.Set(true)
+			statusText.Set("正在配对 " + norm + "...")
+
+			go func() {
+				defer cancel()
+				connectedAddr, msg, err := scrcpy.PairWireless(ctx, a.paths, norm, rawCode)
+				services := scrcpy.QueryMDNSServices(ctx, a.paths)
+				if closed.Load() {
+					return
+				}
+				c.Post(func() {
+					if closed.Load() {
+						return
+					}
+					busy.Set(false)
+					if len(services) > 0 {
+						mdnsList.Set(services)
+					}
+					if err != nil {
+						if ctx.Err() == nil {
+							errText.Set(err.Error())
+						}
+						return
+					}
+					pairCode.Set("")
+					statusText.Set(msg)
+					if connectedAddr != "" {
+						a.setFooter("success", msg)
+						a.RefreshDeviceAsync(true)
+					} else {
+						a.setFooter("info", msg)
+					}
+				})
+			}()
+		}
+
+		runTCPIP := func() {
+			if busy.Peek() {
+				return
+			}
+			errText.Set("")
+			if disableActions {
+				statusText.Set("已开启无线调试 (5555)")
+				return
+			}
+			var usbSerial string
+			for _, d := range a.device.Peek().Devices {
+				if !d.IsWireless {
+					usbSerial = d.Serial
+					break
+				}
+			}
+			if activeCancel != nil {
+				activeCancel()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			activeCancel = cancel
+			busy.Set(true)
+			statusText.Set("正在通过 USB 开启 5555 无线调试...")
+
+			go func() {
+				defer cancel()
+				addr, err := scrcpy.EnableTCPIP(ctx, a.paths, usbSerial)
+				if closed.Load() {
+					return
+				}
+				c.Post(func() {
+					if closed.Load() {
+						return
+					}
+					busy.Set(false)
+					if err != nil {
+						if ctx.Err() == nil {
+							errText.Set(err.Error())
+						}
+						return
+					}
+					connectAddr.Set(addr)
+					statusText.Set("已开启并连接：" + addr + "（可拔掉 USB 线）")
+					a.setFooter("success", "已连接无线设备："+addr)
+					a.RefreshDeviceAsync(true)
+				})
+			}()
+		}
+
+		if !disableActions {
+			beginScan()
+		}
+
+		// Header
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			ui.Text("无线连接与配对").Style(titleStyle)
+			ui.Spacer()
+			ui.Button("×").Label("关闭无线连接窗口").Style(smallBtnStyle).OnClick(func() {
+				a.showWireless.Set(false)
+			})
+		})
+
+		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				// 1. mDNS discovery & USB tcpip
+				ui.Column().Style(sectionBoxStyle).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Text("局域网发现 (mDNS)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.Grow(1))
+						ui.Button("扫描无线设备").Style(smallBtnStyle).Disabled(busy).OnClick(triggerScan)
+						ui.Button("USB 转无线 (5555)").Style(smallBtnStyle).Disabled(func() bool {
+							return busy.Get() || !hasUSB()
+						}).OnClick(runTCPIP)
+					})
+					ui.Show(func() bool { return len(mdnsList.Get()) == 0 }, func() {
+						ui.Text("未发现局域网无线调试服务，请在手机开启「无线调试」后点击扫描。").Style(mutedLabelStyle, s.Width(s.Fill))
+					}, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+							ui.For(mdnsList, func(svc scrcpy.MDNSService) string { return svc.Address }, func(svc scrcpy.MDNSService) {
+								addr := svc.Address
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+										ui.Text(addr).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true))
+										ui.Text(svc.Name).Style(s.FontSize(11), s.Opacity(0.72), s.SingleLine(true))
+									})
+									ui.Button("连接").Style(smallBtnStyle).Disabled(busy).OnClick(func() {
+										runConnect(addr)
+									})
+								})
+							})
+						})
+					})
+				})
+
+				// 2. Manual connect
+				ui.Column().Style(sectionBoxStyle).Children(func() {
+					ui.Text("手动连接 (adb connect)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.TextInput(connectAddr).
+							Placeholder("192.168.1.50:5555 或 IP:动态端口").
+							OnSubmit(func() { runConnect(connectAddr.Peek()) }).
+							Label("无线连接地址").
+							Style(s.Grow(1), s.MinWidth(0))
+						ui.Button("连接").Disabled(busy).OnClick(func() {
+							runConnect(connectAddr.Peek())
+						})
+					})
+				})
+
+				// 3. Wireless pairing
+				ui.Column().Style(sectionBoxStyle).Children(func() {
+					ui.Text("无线配对 (Android 11+ 使用配对码)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.TextInput(pairAddr).
+							Placeholder("IP:配对端口").
+							Label("配对地址").
+							Style(s.Grow(1.3), s.MinWidth(0))
+						ui.TextInput(pairCode).
+							Placeholder("6位配对码").
+							OnSubmit(runPair).
+							Label("配对码").
+							Style(s.Grow(0.9), s.MinWidth(0))
+						ui.PrimaryButton("配对并连接").Disabled(busy).OnClick(runPair)
+					})
+				})
+
+				// 4. Tip
+				ui.Text("提示：手机重启或切换 Wi-Fi 时系统会出于安全自动关闭无线调试。建议开启手机「休眠保持 WLAN」并将「无线调试」加入下拉快捷开关。").
+					Style(mutedLabelStyle, s.Width(s.Fill))
+			})
+		})
+
+		ui.Show(func() bool { return errText.Get() != "" || statusText.Get() != "" }, func() {
+			ui.Text(func() string {
+				if e := errText.Get(); e != "" {
+					return e
+				}
+				return statusText.Get()
+			}).Style(
+				s.Width(s.Fill),
+				s.SingleLine(true),
+				s.FontSize(12),
+				s.TextColor(func() s.Color {
+					if errText.Get() != "" {
+						return s.Palette.Danger
+					}
+					return s.Palette.TextMuted
+				}),
+			)
+		})
+
+		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+			ui.Button("关闭").OnClick(func() { a.showWireless.Set(false) })
 		})
 	})
 }

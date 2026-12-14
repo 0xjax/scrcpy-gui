@@ -1,0 +1,415 @@
+package scrcpy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/0xjax/scrcpy-gui/internal/paths"
+	"github.com/0xjax/scrcpy-gui/internal/runtime"
+)
+
+// ConnectedDevice describes a single online ADB device reported by `adb devices -l`.
+type ConnectedDevice struct {
+	Serial     string `json:"serial"`
+	State      string `json:"state"`
+	Model      string `json:"model"`
+	IsWireless bool   `json:"isWireless"`
+	Label      string `json:"label"`
+}
+
+// MDNSService describes an ADB mDNS service advertised on the local network.
+type MDNSService struct {
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Address string `json:"address"`
+}
+
+func adbArgs(serial string, args ...string) []string {
+	clean := strings.TrimSpace(serial)
+	if clean == "" {
+		return args
+	}
+	out := make([]string, 0, len(args)+2)
+	out = append(out, "-s", clean)
+	out = append(out, args...)
+	return out
+}
+
+func runADBCommand(ctx context.Context, p *paths.Paths, timeout time.Duration, args ...string) (CommandResult, error) {
+	adbExe := runtime.AdbExe(p)
+	if _, err := os.Stat(adbExe); err != nil {
+		return CommandResult{ExitCode: -1}, errors.New("未找到 adb.exe")
+	}
+	res := RunCommandCapture(ctx, adbExe, args, filepath.Dir(adbExe), timeout)
+	if res.TimedOut {
+		return res, errors.New("ADB 命令执行超时。")
+	}
+	return res, nil
+}
+
+func runADBShellAction(ctx context.Context, p *paths.Paths, serial string, timeout time.Duration, failMsg string, shellArgs ...string) error {
+	args := make([]string, 0, len(shellArgs)+1)
+	args = append(args, "shell")
+	args = append(args, shellArgs...)
+	res, err := runADBCommand(ctx, p, timeout, adbArgs(serial, args...)...)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		if msg := strings.TrimSpace(res.Output); msg != "" {
+			return errors.New(msg)
+		}
+		return errors.New(failMsg)
+	}
+	return nil
+}
+
+// ParseMDNSServicesOutput parses `adb mdns services` stdout and keeps connectable endpoints.
+func ParseMDNSServicesOutput(output string) []MDNSService {
+	var out []MDNSService
+	seen := make(map[string]struct{})
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" ||
+			strings.HasPrefix(strings.ToLower(line), "list of discovered") ||
+			strings.HasPrefix(line, "* ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		name := strings.TrimSpace(fields[0])
+		svcType := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fields[1])), ".")
+		addr := strings.TrimSpace(fields[2])
+		if svcType != "_adb-tls-connect._tcp" && svcType != "_adb._tcp" {
+			continue
+		}
+		if addr == "" {
+			continue
+		}
+		key := strings.ToLower(addr)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, MDNSService{
+			Name:    name,
+			Type:    strings.TrimSpace(fields[1]),
+			Address: addr,
+		})
+	}
+	return out
+}
+
+// QueryMDNSServices runs `adb mdns services` and returns discovered connectable wireless endpoints.
+func QueryMDNSServices(ctx context.Context, p *paths.Paths) []MDNSService {
+	res, err := runADBCommand(ctx, p, 2500*time.Millisecond, "mdns", "services")
+	if err != nil || res.ExitCode != 0 {
+		return nil
+	}
+	return ParseMDNSServicesOutput(res.Output)
+}
+
+// NormalizeWirelessAddr validates a wireless ADB address and appends defaultPort when omitted.
+func NormalizeWirelessAddr(raw string, defaultPort string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("请输入设备 IP 与端口。")
+	}
+	if strings.ContainsAny(s, " \t\r\n;|&$`'\"\\<>()") {
+		return "", errors.New("无线地址包含非法字符。")
+	}
+
+	var host, portStr string
+	if strings.Contains(s, ":") {
+		var err error
+		host, portStr, err = net.SplitHostPort(s)
+		if err != nil {
+			return "", errors.New("无线地址格式无效，请使用 IP:端口 格式。")
+		}
+		host = strings.TrimSpace(host)
+		if host == "" {
+			return "", errors.New("设备 IP 或主机名不能为空。")
+		}
+	} else {
+		host = s
+		portStr = strings.TrimSpace(defaultPort)
+		if portStr == "" {
+			return "", errors.New("请填写端口号（例如 192.168.1.50:37123）。")
+		}
+	}
+
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", errors.New("端口号无效（需在 1-65535 之间）。")
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+// IsValidPairingCode reports whether code is a 4-8 digit Android wireless debugging pairing code.
+func IsValidPairingCode(code string) bool {
+	s := strings.TrimSpace(code)
+	if len(s) < 4 || len(s) > 8 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isUsableDeviceIPv4(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return ""
+	}
+	ip4 := ip.To4()
+	if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
+		return ""
+	}
+	return ip4.String()
+}
+
+// ParseDeviceIPv4 extracts a usable LAN IPv4 address from `ip route` or `ip addr` shell outputs.
+func ParseDeviceIPv4(routeOut, addrOut string) string {
+	routeLines := strings.FieldsFunc(routeOut, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, line := range routeLines {
+		fields := strings.Fields(line)
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "src" {
+				if ip := isUsableDeviceIPv4(fields[i+1]); ip != "" {
+					return ip
+				}
+			}
+		}
+	}
+
+	addrLines := strings.FieldsFunc(addrOut, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, line := range addrLines {
+		fields := strings.Fields(line)
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "inet" {
+				ipPart, _, _ := strings.Cut(fields[i+1], "/")
+				if ip := isUsableDeviceIPv4(ipPart); ip != "" {
+					return ip
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// ParseADBConnectResult interprets `adb connect` output (which can exit 0 on connection failures).
+func ParseADBConnectResult(output string, exitCode int) (bool, string) {
+	trimmed := strings.TrimSpace(output)
+	lower := strings.ToLower(trimmed)
+	failed := exitCode != 0 ||
+		strings.Contains(lower, "cannot connect") ||
+		strings.Contains(lower, "failed to connect") ||
+		strings.Contains(lower, "unable to connect") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "timed out")
+
+	if !failed && (strings.Contains(lower, "connected to") || strings.Contains(lower, "already connected to")) {
+		return true, trimmed
+	}
+	if trimmed != "" {
+		return false, trimmed
+	}
+	return false, "连接无线设备失败。"
+}
+
+// ParseADBPairResult interprets `adb pair` output.
+func ParseADBPairResult(output string, exitCode int) (bool, string) {
+	trimmed := strings.TrimSpace(output)
+	lower := strings.ToLower(trimmed)
+	if exitCode == 0 && strings.Contains(lower, "successfully paired") {
+		return true, trimmed
+	}
+	if trimmed != "" {
+		return false, trimmed
+	}
+	return false, "无线配对失败，请核对配对地址与配对码。"
+}
+
+// CheckDeviceAlive probes `adb [-s serial] get-state` as a lightweight connection heartbeat.
+func CheckDeviceAlive(ctx context.Context, p *paths.Paths, serial string) bool {
+	res, err := runADBCommand(ctx, p, 2500*time.Millisecond, adbArgs(serial, "get-state")...)
+	return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Output) == "device"
+}
+
+// ConnectWireless connects to a wireless ADB endpoint (`ip:port`, defaulting to 5555).
+func ConnectWireless(ctx context.Context, p *paths.Paths, rawAddr string) (string, error) {
+	addr, err := NormalizeWirelessAddr(rawAddr, "5555")
+	if err != nil {
+		return "", err
+	}
+	res, err := runADBCommand(ctx, p, 6*time.Second, "connect", addr)
+	if err != nil {
+		return addr, err
+	}
+	ok, msg := ParseADBConnectResult(res.Output, res.ExitCode)
+	if !ok {
+		return addr, errors.New(msg)
+	}
+	return addr, nil
+}
+
+// PairWireless pairs using Android 11+ wireless debugging pairing code and attempts mDNS auto-connect.
+func PairWireless(ctx context.Context, p *paths.Paths, rawAddr, code string) (string, string, error) {
+	addr, err := NormalizeWirelessAddr(rawAddr, "")
+	if err != nil {
+		return "", "", err
+	}
+	cleanCode := strings.TrimSpace(code)
+	if !IsValidPairingCode(cleanCode) {
+		return "", "", errors.New("请输入 4–8 位数字配对码。")
+	}
+
+	res, err := runADBCommand(ctx, p, 10*time.Second, "pair", addr, cleanCode)
+	if err != nil {
+		return "", "", err
+	}
+	ok, pairMsg := ParseADBPairResult(res.Output, res.ExitCode)
+	if !ok {
+		return "", "", errors.New(pairMsg)
+	}
+
+	select {
+	case <-time.After(500 * time.Millisecond):
+	case <-ctx.Done():
+		return "", pairMsg, ctx.Err()
+	}
+
+	services := QueryMDNSServices(ctx, p)
+	for i := 0; i < len(services) && i < 3; i++ {
+		if connectedAddr, connErr := ConnectWireless(ctx, p, services[i].Address); connErr == nil {
+			return connectedAddr, "已配对并连接：" + connectedAddr, nil
+		}
+	}
+	return "", "配对成功，请点击「扫描无线设备」或输入连接端口。", nil
+}
+
+// EnableTCPIP switches a USB-connected device to TCP/IP port 5555 and connects to its Wi-Fi IP.
+func EnableTCPIP(ctx context.Context, p *paths.Paths, usbSerial string) (string, error) {
+	serial := strings.TrimSpace(usbSerial)
+	if serial == "" {
+		devRes, err := runADBCommand(ctx, p, 4*time.Second, "devices", "-l")
+		if err != nil {
+			return "", err
+		}
+		st := ParseDeviceStatusOutput(devRes.Output)
+		for _, d := range st.Devices {
+			if !d.IsWireless {
+				serial = d.Serial
+				break
+			}
+		}
+		if serial == "" {
+			return "", errors.New("请先通过 USB 数据线连接手机。")
+		}
+	}
+
+	routeRes, _ := runADBCommand(ctx, p, 3*time.Second, adbArgs(serial, "shell", "ip", "route")...)
+	addrRes, _ := runADBCommand(ctx, p, 3*time.Second, adbArgs(serial, "shell", "ip", "-f", "inet", "addr", "show", "wlan0")...)
+	ip := ParseDeviceIPv4(routeRes.Output, addrRes.Output)
+
+	tcpRes, err := runADBCommand(ctx, p, 6*time.Second, adbArgs(serial, "tcpip", "5555")...)
+	if err != nil {
+		return "", err
+	}
+	if tcpRes.ExitCode != 0 {
+		if msg := strings.TrimSpace(tcpRes.Output); msg != "" {
+			return "", errors.New(msg)
+		}
+		return "", errors.New("开启无线 5555 端口失败。")
+	}
+	if ip == "" {
+		return "", errors.New("已开启 5555 端口，但未检测到手机 Wi-Fi IP，请确认手机连入局域网后手动连接。")
+	}
+
+	select {
+	case <-time.After(800 * time.Millisecond):
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+
+	return ConnectWireless(ctx, p, ip+":5555")
+}
+
+// ExpandNotifications expands the notification panel on the device.
+func ExpandNotifications(ctx context.Context, p *paths.Paths, serial string) error {
+	return runADBShellAction(ctx, p, serial, 4*time.Second, "展开通知栏失败。", "cmd", "statusbar", "expand-notifications")
+}
+
+// ExpandQuickSettings expands the notification & quick settings panel on the device.
+func ExpandQuickSettings(ctx context.Context, p *paths.Paths, serial string) error {
+	return runADBShellAction(ctx, p, serial, 4*time.Second, "展开快捷设置失败。", "cmd", "statusbar", "expand-settings")
+}
+
+// GetDNDEnabled queries Android global `zen_mode` to determine whether Do Not Disturb is active.
+func GetDNDEnabled(ctx context.Context, p *paths.Paths, serial string) (bool, error) {
+	res, err := runADBCommand(ctx, p, 3*time.Second, adbArgs(serial, "shell", "settings", "get", "global", "zen_mode")...)
+	if err != nil {
+		return false, err
+	}
+	if res.ExitCode != 0 {
+		if msg := strings.TrimSpace(res.Output); msg != "" {
+			return false, errors.New(msg)
+		}
+		return false, errors.New("读取勿扰状态失败。")
+	}
+	val := strings.TrimSpace(res.Output)
+	if val == "" || val == "0" || strings.EqualFold(val, "null") {
+		return false, nil
+	}
+	n, convErr := strconv.Atoi(val)
+	if convErr != nil {
+		return false, fmt.Errorf("无法解析勿扰状态：%s", val)
+	}
+	return n != 0, nil
+}
+
+// SetDNDEnabled enables (`priority`) or disables (`off`) Do Not Disturb mode via ADB.
+func SetDNDEnabled(ctx context.Context, p *paths.Paths, serial string, enabled bool) error {
+	mode := "off"
+	if enabled {
+		mode = "priority"
+	}
+	return runADBShellAction(ctx, p, serial, 4*time.Second, "切换勿扰模式失败。", "cmd", "notification", "set_dnd", mode)
+}
+
+// AdjustVolume sends VOLUME_UP (delta > 0) or VOLUME_DOWN (delta < 0) key events.
+func AdjustVolume(ctx context.Context, p *paths.Paths, serial string, delta int) error {
+	key := "24"
+	if delta < 0 {
+		key = "25"
+	}
+	return runADBShellAction(ctx, p, serial, 4*time.Second, "调节音量失败。", "input", "keyevent", key)
+}
+
+// ToggleMute sends VOLUME_MUTE key event (164).
+func ToggleMute(ctx context.Context, p *paths.Paths, serial string) error {
+	return runADBShellAction(ctx, p, serial, 4*time.Second, "切换静音失败。", "input", "keyevent", "164")
+}
+
+// MediaPlayPause sends MEDIA_PLAY_PAUSE key event (85).
+func MediaPlayPause(ctx context.Context, p *paths.Paths, serial string) error {
+	return runADBShellAction(ctx, p, serial, 4*time.Second, "媒体控制失败。", "input", "keyevent", "85")
+}
+
+// SleepDevice sends idempotent KEYCODE_SLEEP (223) so it never wakes an already sleeping phone.
+func SleepDevice(ctx context.Context, p *paths.Paths, serial string) error {
+	return runADBShellAction(ctx, p, serial, 4*time.Second, "发送锁屏休眠失败。", "input", "keyevent", "223")
+}

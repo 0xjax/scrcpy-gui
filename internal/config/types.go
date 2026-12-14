@@ -6,6 +6,9 @@ type DefaultsConfig struct {
 	Bitrate             string `json:"bitrate"`
 	FlexDisplay         bool   `json:"flexDisplay"`
 	StayAwake           bool   `json:"stayAwake"`
+	KeepActive          bool   `json:"keepActive"`
+	TurnScreenOff       bool   `json:"turnScreenOff"`
+	PowerOffOnClose     bool   `json:"powerOffOnClose"`
 	NoSystemDecorations bool   `json:"noSystemDecorations"`
 	AfterLaunch         string `json:"afterLaunch"`
 	CloseToTray         bool   `json:"closeToTray"`
@@ -35,6 +38,9 @@ func DefaultDefaults() DefaultsConfig {
 		Bitrate:             "16M",
 		FlexDisplay:         true,
 		StayAwake:           true,
+		KeepActive:          true,
+		TurnScreenOff:       false,
+		PowerOffOnClose:     false,
 		NoSystemDecorations: true,
 		AfterLaunch:         "keep",
 		CloseToTray:         true,

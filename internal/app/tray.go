@@ -53,7 +53,7 @@ func (a *App) InitTray(iconPNG []byte) {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:      "main",
 		Icon:    iconPNG,
-		ToolTip: "Scrcpy 应用启动器",
+		ToolTip: "ScrcpyApps",
 	})
 	if err != nil {
 		log.Println("tray init failed:", err)
@@ -129,7 +129,7 @@ type trayAppEntry struct {
 func (a *App) buildTrayMenu() *mygo.Menu {
 	items := []*mygo.MenuItem{
 		{
-			Label: "打开启动器",
+			Label: "打开主窗口",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.ShowAndFocus()
 			},
@@ -138,6 +138,8 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 	}
 
 	a.mu.Lock()
+	dev := a.lastDevice
+	dndOn := a.lastDND
 	apps := make([]trayAppEntry, 0, len(a.cfg.Apps))
 	for i, entry := range a.cfg.Apps {
 		label := strings.TrimSpace(entry.Name)
@@ -152,6 +154,7 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 		})
 	}
 	a.mu.Unlock()
+	connected := dev.State == scrcpy.StateConnected
 
 	if len(apps) > 0 {
 		for _, item := range apps {
@@ -178,6 +181,83 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 			Label: "镜像主屏",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.LaunchMainDisplay()
+			},
+		},
+		&mygo.MenuItem{
+			Label:    "查看通知",
+			Disabled: !connected,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.LaunchNotifications()
+			},
+		},
+		&mygo.MenuItem{
+			Label:    "快捷设置",
+			Disabled: !connected,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.LaunchQuickSettings()
+			},
+		},
+		&mygo.MenuItem{
+			Label: "设备控制",
+			Submenu: []*mygo.MenuItem{
+				{
+					Label:    "勿扰模式",
+					Type:     mygo.MenuItemCheckbox,
+					Checked:  dndOn,
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ToggleDNDAsync()
+					},
+				},
+				{
+					Label:    "音量 +",
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.AdjustVolumeAsync(1)
+					},
+				},
+				{
+					Label:    "音量 -",
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.AdjustVolumeAsync(-1)
+					},
+				},
+				{
+					Label:    "静音 / 取消静音",
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ToggleMuteAsync()
+					},
+				},
+				{
+					Label:    "播放 / 暂停",
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.MediaPlayPauseAsync()
+					},
+				},
+				{
+					Label:    "立即锁屏休眠",
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.SleepDeviceAsync()
+					},
+				},
+				mygo.Separator(),
+				{
+					Label: "刷新 / 重连设备",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.RefreshDeviceAsync(true)
+					},
+				},
+				{
+					Label: "无线连接与配对...",
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ShowAndFocus()
+						a.post(func() { a.showWireless.Set(true) })
+					},
+				},
 			},
 		},
 		mygo.Separator(),

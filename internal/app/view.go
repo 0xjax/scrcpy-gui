@@ -33,19 +33,22 @@ func (a *App) View() {
 	a.renderEditDialog()
 	a.renderSettingsDialog()
 	a.renderRuntimeDialog()
+	a.renderWirelessDialog()
 }
 
 func (a *App) renderHeader() {
 	ui.Row().Style(headerBarStyle).Children(func() {
 		ui.ButtonBase().
+			Label("设备连接与快捷控制").
 			Style(statusPillStyle).
-			Tooltip("点击刷新手机连接状态").
+			Tooltip("点击管理设备连接、切换多设备与快捷控制").
 			Disabled(a.refreshingDevice).
-			OnClick(func() { a.RefreshDeviceAsync(true) }).
+			Menu(a.buildDeviceMenu).
 			Children(func() {
 				ui.Box().Style(
 					s.Width(8),
 					s.Height(8),
+					s.Shrink(0),
 					s.Radius(999),
 					s.Background(func() s.Color {
 						switch a.device.Get().State {
@@ -64,20 +67,107 @@ func (a *App) renderHeader() {
 						return "正在检测设备..."
 					}
 					return t
-				}).Style(s.FontSize(12), s.SingleLine(true))
+				}).Style(s.FontSize(12), s.SingleLine(true), s.MinWidth(0))
+				ui.Text("▾").Style(s.FontSize(10), s.Shrink(0), s.TextColor(s.Palette.TextMuted))
 			})
 
 		ui.Spacer()
 
-		ui.Button("镜像主屏").
-			Tooltip("镜像手机当前屏幕（不使用虚拟副屏）").
-			OnClick(func() { a.LaunchMainDisplay() })
+		ui.Row().Style(s.Gap(2), s.Align(s.Center)).Children(func() {
+			ui.Button("镜像主屏").
+				Tooltip("镜像手机当前屏幕；右键查看更多快捷操作").
+				ContextMenu(a.buildMirrorMenu).
+				OnClick(func() { a.LaunchMainDisplay() })
+			ui.Button("▾").
+				Label("主屏与通知快捷操作").
+				Tooltip("息屏镜像、查看通知与快捷设置").
+				Style(smallBtnStyle).
+				Menu(a.buildMirrorMenu)
+		})
 
 		ui.Button("设置").
 			OnClick(func() { a.showSettings.Set(true) })
 
 		ui.PrimaryButton("+ 添加").
 			OnClick(func() { a.showAdd.Set(true) })
+	})
+}
+
+func (a *App) buildDeviceMenu(m *ui.Menu) {
+	dev := a.device.Peek()
+	dnd := a.dndEnabled.Peek()
+	connected := dev.State == scrcpy.StateConnected
+
+	if len(dev.Devices) > 1 {
+		for _, d := range dev.Devices {
+			serial := d.Serial
+			m.Item(d.Label).Radio(serial == dev.SelectedSerial).OnClick(func() {
+				a.SelectDevice(serial)
+			})
+		}
+		m.Separator()
+	}
+
+	if !connected && len(dev.MDNSServices) > 0 {
+		for _, svc := range dev.MDNSServices {
+			addr := svc.Address
+			m.Item("重连 " + addr).OnClick(func() {
+				a.ConnectWirelessAsync(addr)
+			})
+		}
+	}
+
+	m.Item("刷新设备 / 扫描无线").OnClick(func() {
+		a.RefreshDeviceAsync(true)
+	})
+	m.Item("无线连接与配对...").OnClick(func() {
+		a.showWireless.Set(true)
+	})
+	m.Separator()
+	m.Item("查看通知（主屏展开）").Trailing("Alt+N").Disabled(!connected).OnClick(func() {
+		a.LaunchNotifications()
+	})
+	m.Item("快捷设置（主屏展开）").Disabled(!connected).OnClick(func() {
+		a.LaunchQuickSettings()
+	})
+	m.Separator()
+	m.Item("勿扰模式").Checked(dnd).Disabled(!connected).OnClick(func() {
+		a.ToggleDNDAsync()
+	})
+	m.Submenu("音量与媒体", func(sm *ui.Menu) {
+		sm.Item("音量 +").Trailing("Alt+↑").Disabled(!connected).OnClick(func() {
+			a.AdjustVolumeAsync(1)
+		})
+		sm.Item("音量 -").Trailing("Alt+↓").Disabled(!connected).OnClick(func() {
+			a.AdjustVolumeAsync(-1)
+		})
+		sm.Item("静音 / 取消静音").Disabled(!connected).OnClick(func() {
+			a.ToggleMuteAsync()
+		})
+		sm.Item("播放 / 暂停").Disabled(!connected).OnClick(func() {
+			a.MediaPlayPauseAsync()
+		})
+	})
+	m.Item("立即锁屏休眠").Disabled(!connected).OnClick(func() {
+		a.SleepDeviceAsync()
+	})
+	m.Separator()
+	m.Item("窗口快捷键：Alt+O 息屏 · Alt+Shift+O 亮屏").Disabled(true)
+}
+
+func (a *App) buildMirrorMenu(m *ui.Menu) {
+	m.Item("镜像主屏").OnClick(func() {
+		a.LaunchMainDisplay()
+	})
+	m.Item("息屏镜像主屏 (-S)").Trailing("Alt+O").OnClick(func() {
+		a.LaunchMainDisplayWithOptions(true)
+	})
+	m.Separator()
+	m.Item("查看通知（主屏展开）").Trailing("Alt+N").OnClick(func() {
+		a.LaunchNotifications()
+	})
+	m.Item("快捷设置（主屏展开）").OnClick(func() {
+		a.LaunchQuickSettings()
 	})
 }
 
@@ -194,6 +284,9 @@ func (a *App) buildCardMenu(m *ui.Menu, card AppCard) {
 	})
 	m.Item("静音启动 (无音频)").OnClick(func() {
 		a.LaunchApp(idx, true)
+	})
+	m.Item("息屏启动 (-S)").OnClick(func() {
+		a.LaunchAppWithOptions(idx, false, true)
 	})
 	m.Separator()
 	m.Item("编辑名称与参数...").OnClick(func() {

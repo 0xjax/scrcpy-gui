@@ -34,8 +34,20 @@ const (
 
 // DeviceStatus summarizes the detected phone connection for the header status pill.
 type DeviceStatus struct {
-	State DeviceConnectionState `json:"state"`
-	Text  string                `json:"text"`
+	State          DeviceConnectionState `json:"state"`
+	Text           string                `json:"text"`
+	Devices        []ConnectedDevice     `json:"devices,omitempty"`
+	SelectedSerial string                `json:"selectedSerial,omitempty"`
+	MDNSServices   []MDNSService         `json:"mdnsServices,omitempty"`
+	AutoConnected  bool                  `json:"autoConnected,omitempty"`
+}
+
+// LaunchOptions overrides per-launch scrcpy flags without mutating saved defaults.
+type LaunchOptions struct {
+	ForceNoAudio       bool
+	ForceTurnScreenOff bool
+	Serial             string
+	WindowTitle        string
 }
 
 // DeviceAppItem describes an installed application discovered via `scrcpy --list-apps`.
@@ -130,26 +142,42 @@ func SplitArgs(raw string) []string {
 	return args
 }
 
-// HasFullscreenFlag checks whether extraArgs requests fullscreen (`-f` or `--fullscreen`).
-func HasFullscreenFlag(extraArgs string) bool {
-	for _, tok := range SplitArgs(extraArgs) {
-		if tok == "-f" || tok == "--fullscreen" {
-			return true
+func hasArgFlag(tokens []string, names ...string) bool {
+	for _, tok := range tokens {
+		for _, name := range names {
+			if tok == name || (strings.HasPrefix(name, "--") && strings.HasPrefix(tok, name+"=")) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+// HasFullscreenFlag checks whether extraArgs requests fullscreen (`-f` or `--fullscreen`).
+func HasFullscreenFlag(extraArgs string) bool {
+	return hasArgFlag(SplitArgs(extraArgs), "-f", "--fullscreen")
+}
+
 // BuildAppArgs constructs argv for launching an app on a scrcpy virtual display.
 func BuildAppArgs(d config.DefaultsConfig, app config.AppEntry, forceNoAudio bool) []string {
+	return BuildAppArgsWithOptions(d, app, LaunchOptions{ForceNoAudio: forceNoAudio})
+}
+
+// BuildAppArgsWithOptions constructs argv for launching an app with optional serial and screen-off overrides.
+func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts LaunchOptions) []string {
+	extra := SplitArgs(app.ExtraArgs)
 	var parts []string
+
+	if serial := strings.TrimSpace(opts.Serial); serial != "" && !hasArgFlag(extra, "-s", "--serial") {
+		parts = append(parts, "-s", serial)
+	}
 
 	disp := strings.TrimSpace(app.Display)
 	if disp == "" {
 		disp = strings.TrimSpace(d.Display)
 	}
 	if disp != "" {
-		if d.FlexDisplay && !HasFullscreenFlag(app.ExtraArgs) {
+		if d.FlexDisplay && !hasArgFlag(extra, "-f", "--fullscreen") {
 			disp = ClampDisplayForFlex(disp)
 		}
 		parts = append(parts, "--new-display="+disp)
@@ -166,6 +194,15 @@ func BuildAppArgs(d config.DefaultsConfig, app config.AppEntry, forceNoAudio boo
 	if d.StayAwake {
 		parts = append(parts, "--stay-awake")
 	}
+	if d.KeepActive && !hasArgFlag(extra, "--keep-active") {
+		parts = append(parts, "--keep-active")
+	}
+	if (d.TurnScreenOff || opts.ForceTurnScreenOff) && !hasArgFlag(extra, "-S", "--turn-screen-off") {
+		parts = append(parts, "--turn-screen-off")
+	}
+	if d.PowerOffOnClose && !hasArgFlag(extra, "--power-off-on-close") {
+		parts = append(parts, "--power-off-on-close")
+	}
 	if d.NoSystemDecorations {
 		parts = append(parts, "--no-vd-system-decorations")
 	}
@@ -174,18 +211,21 @@ func BuildAppArgs(d config.DefaultsConfig, app config.AppEntry, forceNoAudio boo
 	parts = append(parts, "--start-app="+pkg)
 	parts = append(parts, "--vd-name="+SanitizeAsciiName(pkg))
 
-	if app.NoAudio || forceNoAudio {
+	if app.NoAudio || opts.ForceNoAudio {
 		parts = append(parts, "--no-audio")
 	}
 
-	title := strings.TrimSpace(app.Name)
+	title := strings.TrimSpace(opts.WindowTitle)
+	if title == "" {
+		title = strings.TrimSpace(app.Name)
+	}
 	if title == "" {
 		title = pkg
 	}
 	title = strings.ReplaceAll(title, `"`, `'`)
 	parts = append(parts, "--window-title="+title)
 
-	if extra := SplitArgs(app.ExtraArgs); len(extra) > 0 {
+	if len(extra) > 0 {
 		parts = append(parts, extra...)
 	}
 	return parts
@@ -193,14 +233,36 @@ func BuildAppArgs(d config.DefaultsConfig, app config.AppEntry, forceNoAudio boo
 
 // BuildMirrorArgs constructs argv for mirroring the phone's main screen.
 func BuildMirrorArgs(d config.DefaultsConfig) []string {
+	return BuildMirrorArgsWithOptions(d, LaunchOptions{})
+}
+
+// BuildMirrorArgsWithOptions constructs argv for mirroring the main screen with optional serial and screen-off overrides.
+func BuildMirrorArgsWithOptions(d config.DefaultsConfig, opts LaunchOptions) []string {
 	var parts []string
+	if serial := strings.TrimSpace(opts.Serial); serial != "" {
+		parts = append(parts, "-s", serial)
+	}
 	if bitrate := strings.TrimSpace(d.Bitrate); bitrate != "" {
 		parts = append(parts, "-b"+bitrate)
 	}
 	if d.StayAwake {
 		parts = append(parts, "--stay-awake")
 	}
-	parts = append(parts, "--window-title=手机主屏")
+	if d.KeepActive {
+		parts = append(parts, "--keep-active")
+	}
+	if d.TurnScreenOff || opts.ForceTurnScreenOff {
+		parts = append(parts, "--turn-screen-off")
+	}
+	if d.PowerOffOnClose {
+		parts = append(parts, "--power-off-on-close")
+	}
+	title := strings.TrimSpace(opts.WindowTitle)
+	if title == "" {
+		title = "手机主屏"
+	}
+	title = strings.ReplaceAll(title, `"`, `'`)
+	parts = append(parts, "--window-title="+title)
 	return parts
 }
 
@@ -354,7 +416,7 @@ func RunCommandCapture(ctx context.Context, exePath string, args []string, worki
 	}
 }
 
-// QueryDeviceStatus runs `adb devices -l` and interprets USB/wireless connection state.
+// QueryDeviceStatus runs `adb devices -l` and auto-recovers wireless endpoints via mDNS when disconnected.
 func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 	adbExe := runtime.AdbExe(p)
 	if _, err := os.Stat(adbExe); err != nil {
@@ -365,12 +427,42 @@ func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 	if res.TimedOut {
 		return DeviceStatus{State: StateDisconnected, Text: "ADB 检测超时"}
 	}
-	return ParseDeviceStatusOutput(res.Output)
+	st := ParseDeviceStatusOutput(res.Output)
+	if st.State == StateConnected || st.State == StateUnauthorized {
+		return st
+	}
+
+	services := QueryMDNSServices(ctx, p)
+	if len(services) > 0 {
+		reconnected := false
+		for i := 0; i < len(services) && i < 3; i++ {
+			if _, connErr := ConnectWireless(ctx, p, services[i].Address); connErr == nil {
+				reconnected = true
+				break
+			}
+		}
+		if reconnected {
+			res2 := RunCommandCapture(ctx, adbExe, []string{"devices", "-l"}, filepath.Dir(adbExe), 3*time.Second)
+			if !res2.TimedOut {
+				st2 := ParseDeviceStatusOutput(res2.Output)
+				if st2.State == StateConnected {
+					st2.AutoConnected = true
+					st2.MDNSServices = services
+					return st2
+				}
+			}
+		}
+		st.MDNSServices = services
+		if st.State == StateDisconnected {
+			st.Text = "发现无线设备（点击重连）"
+		}
+	}
+	return st
 }
 
 // ParseDeviceStatusOutput parses `adb devices -l` stdout into DeviceStatus.
 func ParseDeviceStatusOutput(output string) DeviceStatus {
-	var connectedLabels []string
+	var devices []ConnectedDevice
 	hasUnauthorized := false
 	hasOffline := false
 
@@ -406,7 +498,13 @@ func ParseDeviceStatusOutput(output string) DeviceStatus {
 			if isTCP {
 				suffix = " · 无线"
 			}
-			connectedLabels = append(connectedLabels, model+suffix)
+			devices = append(devices, ConnectedDevice{
+				Serial:     serial,
+				State:      "device",
+				Model:      model,
+				IsWireless: isTCP,
+				Label:      model + suffix,
+			})
 		case strings.EqualFold(state, "unauthorized"):
 			hasUnauthorized = true
 		case strings.EqualFold(state, "offline"):
@@ -415,10 +513,20 @@ func ParseDeviceStatusOutput(output string) DeviceStatus {
 	}
 
 	switch {
-	case len(connectedLabels) == 1:
-		return DeviceStatus{State: StateConnected, Text: connectedLabels[0]}
-	case len(connectedLabels) > 1:
-		return DeviceStatus{State: StateConnected, Text: fmt.Sprintf("已连接 %d 台设备", len(connectedLabels))}
+	case len(devices) == 1:
+		return DeviceStatus{
+			State:          StateConnected,
+			Text:           devices[0].Label,
+			Devices:        devices,
+			SelectedSerial: devices[0].Serial,
+		}
+	case len(devices) > 1:
+		return DeviceStatus{
+			State:          StateConnected,
+			Text:           fmt.Sprintf("已连接 %d 台设备", len(devices)),
+			Devices:        devices,
+			SelectedSerial: devices[0].Serial,
+		}
 	case hasUnauthorized:
 		return DeviceStatus{State: StateUnauthorized, Text: "设备未授权（请在手机点允许）"}
 	case hasOffline:
@@ -439,8 +547,13 @@ func extractTokenValue(tokens []string, prefix string) string {
 
 // FetchInstalledApps invokes `scrcpy --list-apps` and returns sorted user+system apps.
 func FetchInstalledApps(ctx context.Context, p *paths.Paths) ([]DeviceAppItem, error) {
+	return FetchInstalledAppsForDevice(ctx, p, "")
+}
+
+// FetchInstalledAppsForDevice invokes `scrcpy [-s serial] --list-apps` and returns sorted user+system apps.
+func FetchInstalledAppsForDevice(ctx context.Context, p *paths.Paths, serial string) ([]DeviceAppItem, error) {
 	scrcpyExe := runtime.ScrcpyExe(p)
-	res := RunCommandCapture(ctx, scrcpyExe, []string{"--list-apps"}, filepath.Dir(scrcpyExe), 25*time.Second)
+	res := RunCommandCapture(ctx, scrcpyExe, adbArgs(serial, "--list-apps"), filepath.Dir(scrcpyExe), 25*time.Second)
 	items := ParseInstalledAppsOutput(res.Output)
 	if len(items) == 0 {
 		if res.TimedOut {

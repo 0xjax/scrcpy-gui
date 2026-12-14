@@ -39,8 +39,11 @@ func TestBuildAppArgsAndFlexClamping(t *testing.T) {
 	d := config.DefaultDefaults()
 
 	normal := BuildAppArgs(d, config.AppEntry{Name: "Test", Package: "com.example.test"}, false)
-	if !slices.Contains(normal, "-x") || !slices.Contains(normal, "--stay-awake") || !slices.Contains(normal, "--no-vd-system-decorations") {
+	if !slices.Contains(normal, "-x") || !slices.Contains(normal, "--stay-awake") || !slices.Contains(normal, "--keep-active") || !slices.Contains(normal, "--no-vd-system-decorations") {
 		t.Fatalf("unexpected normal args: %v", normal)
+	}
+	if slices.Contains(normal, "--turn-screen-off") || slices.Contains(normal, "--power-off-on-close") {
+		t.Fatalf("screen-off flags should be disabled by default: %v", normal)
 	}
 	if !slices.Contains(normal, "--start-app=com.example.test") || !slices.Contains(normal, "--window-title=Test") {
 		t.Fatalf("missing start-app/window-title: %v", normal)
@@ -63,8 +66,46 @@ func TestBuildAppArgsAndFlexClamping(t *testing.T) {
 	}
 
 	mirror := BuildMirrorArgs(d)
-	if !slices.Contains(mirror, "-b16M") || !slices.Contains(mirror, "--window-title=手机主屏") {
+	if !slices.Contains(mirror, "-b16M") || !slices.Contains(mirror, "--keep-active") || !slices.Contains(mirror, "--window-title=手机主屏") {
 		t.Fatalf("mirror args mismatch: %v", mirror)
+	}
+}
+
+func TestBuildArgsWithScreenOffAndSerial(t *testing.T) {
+	d := config.DefaultDefaults()
+	d.TurnScreenOff = true
+	d.PowerOffOnClose = true
+
+	args := BuildAppArgsWithOptions(d, config.AppEntry{Name: "App", Package: "com.example.app"}, LaunchOptions{
+		Serial: "DEMO0001",
+	})
+	if len(args) < 2 || args[0] != "-s" || args[1] != "DEMO0001" {
+		t.Fatalf("expected leading -s DEMO0001, got %v", args)
+	}
+	if !slices.Contains(args, "--turn-screen-off") || !slices.Contains(args, "--power-off-on-close") || !slices.Contains(args, "--keep-active") {
+		t.Fatalf("expected screen-off and keep-active flags, got %v", args)
+	}
+
+	// ExtraArgs overriding -s and -S should not emit duplicates.
+	dedup := BuildAppArgsWithOptions(d, config.AppEntry{
+		Name:      "App",
+		Package:   "com.example.app",
+		ExtraArgs: "-s CUSTOM99 -S --keep-active",
+	}, LaunchOptions{
+		Serial:             "DEMO0001",
+		ForceTurnScreenOff: true,
+	})
+	if slices.Contains(dedup, "DEMO0001") || slices.Contains(dedup, "--turn-screen-off") {
+		t.Fatalf("expected ExtraArgs -s/-S to suppress duplicate flags, got %v", dedup)
+	}
+
+	dOff := config.DefaultDefaults()
+	mirrorOff := BuildMirrorArgsWithOptions(dOff, LaunchOptions{
+		Serial:             "192.168.1.50:5555",
+		ForceTurnScreenOff: true,
+	})
+	if len(mirrorOff) < 2 || mirrorOff[0] != "-s" || mirrorOff[1] != "192.168.1.50:5555" || !slices.Contains(mirrorOff, "--turn-screen-off") {
+		t.Fatalf("mirror options mismatch: %v", mirrorOff)
 	}
 }
 
@@ -90,13 +131,98 @@ func TestParseDeviceStatusOutput(t *testing.T) {
 	out := "List of devices attached\n" +
 		"adb-DEMO0001-mock01._adb-tls-connect._tcp\tdevice product:husky model:Pixel_8 device:husky\n"
 	st := ParseDeviceStatusOutput(out)
-	if st.State != StateConnected || st.Text != "Pixel 8 · 无线" {
+	if st.State != StateConnected || st.Text != "Pixel 8 · 无线" || len(st.Devices) != 1 || st.SelectedSerial != "adb-DEMO0001-mock01._adb-tls-connect._tcp" {
 		t.Fatalf("unexpected parsed status: %+v", st)
+	}
+
+	multi := "List of devices attached\n" +
+		"USB0001\tdevice product:akita model:Pixel_8a device:akita\n" +
+		"192.168.1.50:34023\tdevice product:husky model:Pixel_8 device:husky\n"
+	multiSt := ParseDeviceStatusOutput(multi)
+	if multiSt.State != StateConnected || multiSt.Text != "已连接 2 台设备" || len(multiSt.Devices) != 2 || multiSt.SelectedSerial != "USB0001" {
+		t.Fatalf("unexpected multi-device status: %+v", multiSt)
+	}
+	if multiSt.Devices[0].IsWireless || !multiSt.Devices[1].IsWireless {
+		t.Fatalf("unexpected wireless flags in devices: %+v", multiSt.Devices)
 	}
 
 	unauth := ParseDeviceStatusOutput("List of devices attached\nXYZ123 unauthorized\n")
 	if unauth.State != StateUnauthorized {
 		t.Fatalf("expected unauthorized, got %+v", unauth)
+	}
+}
+
+func TestWirelessParsersAndValidation(t *testing.T) {
+	mdnsRaw := "List of discovered mdns services\n" +
+		"adb-DEMO0001-pair\t_adb-tls-pairing._tcp\t192.168.1.50:39999\n" +
+		"adb-DEMO0001-conn\t_adb-tls-connect._tcp\t192.168.1.50:34023\n" +
+		"adb-DEMO0001-dup\t_adb-tls-connect._tcp\t192.168.1.50:34023\n" +
+		"adb-DEMO0002-tcp\t_adb._tcp.\t192.168.1.66:5555\n"
+	services := ParseMDNSServicesOutput(mdnsRaw)
+	if len(services) != 2 || services[0].Address != "192.168.1.50:34023" || services[1].Address != "192.168.1.66:5555" {
+		t.Fatalf("unexpected mDNS services: %+v", services)
+	}
+
+	if got, err := NormalizeWirelessAddr("192.168.1.50", "5555"); err != nil || got != "192.168.1.50:5555" {
+		t.Fatalf("NormalizeWirelessAddr default port failed: %q, err=%v", got, err)
+	}
+	if got, err := NormalizeWirelessAddr("192.168.1.50:34023", "5555"); err != nil || got != "192.168.1.50:34023" {
+		t.Fatalf("NormalizeWirelessAddr explicit port failed: %q, err=%v", got, err)
+	}
+	if _, err := NormalizeWirelessAddr("192.168.1.50", ""); err == nil {
+		t.Fatal("expected error when port missing with empty defaultPort")
+	}
+	if _, err := NormalizeWirelessAddr("192.168.1.50:99999", "5555"); err == nil {
+		t.Fatal("expected error for out-of-range port")
+	}
+	if _, err := NormalizeWirelessAddr("192.168.1.50;rm", "5555"); err == nil {
+		t.Fatal("expected error for shell metacharacters")
+	}
+	if _, err := NormalizeWirelessAddr("", "5555"); err == nil {
+		t.Fatal("expected error for empty address")
+	}
+
+	if !IsValidPairingCode("123456") || !IsValidPairingCode(" 004219 ") || !IsValidPairingCode("12345678") {
+		t.Fatal("expected valid pairing codes to pass")
+	}
+	if IsValidPairingCode("123") || IsValidPairingCode("12ab56") || IsValidPairingCode("123456789") {
+		t.Fatal("expected invalid pairing codes to fail")
+	}
+
+	routeOut := "127.0.0.0/8 dev lo scope link src 127.0.0.1\n192.168.1.0/24 dev wlan0 proto kernel scope link src 192.168.1.50\n"
+	if ip := ParseDeviceIPv4(routeOut, ""); ip != "192.168.1.50" {
+		t.Fatalf("ParseDeviceIPv4 route failed: got %q", ip)
+	}
+	addrOut := "2: wlan0: <BROADCAST,MULTICAST,UP>\n    inet 10.0.0.42/24 brd 10.0.0.255 scope global wlan0\n"
+	if ip := ParseDeviceIPv4("", addrOut); ip != "10.0.0.42" {
+		t.Fatalf("ParseDeviceIPv4 addr fallback failed: got %q", ip)
+	}
+
+	if ok, _ := ParseADBConnectResult("connected to 192.168.1.50:5555", 0); !ok {
+		t.Fatal("expected connected result to pass")
+	}
+	if ok, _ := ParseADBConnectResult("already connected to 192.168.1.50:5555", 0); !ok {
+		t.Fatal("expected already connected result to pass")
+	}
+	if ok, _ := ParseADBConnectResult("failed to connect to 192.168.1.50:5555", 0); ok {
+		t.Fatal("expected exit-0 failed to connect to be rejected")
+	}
+	if ok, _ := ParseADBConnectResult("cannot connect to 192.168.1.50:5555: Connection refused", 0); ok {
+		t.Fatal("expected cannot connect to be rejected")
+	}
+
+	if ok, _ := ParseADBPairResult("Successfully paired to 192.168.1.50:37123 [guid=adb-DEMO0001]", 0); !ok {
+		t.Fatal("expected pair success")
+	}
+	if ok, _ := ParseADBPairResult("Failed: Wrong password or connection was dropped", 0); ok {
+		t.Fatal("expected pair failure")
+	}
+
+	if !slices.Equal(adbArgs("", "get-state"), []string{"get-state"}) {
+		t.Fatalf("unexpected empty serial adbArgs")
+	}
+	if !slices.Equal(adbArgs("DEMO0001", "get-state"), []string{"-s", "DEMO0001", "get-state"}) {
+		t.Fatalf("unexpected serial adbArgs")
 	}
 }
 

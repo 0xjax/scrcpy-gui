@@ -6,7 +6,7 @@
   "icon": "resources/icon.png",
   "out": "build",
   "windows": {
-    "displayName": "Scrcpy 应用启动器"
+    "displayName": "ScrcpyApps"
   },
   "linux": {
     "webview": false
