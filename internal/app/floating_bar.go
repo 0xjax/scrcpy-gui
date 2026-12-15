@@ -18,13 +18,10 @@ import (
 const (
 	floatingBarHeight       = 40
 	dockedBarHeight         = 26
-	floatingControlFlyoutW  = 356
-	floatingControlFlyoutH  = 542
+	floatingControlFlyoutW  = 376
+	floatingControlFlyoutH  = 560
 	floatingAppsFlyoutW     = 344
 	floatingAppsFlyoutH     = 420
-	floatingInputFlyoutW    = 368
-	floatingInputFlyoutH    = 98
-	floatingInputFlyoutWarnH = 148
 	floatingBarModeTitlebar = "titlebar"
 	floatingBarModeFloating = "floating"
 	floatingBarModeOff      = "off"
@@ -49,7 +46,7 @@ func estimateFloatingLabelWidth(label string) int {
 
 // ComputeFloatingBarWidthForState computes the compact tight-fitting DIP width of the desktop floating pill.
 func ComputeFloatingBarWidthForState(label string, connected, hasBattery bool, batteryPct int, hasDND, hasNotifDot bool, runningCount int) int {
-	w := 152 + estimateFloatingLabelWidth(label)
+	w := 180 + estimateFloatingLabelWidth(label)
 	if connected && hasBattery {
 		if batteryPct >= 100 {
 			w += 52
@@ -70,7 +67,7 @@ func ComputeFloatingBarWidthForState(label string, connected, hasBattery bool, b
 			w += 34
 		}
 	}
-	return max(190, min(w, 360))
+	return max(218, min(w, 432))
 }
 
 // ComputeFloatingBarWidth computes the compact fixed-chrome DIP width of the desktop floating pill.
@@ -86,8 +83,9 @@ func ComputeFloatingBarWidth(connected, hasBattery, hasDND, hasRunning bool) int
 	return ComputeFloatingBarWidthForState(label, connected, hasBattery, 80, hasDND, false, running)
 }
 
-// ComputeTitleBarPillWidths computes full and compact DIP widths for the titlebar-docked control pill.
-func ComputeTitleBarPillWidths(label string, connected, hasBattery bool, batteryPct int, hasDND, hasNotifDot bool, runningCount int) (fullW, compactW int) {
+// ComputeTitleBarPillWidthTiers computes full, compact (no device name), and minimal (also no main-window button)
+// DIP widths for the titlebar-docked control bar.
+func ComputeTitleBarPillWidthTiers(label string, connected, hasBattery bool, batteryPct int, hasDND, hasNotifDot bool, runningCount int) (fullW, compactW, minW int) {
 	extra := 0
 	if connected && hasBattery {
 		if batteryPct >= 100 {
@@ -109,8 +107,15 @@ func ComputeTitleBarPillWidths(label string, connected, hasBattery bool, battery
 			extra += 32
 		}
 	}
-	fullW = max(156, min(94+estimateFloatingLabelWidth(label)+extra, 340))
-	compactW = max(72, min(72+extra, fullW))
+	fullW = max(183, min(121+estimateFloatingLabelWidth(label)+extra, 383))
+	compactW = max(99, min(99+extra, fullW))
+	minW = max(72, min(72+extra, compactW))
+	return fullW, compactW, minW
+}
+
+// ComputeTitleBarPillWidths computes full and compact DIP widths for the titlebar-docked control pill.
+func ComputeTitleBarPillWidths(label string, connected, hasBattery bool, batteryPct int, hasDND, hasNotifDot bool, runningCount int) (fullW, compactW int) {
+	fullW, compactW, _ = ComputeTitleBarPillWidthTiers(label, connected, hasBattery, batteryPct, hasDND, hasNotifDot, runningCount)
 	return fullW, compactW
 }
 
@@ -431,7 +436,7 @@ func (a *App) syncFloatingBarOnMain() {
 	}
 
 	var flyoutHWND uintptr
-	if fly != nil && fly.IsVisible() && (flyKind == "control" || flyKind == "apps" || flyKind == "input") {
+	if fly != nil && fly.IsVisible() && (flyKind == "control" || flyKind == "apps") {
 		flyoutHWND = fly.NativeHandle()
 	}
 
@@ -468,7 +473,7 @@ func (a *App) syncFloatingBarOnMain() {
 		}
 
 		if hostInfo.HasCaption {
-			fullW, compactW := ComputeTitleBarPillWidths(
+			fullW, compactW, minW := ComputeTitleBarPillWidthTiers(
 				st.Text,
 				st.State == scrcpy.StateConnected,
 				qs.BatteryKnown,
@@ -487,6 +492,7 @@ func (a *App) syncFloatingBarOnMain() {
 				TitleRuneLen:    hostInfo.TitleRuneLen,
 				FullWidthDIP:    fullW,
 				CompactWidthDIP: compactW,
+				MinWidthDIP:     minW,
 				BarHeightDIP:    dockedBarHeight,
 			})
 			if !placement.OK {
@@ -499,6 +505,7 @@ func (a *App) syncFloatingBarOnMain() {
 
 			a.barDocked.Set(true)
 			a.barCompact.Set(placement.Compact)
+			a.barHideMain.Set(placement.HideSecondary)
 			if dark, known := titleBarDarkMap[hostInfo.HWND]; known {
 				a.barHostDark.Set(dark)
 				a.barHostThemeKnown.Set(true)
@@ -507,7 +514,9 @@ func (a *App) syncFloatingBarOnMain() {
 			}
 
 			initW := fullW
-			if placement.Compact {
+			if placement.HideSecondary {
+				initW = minW
+			} else if placement.Compact {
 				initW = compactW
 			}
 			fw = a.ensureFloatingWindowCreated(initW, dockedBarHeight, defaultFloatingBarPosition(initW, dockedBarHeight))
@@ -542,6 +551,7 @@ func (a *App) syncFloatingBarOnMain() {
 
 	a.barDocked.Set(false)
 	a.barCompact.Set(false)
+	a.barHideMain.Set(false)
 	a.barHostThemeKnown.Set(false)
 
 	initW := ComputeFloatingBarWidthForState(
@@ -713,20 +723,18 @@ func (a *App) closeBarAnchoredFlyout() {
 	a.mu.Lock()
 	kind := a.floatingFlyoutKindCur
 	a.mu.Unlock()
-	if kind == "control" || kind == "apps" || kind == "input" {
+	if kind == "control" || kind == "apps" {
 		a.CloseFloatingFlyout()
 	}
 }
 
-// ToggleFloatingFlyout toggles or switches the standalone Flyout ("control", "apps", or "input") anchored to floatingWin.
+// ToggleFloatingFlyout toggles or switches the standalone Flyout ("control" or "apps") anchored to floatingWin.
 func (a *App) ToggleFloatingFlyout(kind string, anchor mygo.Rectangle) {
 	if !mygo.App.IsReady() {
 		return
 	}
 	a.post(func() {
-		switch kind {
-		case "apps", "input":
-		default:
+		if kind != "apps" {
 			kind = "control"
 		}
 		a.mu.Lock()
@@ -755,12 +763,6 @@ func (a *App) ToggleFloatingFlyout(kind string, anchor mygo.Rectangle) {
 		case "apps":
 			w, h = floatingAppsFlyoutW, floatingAppsFlyoutH
 			view = ui.View(a.FloatingAppsFlyoutView)
-		case "input":
-			a.inputNotice.Set("")
-			a.inputSubmitting.Set(false)
-			a.submittingInput.Store(false)
-			w, h = floatingInputFlyoutW, a.initialInputFlyoutHeight()
-			view = ui.View(a.FloatingTextInputFlyoutView)
 		default:
 			kind = "control"
 			w, h = floatingControlFlyoutW, floatingControlFlyoutH
@@ -786,18 +788,15 @@ func (a *App) ToggleFloatingFlyout(kind string, anchor mygo.Rectangle) {
 			Content:   view,
 		})
 		a.bindFloatingFlyoutLifecycle(fly, kind)
-		switch kind {
-		case "control":
+		if kind == "control" {
 			switch a.controlCenterTab.Peek() {
 			case 1:
-				a.RefreshNotificationsAsync()
+				a.EnsureNotificationsFreshAsync()
 			case 2:
-				a.RefreshBackgroundAppsAsync()
+				a.EnsureBackgroundAppsFreshAsync()
 			default:
 				a.RefreshQuickStateAsync()
 			}
-		case "input":
-			a.RefreshInputLockStateAsync()
 		}
 	})
 }
@@ -813,11 +812,6 @@ func (a *App) OpenTrayControlCenterFlyout(tab int, fromMenu bool) {
 // OpenTrayQuickAppsFlyout opens the standalone Quick Apps Flyout anchored to the system tray icon.
 func (a *App) OpenTrayQuickAppsFlyout(fromMenu bool) {
 	a.openTrayFlyout("tray-apps", 0, fromMenu)
-}
-
-// OpenTrayTextInputFlyout opens the Quick Chinese Input flyout anchored to the system tray icon.
-func (a *App) OpenTrayTextInputFlyout(fromMenu bool) {
-	a.openTrayFlyout("tray-input", 0, fromMenu)
 }
 
 func (a *App) openTrayFlyout(kind string, tab int, fromMenu bool) {
@@ -850,16 +844,9 @@ func (a *App) openTrayFlyout(kind string, tab int, fromMenu bool) {
 
 		w, h := floatingControlFlyoutW, floatingControlFlyoutH
 		view := ui.View(a.FloatingControlCenterFlyoutView)
-		switch kind {
-		case "tray-apps":
+		if kind == "tray-apps" {
 			w, h = floatingAppsFlyoutW, floatingAppsFlyoutH
 			view = ui.View(a.FloatingAppsFlyoutView)
-		case "tray-input":
-			a.inputNotice.Set("")
-			a.inputSubmitting.Set(false)
-			a.submittingInput.Store(false)
-			w, h = floatingInputFlyoutW, a.initialInputFlyoutHeight()
-			view = ui.View(a.FloatingTextInputFlyoutView)
 		}
 
 		fly := mygo.NewFlyout(mygo.FlyoutOptions{
@@ -873,18 +860,15 @@ func (a *App) openTrayFlyout(kind string, tab int, fromMenu bool) {
 			Content:   view,
 		})
 		a.bindFloatingFlyoutLifecycle(fly, kind)
-		switch kind {
-		case "tray-control":
+		if kind == "tray-control" {
 			switch a.controlCenterTab.Peek() {
 			case 1:
-				a.RefreshNotificationsAsync()
+				a.EnsureNotificationsFreshAsync()
 			case 2:
-				a.RefreshBackgroundAppsAsync()
+				a.EnsureBackgroundAppsFreshAsync()
 			default:
 				a.RefreshQuickStateAsync()
 			}
-		case "tray-input":
-			a.RefreshInputLockStateAsync()
 		}
 	})
 }
@@ -898,14 +882,6 @@ func (a *App) bindFloatingFlyoutLifecycle(fly *mygo.Window, kind string) {
 	a.lastFlyoutClosedKind = ""
 	a.mu.Unlock()
 	a.floatingFlyoutKind.Set(kind)
-
-	if kind == "input" || kind == "tray-input" {
-		fly.OnClose(func(e *mygo.CloseEvent) {
-			if !a.quitting.Load() && a.inputPinned.Peek() {
-				e.PreventDefault()
-			}
-		})
-	}
 
 	fly.OnClosed(func() {
 		a.mu.Lock()
@@ -1052,9 +1028,6 @@ func (a *App) buildFloatingBarMenu(m *ui.Menu) {
 	m.Item("快速打开应用...").Icon(micoWindow).OnClick(func() {
 		a.ToggleFloatingFlyout("apps", anchor)
 	})
-	m.Item("快捷中文输入...").Icon(micoKeyboard).OnClick(func() {
-		a.ToggleFloatingFlyout("input", anchor)
-	})
 	m.Item("截屏复制到剪贴板").Icon(micoCamera).Disabled(!connected).OnClick(func() {
 		a.CaptureScreenshotToClipboardAsync()
 	})
@@ -1167,7 +1140,7 @@ func (a *App) FloatingBarView() {
 
 	ui.Show(a.barDocked, func() {
 		var pillBtnEl ui.Element
-		var inputBtnEl ui.Element
+		var appsBtnEl ui.Element
 		ui.Row().
 			ContextMenu(a.buildFloatingBarMenu).
 			Style(
@@ -1225,24 +1198,37 @@ func (a *App) FloatingBarView() {
 					})
 
 				ui.ButtonBase().
-					Ref(&inputBtnEl).
-					Label("快捷中文输入").
+					Ref(&appsBtnEl).
+					Label("打开应用").
 					Style(s.Dynamic(func() s.Attr {
-						if a.floatingFlyoutKind.Get() == "input" {
+						if a.floatingFlyoutKind.Get() == "apps" {
 							return dockedIconBtnActiveStyle
 						}
 						return dockedIconBtnStyle
 					})).
 					OnClick(func() {
-						a.ToggleFloatingFlyout("input", elementBoundsRect(inputBtnEl))
+						a.ToggleFloatingFlyout("apps", elementBoundsRect(appsBtnEl))
 					}).
 					Children(func() {
-						ui.Icon(icoKeyboard).Style(s.Width(12), s.Height(12))
+						ui.Icon(icoGrid).Style(s.Width(12), s.Height(12))
 					})
+
+				ui.Show(func() bool { return !a.barHideMain.Get() }, func() {
+					ui.ButtonBase().
+						Label("打开主窗口").
+						Style(dockedIconBtnStyle).
+						OnClick(func() {
+							a.CloseFloatingFlyout()
+							a.ShowAndFocus()
+						}).
+						Children(func() {
+							ui.Icon(icoExternalLink).Style(s.Width(12), s.Height(12))
+						})
+				})
 			})
 	}, func() {
 		var pillBtnEl ui.Element
-		var inputBtnEl ui.Element
+		var appsBtnEl ui.Element
 		ui.Row().
 			Style(
 				s.Width(s.Fill),
@@ -1314,19 +1300,30 @@ func (a *App) FloatingBarView() {
 							})
 
 						ui.ButtonBase().
-							Ref(&inputBtnEl).
-							Label("快捷中文输入").
+							Ref(&appsBtnEl).
+							Label("打开应用").
 							Style(s.Dynamic(func() s.Attr {
-								if a.floatingFlyoutKind.Get() == "input" {
+								if a.floatingFlyoutKind.Get() == "apps" {
 									return floatingIconBtnActiveStyle
 								}
 								return floatingIconBtnStyle
 							})).
 							OnClick(func() {
-								a.ToggleFloatingFlyout("input", elementBoundsRect(inputBtnEl))
+								a.ToggleFloatingFlyout("apps", elementBoundsRect(appsBtnEl))
 							}).
 							Children(func() {
-								ui.Icon(icoKeyboard).Style(s.Width(13), s.Height(13))
+								ui.Icon(icoGrid).Style(s.Width(13), s.Height(13))
+							})
+
+						ui.ButtonBase().
+							Label("打开主窗口").
+							Style(floatingIconBtnStyle).
+							OnClick(func() {
+								a.CloseFloatingFlyout()
+								a.ShowAndFocus()
+							}).
+							Children(func() {
+								ui.Icon(icoExternalLink).Style(s.Width(13), s.Height(13))
 							})
 					})
 			})
@@ -1337,17 +1334,15 @@ func (a *App) FloatingBarView() {
 func (a *App) FloatingControlCenterFlyoutView() {
 	c := ui.Current()
 	c.SetThemes(appLightTheme, appDarkTheme)
-	c.Root().Style(s.Background(s.Palette.Surface))
+	c.Root().Style(s.Background(dialogCanvasBg))
 
 	a.mu.Lock()
 	a.flyoutCtx = c
-	a.flyoutIsInput = false
 	a.mu.Unlock()
 	ui.OnCleanup(func() {
 		a.mu.Lock()
 		if a.flyoutCtx == c {
 			a.flyoutCtx = nil
-			a.flyoutIsInput = false
 		}
 		a.mu.Unlock()
 	})
@@ -1357,9 +1352,11 @@ func (a *App) FloatingControlCenterFlyoutView() {
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Background(s.Palette.Surface),
-		s.Padding(12),
-		s.Gap(8),
+		s.Background(dialogCanvasBg),
+		s.BorderWidth(1),
+		s.BorderColor(surfaceControlBorder),
+		s.Padding(0),
+		s.Gap(0),
 	).Children(func() {
 		a.renderControlCenterContent(a.CloseFloatingFlyout)
 	})
@@ -1369,17 +1366,15 @@ func (a *App) FloatingControlCenterFlyoutView() {
 func (a *App) FloatingAppsFlyoutView() {
 	c := ui.Current()
 	c.SetThemes(appLightTheme, appDarkTheme)
-	c.Root().Style(s.Background(s.Palette.Surface))
+	c.Root().Style(s.Background(dialogCanvasBg))
 
 	a.mu.Lock()
 	a.flyoutCtx = c
-	a.flyoutIsInput = false
 	a.mu.Unlock()
 	ui.OnCleanup(func() {
 		a.mu.Lock()
 		if a.flyoutCtx == c {
 			a.flyoutCtx = nil
-			a.flyoutIsInput = false
 		}
 		a.mu.Unlock()
 	})
@@ -1406,11 +1401,22 @@ func (a *App) FloatingAppsFlyoutView() {
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		s.Background(s.Palette.Surface),
-		s.Padding(12),
-		s.Gap(8),
+		s.Background(dialogCanvasBg),
+		s.BorderWidth(1),
+		s.BorderColor(surfaceControlBorder),
+		s.Padding(0),
+		s.Gap(0),
 	).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Gap(6),
+			s.Padding(10, 12),
+			s.Background(dialogChromeBg),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(s.Palette.Border),
+			s.NoShrink(true),
+		).Children(func() {
 			ui.Text("打开应用").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.NoShrink(true))
 			ui.Spacer()
 			ui.ButtonBase().
@@ -1438,325 +1444,108 @@ func (a *App) FloatingAppsFlyoutView() {
 				})
 		})
 
-		ui.SearchField(query).
-			Placeholder("搜索应用，回车直接打开...").
-			OnSubmit(func() {
-				list := filtered.Peek()
-				if len(list) > 0 {
-					idx := a.cardIndexByKey(list[0].Key)
-					if idx < 0 {
-						idx = list[0].Index
+		ui.Column().Style(
+			s.Grow(1),
+			s.Width(s.Fill),
+			s.MinHeight(0),
+			s.Padding(10, 12),
+			s.Gap(8),
+		).Children(func() {
+			ui.SearchField(query).
+				Placeholder("搜索应用，回车直接打开...").
+				OnSubmit(func() {
+					list := filtered.Peek()
+					if len(list) > 0 {
+						idx := a.cardIndexByKey(list[0].Key)
+						if idx < 0 {
+							idx = list[0].Index
+						}
+						a.CloseFloatingFlyout()
+						a.LaunchApp(idx, false)
 					}
-					a.CloseFloatingFlyout()
-					a.LaunchApp(idx, false)
-				}
-			}).
-			Label("快速搜索应用").
-			AutoFocus().
-			Style(s.Width(s.Fill))
+				}).
+				Label("快速搜索应用").
+				AutoFocus().
+				Style(inputPolishedStyle, s.Padding(6, 26, 6, 28), s.Width(s.Fill))
 
-		ui.Show(func() bool { return len(filtered.Get()) == 0 }, func() {
-			ui.Column().Style(
-				sectionBoxStyle,
-				s.Grow(1),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.Gap(8),
-				s.Padding(18),
-			).Children(func() {
-				ui.Icon(icoSearch).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.TextMuted))
-				ui.Text(func() string {
-					if len(a.cards.Get()) == 0 {
-						return "还没有添加任何应用"
-					}
-					return "未找到匹配的应用"
-				}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
-				ui.Button("添加应用").Style(smallBtnStyle).OnClick(func() {
-					a.CloseFloatingFlyout()
-					a.ShowAndFocus()
-					a.showAdd.Set(true)
-				})
-			})
-		}, func() {
-			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-				ui.Box().Style(
-					s.Width(s.Fill),
-					s.Columns(s.Repeat(3, s.Fr(1))),
-					s.Gap(7),
+			ui.Show(func() bool { return len(filtered.Get()) == 0 }, func() {
+				ui.Column().Style(
+					sectionBoxStyle,
+					s.Grow(1),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Gap(8),
+					s.Padding(18),
 				).Children(func() {
-					ui.For(filtered, func(card AppCard) string { return card.Key }, func(card AppCard) {
-						cardKey := card.Key
-						pkg := strings.TrimSpace(card.Entry.Package)
-						label := strings.TrimSpace(card.Entry.Name)
-						if label == "" {
-							label = pkg
+					ui.Icon(icoSearch).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.TextMuted))
+					ui.Text(func() string {
+						if len(a.cards.Get()) == 0 {
+							return "还没有添加任何应用"
 						}
-						resolveCard := func() AppCard {
-							if latest, ok := a.cardByKey(cardKey); ok {
-								return latest
-							}
-							return card
-						}
-
-						ui.ButtonBase().
-							Label(label).
-							Tooltip(label + "\n" + pkg).
-							Style(floatingQuickCardStyle).
-							OnClick(func() {
-								idx := a.cardIndexByKey(cardKey)
-								if idx < 0 {
-									idx = card.Index
-								}
-								a.CloseFloatingFlyout()
-								a.LaunchApp(idx, false)
-							}).
-							ContextMenu(func(m *ui.Menu) { a.buildCardMenu(m, resolveCard()) }).
-							Children(func() {
-								ui.Box().Style(s.Width(38), s.Height(38), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-									if card.Bitmap != nil {
-										ui.Box().Style(s.Width(36), s.Height(36), s.Radius(10), s.Overflow(s.Clip)).Children(func() {
-											ui.Image(card.Bitmap).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
-										})
-									} else {
-										ui.Box().Style(
-											s.Width(36),
-											s.Height(36),
-											s.Radius(10),
-											s.Align(s.Center),
-											s.Justify(s.Center),
-											s.Background(card.BadgeColor),
-										).Children(func() {
-											ui.Text(card.BadgeText).Style(s.FontSize(13), s.FontWeight(s.Bold), s.TextColor(s.Hex("#ffffff")))
-										})
-									}
-									ui.Show(func() bool { return a.isPackageRunningReactive(pkg) }, func() {
-										ui.Box().Style(
-											s.Position(s.Absolute),
-											s.Top(0),
-											s.Right(0),
-											s.Width(8),
-											s.Height(8),
-											s.Radius(999),
-											s.Background(s.Palette.Success),
-											s.BorderWidth(1.5),
-											s.BorderColor(s.Palette.Surface),
-										)
-									})
-								})
-								ui.Text(label).Style(s.Width(s.Fill), s.SingleLine(true), s.TextAlign(s.Center), s.FontSize(11.5), s.FontWeight(s.Medium))
-							})
+						return "未找到匹配的应用"
+					}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+					ui.Button("添加应用").Style(smallBtnStyle).OnClick(func() {
+						a.CloseFloatingFlyout()
+						a.ShowAndFocus()
+						a.showAdd.Set(true)
 					})
 				})
-			})
-		})
-	})
-}
+			}, func() {
+				ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Columns(s.Repeat(3, s.Fr(1))),
+						s.Gap(7),
+					).Children(func() {
+						ui.For(filtered, func(card AppCard) string { return card.Key }, func(card AppCard) {
+							cardKey := card.Key
+							pkg := strings.TrimSpace(card.Entry.Package)
+							label := strings.TrimSpace(card.Entry.Name)
+							if label == "" {
+								label = pkg
+							}
+							resolveCard := func() AppCard {
+								if latest, ok := a.cardByKey(cardKey); ok {
+									return latest
+								}
+								return card
+							}
 
-func (a *App) initialInputFlyoutHeight() int {
-	a.mu.Lock()
-	_, hasTarget := a.pickActiveInputTargetLocked()
-	a.mu.Unlock()
-	if hasTarget && a.inputDeviceLocked.Peek() {
-		return floatingInputFlyoutWarnH
-	}
-	return floatingInputFlyoutH
-}
-
-func (a *App) resizeInputFlyout(showNotice bool) {
-	if !mygo.App.IsReady() {
-		return
-	}
-	a.mu.Lock()
-	fly := a.floatingFlyout
-	kind := a.floatingFlyoutKindCur
-	a.mu.Unlock()
-	if fly == nil || (kind != "input" && kind != "tray-input") {
-		return
-	}
-	h := floatingInputFlyoutH
-	if showNotice {
-		h = floatingInputFlyoutWarnH
-	}
-	fly.SetSize(floatingInputFlyoutW, h)
-}
-
-// FloatingTextInputFlyoutView renders a lightweight Chinese input box that copies and pastes into the active scrcpy window.
-func (a *App) FloatingTextInputFlyoutView() {
-	c := ui.Current()
-	c.SetThemes(appLightTheme, appDarkTheme)
-	c.Root().Style(s.Background(s.Palette.Surface))
-
-	a.mu.Lock()
-	a.flyoutCtx = c
-	a.flyoutIsInput = true
-	a.mu.Unlock()
-	ui.OnCleanup(func() {
-		a.mu.Lock()
-		if a.flyoutCtx == c {
-			a.flyoutCtx = nil
-			a.flyoutIsInput = false
-		}
-		a.mu.Unlock()
-	})
-
-	draft := ui.NewSignal("")
-	targetLabelMemo := ui.NewMemo(func() string {
-		sessions := a.runningSessions.Get()
-		a.mu.Lock()
-		prefHWND := a.lastActiveDockHWND
-		trackMock := a.trackMockSessions
-		a.mu.Unlock()
-
-		var chosen *RunningSession
-		for i := range sessions {
-			rs := &sessions[i]
-			if rs.mockLive && !trackMock {
-				continue
-			}
-			if prefHWND != 0 && rs.HWND == prefHWND {
-				chosen = rs
-				break
-			}
-			chosen = rs
-		}
-		if chosen == nil {
-			return "仅复制"
-		}
-		return "→ " + sessionDisplayLabel(*chosen)
-	})
-
-	noticeMemo := ui.NewMemo(func() string {
-		if msg := a.inputNotice.Get(); msg != "" {
-			return msg
-		}
-		if a.inputDeviceLocked.Get() && targetLabelMemo.Get() != "仅复制" {
-			return "手机已锁屏：英文自动按键输入，粘贴中文需先解锁手机"
-		}
-		return ""
-	})
-	hasNoticeMemo := ui.NewMemo(func() bool {
-		return noticeMemo.Get() != ""
-	})
-	ui.Watch(hasNoticeMemo.Get, func(show, _ bool) {
-		a.resizeInputFlyout(show)
-	})
-
-	var inputEl ui.Element
-	refocus := func() {
-		if inputEl.Valid() {
-			inputEl.Focus()
-		}
-	}
-	submit := func() {
-		a.submitTextToActiveScrcpy(draft.Peek(), func() { draft.Set("") }, refocus)
-	}
-
-	ui.Shortcut(0, ui.KeyEscape, func() {
-		a.CloseFloatingFlyout()
-	})
-
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Height(s.Fill),
-		s.Background(s.Palette.Surface),
-		s.Padding(10, 12),
-		s.Gap(8),
-	).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.Icon(icoKeyboard).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-			ui.Text("快捷中文输入").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.NoShrink(true))
-			ui.Text(targetLabelMemo).Style(
-				s.Padding(1, 6),
-				s.Radius(999),
-				s.FontSize(10.5),
-				s.NoWrap(true),
-				s.MaxWidth(104),
-				s.SingleLine(true),
-				s.Dynamic(func() s.Attr {
-					if targetLabelMemo.Get() == "仅复制" {
-						return s.Of(s.Background(surfaceSubtle), s.TextColor(s.Palette.TextMuted))
-					}
-					return s.Of(s.Background(accentSoftBg), s.TextColor(accentSoftText))
-				}),
-			)
-			ui.Spacer()
-			ui.ButtonBase().
-				Label("固定快捷输入框").
-				Tooltip(func() string {
-					if a.inputPinned.Get() {
-						return "取消固定（发送后自动收起）"
-					}
-					return "固定窗口，发送后保持展开以便连续输入"
-				}).
-				Style(
-					s.Direction(s.Horizontal),
-					s.Align(s.Center),
-					s.Gap(3),
-					s.Padding(2, 7),
-					s.Radius(999),
-					s.Cursor(s.CursorPointer),
-					s.NoShrink(true),
-					s.Dynamic(func() s.Attr {
-						if a.inputPinned.Get() {
-							return s.Of(s.Background(accentSoftBg), s.TextColor(accentSoftText), s.BorderWidth(1), s.BorderColor(accentSoftBorder))
-						}
-						return s.Of(s.Background(surfaceSubtle), s.TextColor(s.Palette.TextMuted), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
-					}),
-				).
-				OnClick(func() {
-					a.ToggleInputPinned()
-					refocus()
-				}).
-				Children(func() {
-					ui.Icon(icoPin).Style(s.Width(11), s.Height(11), s.NoShrink(true))
-					ui.Text(func() string {
-						if a.inputPinned.Get() {
-							return "已固定"
-						}
-						return "固定"
-					}).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.NoWrap(true))
+							ui.ButtonBase().
+								Label(label).
+								Tooltip(label + "\n" + pkg).
+								Style(floatingQuickCardStyle).
+								OnClick(func() {
+									idx := a.cardIndexByKey(cardKey)
+									if idx < 0 {
+										idx = card.Index
+									}
+									a.CloseFloatingFlyout()
+									a.LaunchApp(idx, false)
+								}).
+								ContextMenu(func(m *ui.Menu) { a.buildCardMenu(m, resolveCard()) }).
+								Children(func() {
+									ui.Box().Style(s.Width(38), s.Height(38), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+										renderAppIconWell(card.Bitmap, card.BadgeText, card.BadgeColor, 38, 10, 13.5)
+										ui.Show(func() bool { return a.isPackageRunningReactive(pkg) }, func() {
+											ui.Box().Style(
+												s.Position(s.Absolute),
+												s.Top(0),
+												s.Right(0),
+												s.Width(8),
+												s.Height(8),
+												s.Radius(999),
+												s.Background(s.Palette.Success),
+												s.BorderWidth(1.5),
+												s.BorderColor(surfaceCard),
+											)
+										})
+									})
+									ui.Text(label).Style(s.Width(s.Fill), s.SingleLine(true), s.TextAlign(s.Center), s.FontSize(11.5), s.FontWeight(s.Medium))
+								})
+						})
+					})
 				})
-			ui.ButtonBase().
-				Label("关闭快捷输入").
-				Style(iconCloseBtnStyle, s.Width(24), s.Height(24)).
-				OnClick(a.CloseFloatingFlyout).
-				Children(func() {
-					ui.Icon(icoX).Style(s.Width(13), s.Height(13))
-				})
-		})
-
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-			ui.TextInput(draft).
-				Placeholder("输入中文，按 Enter 粘贴").
-				OnSubmit(submit).
-				Label("快捷中文输入框").
-				AutoFocus().
-				Style(s.Grow(1), s.MinWidth(0)).
-				Ref(&inputEl)
-			ui.PrimaryButton("粘贴").
-				Disabled(func() bool { return a.inputSubmitting.Get() || strings.TrimSpace(draft.Get()) == "" }).
-				OnClick(submit)
-		})
-
-		ui.Show(hasNoticeMemo, func() {
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(6, 8),
-				s.Gap(6),
-				s.Align(s.Center),
-				s.Radius(7),
-				s.Background(bannerWarnBg),
-				s.BorderWidth(1),
-				s.BorderColor(bannerWarnBorder),
-			).Children(func() {
-				ui.Icon(icoAlertTriangle).Style(s.Width(13), s.Height(13), s.TextColor(bannerWarnText), s.NoShrink(true))
-				ui.Text(noticeMemo).Style(
-					s.Grow(1),
-					s.MinWidth(0),
-					s.FontSize(11),
-					s.LineHeight(1.35),
-					s.TextColor(bannerWarnText),
-				)
 			})
 		})
 	})

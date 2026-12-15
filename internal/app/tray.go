@@ -33,6 +33,10 @@ func (a *App) AttachWindow(win *mygo.Window) {
 	a.mainWinFocused = foc
 	a.mu.Unlock()
 
+	if hwnd := win.NativeHandle(); hwnd != 0 {
+		scrcpy.InstallHiddenTitleBarHitTestFix(hwnd)
+	}
+
 	win.OnClose(func(e *mygo.CloseEvent) {
 		a.mu.Lock()
 		closeToTray := a.cfg.Defaults.CloseToTray
@@ -193,13 +197,6 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 			},
 		},
 		{
-			Label: "快捷中文输入...",
-			Icon:  micoKeyboard,
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				a.OpenTrayTextInputFlyout(true)
-			},
-		},
-		{
 			Label: "设备控制中心",
 			Icon:  micoSliders,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -227,9 +224,10 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 	castMuted := a.castAudioMuted || a.castAudioPct <= 0
 	a.mu.Unlock()
 	connected := dev.State == scrcpy.StateConnected
+	deviceLocked := a.deviceLocked.Peek()
 	keepUnlocked := a.keepUnlockedActive.Peek()
 	keepLabel := "防锁屏"
-	if keepUnlocked {
+	if !deviceLocked && keepUnlocked {
 		keepLabel = "防锁屏 (" + scrcpy.FormatKeepUnlockedRemaining(a.keepUnlockedRemainMin.Peek()) + ")"
 	}
 
@@ -378,8 +376,8 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 					Label:    "物理息屏",
 					Icon:     micoMoon,
 					Type:     mygo.MenuItemCheckbox,
-					Checked:  qs.PhysicalScreenOff,
-					Disabled: !connected,
+					Checked:  !deviceLocked && qs.PhysicalScreenOff,
+					Disabled: !connected || deviceLocked,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.TogglePhysicalScreenOffAsync()
 					},
@@ -388,8 +386,8 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 					Label:    keepLabel,
 					Icon:     micoUnlock,
 					Type:     mygo.MenuItemCheckbox,
-					Checked:  keepUnlocked,
-					Disabled: !connected,
+					Checked:  !deviceLocked && keepUnlocked,
+					Disabled: !connected || deviceLocked,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.ToggleKeepUnlockedAsync()
 					},

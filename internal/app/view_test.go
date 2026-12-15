@@ -86,6 +86,17 @@ func TestNativeViewLightAndDark(t *testing.T) {
 		if !tt.HasText("scrcpy v5.1") {
 			t.Fatalf("dark=%v: missing active version button in %q", dark, tt.Texts())
 		}
+		searchRect, okSearch := tt.Find("搜索已添加应用")
+		addRect, okAdd := tt.Find("+ 添加")
+		if !okSearch || !okAdd {
+			t.Fatalf("dark=%v: expected action bar controls found, search=%v add=%v", dark, okSearch, okAdd)
+		}
+		leftInset := searchRect.X
+		rightInset := 760 - (addRect.X + addRect.W)
+		if leftInset < 20 || rightInset < 20 || leftInset-rightInset > 1.5 || rightInset-leftInset > 1.5 {
+			t.Fatalf("dark=%v: expected symmetric workspace horizontal margins (leftInset=%.1f rightInset=%.1f, search=%+v add=%+v)",
+				dark, leftInset, rightInset, searchRect, addRect)
+		}
 		if tt.HasText("拖入图片换图标") || !tt.HasText("拖入文件发往手机") {
 			t.Fatalf("dark=%v: expected updated default footer tip, got %q", dark, tt.Texts())
 		}
@@ -120,7 +131,13 @@ func TestCardContextMenuAndEditPersist(t *testing.T) {
 	}
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("微信")
-	if err := tt.Click("3:4 平板"); err != nil {
+	if tt.HasText("5:9 手机") {
+		t.Fatalf("expected Edit display controls collapsed in 跟随全局 mode, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("自定义"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("5:9 手机"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("保存"); err != nil {
@@ -134,7 +151,13 @@ func TestCardContextMenuAndEditPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantDisp := scrcpy.ApplyDisplayRatioInBounds("跟随全局默认", 864, 1152, safeW, safeH, 1.00, scrcpy.DefaultDisplayDPI)
+	seed := config.DefaultDisplay
+	if hasBounds {
+		if defSpec, defOK := scrcpy.ParseDisplaySpec(seed); defOK && (defSpec.Width > safeW || defSpec.Height > safeH) {
+			seed = scrcpy.ApplyDisplayRatioInBounds("", defSpec.Width, defSpec.Height, safeW, safeH, scrcpy.DefaultWindowScale, defSpec.DPI)
+		}
+	}
+	wantDisp := scrcpy.ApplyDisplayRatioInBounds(seed, 600, 1080, safeW, safeH, scrcpy.DefaultWindowScale, scrcpy.DefaultDisplayDPI)
 	spec, ok := scrcpy.ParseDisplaySpec(loaded.Apps[1].Display)
 	if loaded.Apps[1].Name != "微信" || loaded.Apps[1].Display != wantDisp || !ok || spec.DPI != scrcpy.DefaultDisplayDPI || spec.Width >= spec.Height {
 		t.Fatalf("expected persisted name 微信 and portrait display %q, got name=%q display=%q", wantDisp, loaded.Apps[1].Name, loaded.Apps[1].Display)
@@ -167,10 +190,10 @@ func TestSettingsAndAddDialogsAndRuntimeView(t *testing.T) {
 	if err := tt.Click("4:5 平板"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("小 65%"); err != nil {
+	if err := tt.Click("65%"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("280"); err != nil {
+	if err := tt.Click("175%"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 120)
@@ -190,7 +213,7 @@ func TestSettingsAndAddDialogsAndRuntimeView(t *testing.T) {
 	}
 	wantDisplay := scrcpy.SetDisplayDPI(
 		scrcpy.SetDisplayWindowScale(
-			scrcpy.ApplyDisplayRatioInBounds(config.DefaultDisplay, 960, 1200, safeW, safeH, 1.00, scrcpy.DefaultDisplayDPI),
+			scrcpy.ApplyDisplayRatioInBounds(config.DefaultDisplay, 960, 1200, safeW, safeH, scrcpy.DefaultWindowScale, scrcpy.DefaultDisplayDPI),
 			0.65, safeW, safeH, config.DefaultDisplay,
 		),
 		280, config.DefaultDisplay,
@@ -286,36 +309,38 @@ func TestDisplayQuickControlsComposition(t *testing.T) {
 	}
 
 	// 1. Window scale tiers strictly increase physical pixel size while keeping DPI unchanged
-	s65 := saveSettingsDisplay("1:1 方形", "小 65%")
-	s80 := saveSettingsDisplay("中 80%")
-	s100 := saveSettingsDisplay("满高 100%")
-	if !(s65.Width < s80.Width && s80.Width < s100.Width && s65.Height < s80.Height && s80.Height < s100.Height) {
-		t.Fatalf("expected window tiers strictly increasing: 65%%=%+v 80%%=%+v 100%%=%+v", s65, s80, s100)
+	s65 := saveSettingsDisplay("1:1 方形", "65%")
+	s80 := saveSettingsDisplay("80%")
+	s90 := saveSettingsDisplay("90% 推荐")
+	s100 := saveSettingsDisplay("100%")
+	if !(s65.Width < s80.Width && s80.Width < s90.Width && s90.Width < s100.Width &&
+		s65.Height < s80.Height && s80.Height < s90.Height && s90.Height < s100.Height) {
+		t.Fatalf("expected window tiers strictly increasing: 65%%=%+v 80%%=%+v 90%%=%+v 100%%=%+v", s65, s80, s90, s100)
 	}
-	if s65.DPI != s80.DPI || s80.DPI != s100.DPI {
-		t.Fatalf("expected window tier changes to preserve DPI: 65%%=%d 80%%=%d 100%%=%d", s65.DPI, s80.DPI, s100.DPI)
+	if s65.DPI != s80.DPI || s80.DPI != s90.DPI || s90.DPI != s100.DPI {
+		t.Fatalf("expected window tier changes to preserve DPI: 65%%=%d 80%%=%d 90%%=%d 100%%=%d", s65.DPI, s80.DPI, s90.DPI, s100.DPI)
 	}
 	if hasBounds && (s100.Width > safeW || s100.Height > safeH) {
 		t.Fatalf("expected 100%% tier within safe bounds %dx%d, got %+v", safeW, safeH, s100)
 	}
 
 	// 2. DPI presets & stepping change only DPI while keeping physical pixel width/height identical
-	s280 := saveSettingsDisplay("280")
+	s280 := saveSettingsDisplay("175%")
 	if s280.Width != s100.Width || s280.Height != s100.Height || s280.DPI != 280 {
 		t.Fatalf("expected DPI 280 to keep size %dx%d unchanged, got %+v", s100.Width, s100.Height, s280)
 	}
-	s300 := saveSettingsDisplay("+20")
+	s300 := saveSettingsDisplay("DPI +20")
 	if s300.Width != s100.Width || s300.Height != s100.Height || s300.DPI != 300 {
 		t.Fatalf("expected +20 DPI to keep size unchanged and set 300, got %+v", s300)
 	}
-	s280Again := saveSettingsDisplay("-20")
+	s280Again := saveSettingsDisplay("DPI -20")
 	if s280Again.Width != s100.Width || s280Again.Height != s100.Height || s280Again.DPI != 280 {
 		t.Fatalf("expected -20 DPI to keep size unchanged and set 280, got %+v", s280Again)
 	}
 
 	// 3. Switching ratio preserves both active window scale (65%) and custom DPI (280)
-	_ = saveSettingsDisplay("小 65%")
-	sPortrait := saveSettingsDisplay("3:4 平板")
+	_ = saveSettingsDisplay("65%")
+	sPortrait := saveSettingsDisplay("5:9 手机")
 	if sPortrait.DPI != 280 || sPortrait.Width >= sPortrait.Height {
 		t.Fatalf("expected ratio switch to preserve DPI=280 and switch to portrait, got %+v", sPortrait)
 	}
@@ -323,11 +348,14 @@ func TestDisplayQuickControlsComposition(t *testing.T) {
 		t.Fatalf("expected ratio switch to preserve ~65%% window scale, got %+v", sPortrait)
 	}
 
-	// 4. Reset restores Settings to recommended 4:5 full-height 200-DPI default and Edit dialog to follow-global ("")
+	// 4. Reset restores Settings to recommended 2:3 90%-height 200-DPI default and Edit dialog collapses to follow-global ("")
 	sReset := saveSettingsDisplay("恢复默认")
 	wantReset := scrcpy.RecommendedDefaultDisplay(safeW, safeH, hasBounds)
-	if sReset.Format() != wantReset || !scrcpy.DisplayMatchesRatio(sReset.Format(), 4, 5) || sReset.DPI != 200 {
-		t.Fatalf("expected Settings 恢复默认 -> %q (4:5, 200 DPI), got %q", wantReset, sReset.Format())
+	if sReset.Format() != wantReset || !scrcpy.DisplayMatchesRatio(sReset.Format(), 2, 3) || sReset.DPI != 200 {
+		t.Fatalf("expected Settings 恢复默认 -> %q (2:3, 200 DPI), got %q", wantReset, sReset.Format())
+	}
+	if hasBounds && safeH <= scrcpy.MaxDefaultDisplayHeight && !scrcpy.DisplayMatchesWindowScale(sReset.Format(), scrcpy.DefaultWindowScale, safeW, safeH) {
+		t.Fatalf("expected Settings 恢复默认 to use ~90%% scale, got %q", sReset.Format())
 	}
 
 	if err := tt.RightClick("WeChat"); err != nil {
@@ -339,11 +367,23 @@ func TestDisplayQuickControlsComposition(t *testing.T) {
 	if _, hasReset := tt.Find("恢复默认"); hasReset {
 		t.Fatal("did not expect duplicate 恢复默认 button in Edit dialog")
 	}
-	if err := tt.Click("3:4 平板"); err != nil {
+	if tt.HasText("5:9 手机") {
+		t.Fatalf("expected Edit display controls collapsed in default 跟随全局 mode, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("自定义"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("5:9 手机") {
+		t.Fatalf("expected Edit display controls visible after clicking 自定义, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("5:9 手机"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("跟随全局"); err != nil {
 		t.Fatal(err)
+	}
+	if tt.HasText("5:9 手机") {
+		t.Fatalf("expected Edit display controls collapsed again after clicking 跟随全局, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("保存"); err != nil {
 		t.Fatal(err)
@@ -373,10 +413,10 @@ func TestSettingsScreenOffAndKeepActivePersist(t *testing.T) {
 	if tt.HasText("防锁屏兜底 3 小时") {
 		t.Fatalf("expected redundant settings info banner removed, texts=%q", tt.Texts())
 	}
-	if err := tt.Click("启动投屏时自动息屏"); err != nil {
-		t.Fatal(err)
+	if tt.HasText("关闭窗口时熄灭手机屏幕") {
+		t.Fatalf("expected global power-off-on-close toggle removed from settings, texts=%q", tt.Texts())
 	}
-	if err := tt.Click("关闭窗口时熄灭手机屏幕"); err != nil {
+	if err := tt.Click("启动投屏时自动息屏"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("保存"); err != nil {
@@ -387,7 +427,7 @@ func TestSettingsScreenOffAndKeepActivePersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !loaded.Defaults.KeepActive || !loaded.Defaults.TurnScreenOff || !loaded.Defaults.PowerOffOnClose {
+	if !loaded.Defaults.KeepActive || !loaded.Defaults.TurnScreenOff {
 		t.Fatalf("expected screen-off/keep-active defaults saved, got %+v", loaded.Defaults)
 	}
 	if !a.turnScreenOff.Peek() {
@@ -1396,6 +1436,130 @@ func TestVisualSnapshots(t *testing.T) {
 		saveSnapshot(t, tt, dir, "11-popover-notifs-light.png")
 		tt.Close()
 	}
+
+	// 10. Add App Dialog Dark (with catalog items)
+	{
+		a := newSnapshotApp(t)
+		a.appCatalog.Set([]scrcpy.DeviceAppItem{
+			{Name: "Telegram", Package: "org.telegram.messenger"},
+			{Name: "Notion", Package: "notion.id"},
+			{Name: "Spotify", Package: "com.spotify.music"},
+		})
+		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: true})
+		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
+		_ = tt.Click("+ 添加")
+		saveSnapshot(t, tt, dir, "12-add-dialog-dark.png")
+		tt.Close()
+	}
+
+	// 11. Runtime Manager Dialog Light
+	{
+		a := newSnapshotApp(t)
+		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: false})
+		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
+		_ = tt.Click("scrcpy v5.1")
+		saveSnapshot(t, tt, dir, "13-runtime-dialog-light.png")
+		tt.Close()
+	}
+
+	// 12. Wireless Connect Dialog Dark
+	{
+		a := newSnapshotApp(t)
+		a.mdnsServices.Set([]scrcpy.MDNSService{
+			{Name: "Pixel 9 Pro", Type: "_adb-tls-connect._tcp", Address: "192.168.1.88:38421"},
+		})
+		a.showWireless.Set(true)
+		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: true})
+		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
+		saveSnapshot(t, tt, dir, "14-wireless-dialog-dark.png")
+		tt.Close()
+	}
+
+	// 13. Phone Files Dialog Light
+	{
+		a := newSnapshotApp(t)
+		a.phoneFiles.Set([]scrcpy.PhoneFileItem{
+			{
+				Name:        "screenshot_01.png",
+				Path:        "/sdcard/Pictures/Screenshots/screenshot_01.png",
+				Dir:         "/sdcard/Pictures/Screenshots",
+				DirLabel:    "截屏",
+				Size:        245760,
+				ModTime:     "12-15 10:20",
+				ModTimeUnix: 300,
+				IsImage:     true,
+			},
+			{
+				Name:        "Q4产品规划.pdf",
+				Path:        "/sdcard/Download/Q4产品规划.pdf",
+				Dir:         "/sdcard/Download",
+				DirLabel:    "下载",
+				Size:        1572864,
+				ModTime:     "12-15 09:45",
+				ModTimeUnix: 200,
+				IsImage:     false,
+			},
+			{
+				Name:        "demo_recording.mp4",
+				Path:        "/sdcard/Movies/demo_recording.mp4",
+				Dir:         "/sdcard/Movies",
+				DirLabel:    "录屏",
+				Size:        8388608,
+				ModTime:     "12-14 21:10",
+				ModTimeUnix: 100,
+				IsImage:     false,
+			},
+		})
+		a.showPhoneFiles.Set(true)
+		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: false})
+		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
+		saveSnapshot(t, tt, dir, "15-phone-files-light.png")
+		tt.Close()
+	}
+
+	// 14. Popover Tasks Tab Dark
+	{
+		a := newSnapshotApp(t)
+		a.runningSessions.Set([]RunningSession{
+			{
+				ID:        1,
+				Package:   "com.tencent.mm",
+				Label:     "微信",
+				Serial:    "192.168.1.88:5555",
+				PID:       1234,
+				HasAudio:  true,
+				StartedAt: time.Now().Add(-5 * time.Minute),
+			},
+		})
+		a.backgroundApps.Set([]scrcpy.DeviceBackgroundApp{
+			{Package: "com.ss.android.lark", ActiveProc: true, FromRecent: true},
+			{Package: "com.xingin.xhs", ActiveProc: false, FromRecent: true},
+		})
+		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: true})
+		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
+		_ = tt.Click("设备连接与快捷控制")
+		_ = tt.Click("任务")
+		saveSnapshot(t, tt, dir, "16-popover-tasks-dark.png")
+		tt.Close()
+	}
+
+	// 15. Floating Apps Flyout Dark
+	{
+		a := newSnapshotApp(t)
+		a.runningSessions.Set([]RunningSession{
+			{
+				ID:        1,
+				Package:   "com.tencent.mm",
+				Label:     "微信",
+				Serial:    "192.168.1.88:5555",
+				PID:       1234,
+				StartedAt: time.Now().Add(-3 * time.Minute),
+			},
+		})
+		tt := ui.NewTesterWith(a.FloatingAppsFlyoutView, floatingAppsFlyoutW, floatingAppsFlyoutH, ui.TesterOptions{Dark: true})
+		saveSnapshot(t, tt, dir, "17-floating-apps-flyout-dark.png")
+		tt.Close()
+	}
 }
 
 func TestSettingsTitleBarThemePersist(t *testing.T) {
@@ -2003,6 +2167,36 @@ func TestSettingsDialogStableHeightAcrossTabs(t *testing.T) {
 		t.Fatalf("expected Settings height stable across Tab 0 (%.1f) and Tab 2 (%.1f)", h0.H, h2.H)
 	}
 
+	// Verify taller default window height (900x760) lets Settings expand past the old 620px cap and stay stable across tabs
+	tt.Resize(900, 760)
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	t2, ok := tt.Find("全局默认设置")
+	if !ok || t2.H <= 650 {
+		t.Fatalf("expected Settings dialog taller at 900x760 (> 650px), got ok=%v rect=%+v", ok, t2)
+	}
+	if err := tt.Click("画面与窗口"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	t1, _ := tt.Find("全局默认设置")
+	if err := tt.Click("通用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	t0, _ := tt.Find("全局默认设置")
+	if dt01 := t0.H - t1.H; dt01 < -1 || dt01 > 1 {
+		t.Fatalf("expected Settings height stable at 900x760 across Tab 0 (%.1f) and Tab 1 (%.1f)", t0.H, t1.H)
+	}
+	if dt02 := t0.H - t2.H; dt02 < -1 || dt02 > 1 {
+		t.Fatalf("expected Settings height stable at 900x760 across Tab 0 (%.1f) and Tab 2 (%.1f)", t0.H, t2.H)
+	}
+	tt.Resize(760, 560)
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+
 	if err := tt.Click("取消"); err != nil {
 		t.Fatal(err)
 	}
@@ -2325,19 +2519,19 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 
 	baseW := ComputeFloatingBarWidth(false, false, false, false)
 	connectedW := ComputeFloatingBarWidth(true, true, true, true)
-	if baseW < 164 || baseW > 230 || connectedW <= baseW || connectedW > 360 {
+	if baseW < 218 || baseW > 262 || connectedW <= baseW || connectedW > 432 {
 		t.Fatalf("unexpected floating bar width calculation: base=%d connected=%d", baseW, connectedW)
 	}
 	compactPixelW := ComputeFloatingBarWidthForState("Pixel 9", true, false, 0, false, false, 0)
-	if compactPixelW >= baseW+20 || compactPixelW < 164 {
+	if compactPixelW >= baseW+20 || compactPixelW < 218 {
 		t.Fatalf("expected compact floating pill width for short device name, got %d", compactPixelW)
 	}
-	fullDockW, compactDockW := ComputeTitleBarPillWidths("V2507A · 无线", true, true, 68, true, true, 2)
-	if fullDockW <= compactDockW || compactDockW < 140 || fullDockW > 340 {
-		t.Fatalf("unexpected docked titlebar pill widths: full=%d compact=%d", fullDockW, compactDockW)
+	fullDockW, compactDockW, minDockW := ComputeTitleBarPillWidthTiers("V2507A · 无线", true, true, 68, true, true, 2)
+	if fullDockW <= compactDockW || compactDockW <= minDockW || minDockW < 72 || fullDockW > 383 {
+		t.Fatalf("unexpected docked titlebar pill width tiers: full=%d compact=%d min=%d", fullDockW, compactDockW, minDockW)
 	}
 
-	// 1. Desktop floating bar renders single compact control pill (no Quick Apps / Main Window buttons)
+	// 1. Desktop floating bar renders control pill + Quick Apps / Main Window icon buttons (no Quick Input)
 	wantW := ComputeFloatingBarWidth(true, true, true, false)
 	ttBar := ui.NewTester(a.FloatingBarView, float32(wantW), floatingBarHeight)
 	barClosed := false
@@ -2353,15 +2547,16 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 	if !ok {
 		t.Fatal("expected 悬浮设备控制中心 pill button on floating bar")
 	}
-	inputRect, hasInput := ttBar.Find("快捷中文输入")
-	if !hasInput {
-		t.Fatal("expected 快捷中文输入 button on floating bar")
+	if _, hasInput := ttBar.Find("快捷中文输入"); hasInput {
+		t.Fatal("expected 快捷中文输入 button removed from floating bar")
 	}
-	if _, hasApps := ttBar.Find("打开应用"); hasApps {
-		t.Fatalf("did not expect 打开应用 button on simplified control bar, texts=%q", ttBar.Texts())
+	appsRect, hasApps := ttBar.Find("打开应用")
+	if !hasApps {
+		t.Fatalf("expected 打开应用 button on floating bar, texts=%q", ttBar.Texts())
 	}
-	if _, hasMain := ttBar.Find("打开主窗口"); hasMain {
-		t.Fatalf("did not expect 打开主窗口 button on simplified control bar, texts=%q", ttBar.Texts())
+	mainRect, hasMain := ttBar.Find("打开主窗口")
+	if !hasMain {
+		t.Fatalf("expected 打开主窗口 button on floating bar, texts=%q", ttBar.Texts())
 	}
 
 	ttBar.MoveTo(pillRect.Center())
@@ -2371,12 +2566,20 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 	if pillAfter != pillRect {
 		t.Fatalf("expected zero layout jump on hover: pill %+v->%+v", pillRect, pillAfter)
 	}
-	ttBar.MoveTo(inputRect.Center())
-	ttBar.Advance(400 * time.Millisecond)
-	ttBar.Frame()
-	inputAfter, _ := ttBar.Find("快捷中文输入")
-	if inputAfter != inputRect {
-		t.Fatalf("expected zero layout jump on keyboard icon hover: %+v->%+v", inputRect, inputAfter)
+	for _, check := range []struct {
+		name string
+		rect ui.Rect
+	}{
+		{"打开应用", appsRect},
+		{"打开主窗口", mainRect},
+	} {
+		ttBar.MoveTo(check.rect.Center())
+		ttBar.Advance(400 * time.Millisecond)
+		ttBar.Frame()
+		after, _ := ttBar.Find(check.name)
+		if after != check.rect {
+			t.Fatalf("expected zero layout jump on %s hover: %+v->%+v", check.name, check.rect, after)
+		}
 	}
 	if ttBar.HasText("拖动调整位置") || ttBar.HasText("点击打开设备控制中心") || ttBar.HasText("快速搜索并打开手机应用") || ttBar.HasText("显示 ScrcpyApps 主窗口") || ttBar.HasText("手机已开启勿扰模式") {
 		t.Fatalf("expected floating bar to suppress tooltips on hover, texts=%q", ttBar.Texts())
@@ -2391,7 +2594,7 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 	a.refreshingDevice.Set(false)
 	ttBar.Frame()
 
-	// 1b. Titlebar-docked mode switches cleanly between full/compact and dark/light host themes
+	// 1b. Titlebar-docked mode switches cleanly across full / compact / ultra-compact and dark / light host themes
 	a.barDocked.Set(true)
 	a.barHostDark.Set(true)
 	a.barHostThemeKnown.Set(true)
@@ -2403,21 +2606,45 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 	if !ttBar.HasText("V2507A · 无线") || !ttBar.HasText("68%") || !ttBar.HasText("勿扰") {
 		t.Fatalf("expected full docked pill telemetry, texts=%q", ttBar.Texts())
 	}
-	if _, hasDockedInput := ttBar.Find("快捷中文输入"); !hasDockedInput {
-		t.Fatalf("expected 快捷中文输入 button in full docked bar, texts=%q", ttBar.Texts())
+	for _, btn := range []string{"打开应用", "打开主窗口"} {
+		if _, found := ttBar.Find(btn); !found {
+			t.Fatalf("expected %s button in full docked bar, texts=%q", btn, ttBar.Texts())
+		}
+	}
+	if _, hasInput := ttBar.Find("快捷中文输入"); hasInput {
+		t.Fatalf("expected 快捷中文输入 removed from full docked bar, texts=%q", ttBar.Texts())
 	}
 	a.barCompact.Set(true)
+	a.barHideMain.Set(false)
 	a.barHostDark.Set(false)
 	ttBar.Resize(float32(compactDockW), dockedBarHeight)
 	ttBar.Frame()
 	if ttBar.HasText("V2507A · 无线") || !ttBar.HasText("68%") || !ttBar.HasText("勿扰") {
 		t.Fatalf("expected compact docked pill to hide device name while preserving battery/DND, texts=%q", ttBar.Texts())
 	}
-	if _, hasCompactInput := ttBar.Find("快捷中文输入"); !hasCompactInput {
-		t.Fatalf("expected 快捷中文输入 button in compact docked bar, texts=%q", ttBar.Texts())
+	for _, btn := range []string{"打开应用", "打开主窗口"} {
+		if _, found := ttBar.Find(btn); !found {
+			t.Fatalf("expected %s button in compact docked bar, texts=%q", btn, ttBar.Texts())
+		}
+	}
+	a.barHideMain.Set(true)
+	ttBar.Resize(float32(minDockW), dockedBarHeight)
+	ttBar.Frame()
+	if ttBar.HasText("V2507A · 无线") || !ttBar.HasText("68%") || !ttBar.HasText("勿扰") {
+		t.Fatalf("expected ultra-compact docked pill to keep battery/DND, texts=%q", ttBar.Texts())
+	}
+	if _, found := ttBar.Find("打开应用"); !found {
+		t.Fatalf("expected 打开应用 button in ultra-compact docked bar, texts=%q", ttBar.Texts())
+	}
+	if _, hasMainMin := ttBar.Find("打开主窗口"); hasMainMin {
+		t.Fatalf("expected 打开主窗口 hidden in ultra-compact docked bar, texts=%q", ttBar.Texts())
+	}
+	if _, hasInputMin := ttBar.Find("快捷中文输入"); hasInputMin {
+		t.Fatalf("expected 快捷中文输入 removed in ultra-compact docked bar, texts=%q", ttBar.Texts())
 	}
 	a.barDocked.Set(false)
 	a.barCompact.Set(false)
+	a.barHideMain.Set(false)
 	a.barHostThemeKnown.Set(false)
 	ttBar.Resize(float32(wantW), floatingBarHeight)
 	ttBar.Frame()
@@ -2557,30 +2784,7 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 
 	assertNoViewBugs(t, ttCtrl)
 
-	// 3b. Quick Chinese Input Flyout: copies text + triggers FocusAndPaste hook for active session, or falls back to copy-only when idle
-	ttInput := ui.NewTester(a.FloatingTextInputFlyoutView, floatingInputFlyoutW, floatingInputFlyoutH)
-	t.Cleanup(ttInput.Close)
-
-	var copiedChinese string
-	var pastedCount int
-	a.copyTextHook = func(text string) error {
-		copiedChinese = text
-		return nil
-	}
-	a.pasteToWindowHook = func(uintptr, int) bool {
-		pastedCount++
-		return true
-	}
-
-	if !ttInput.HasText("快捷中文输入") || !ttInput.HasText("→ Settings") {
-		t.Fatalf("expected target indicator in Quick Chinese Input flyout, texts=%q", ttInput.Texts())
-	}
-	inputBoxRect, okBox := ttInput.Find("快捷中文输入框")
-	if !okBox || inputBoxRect.W < 250 {
-		t.Fatalf("expected wide input box >= 250px inside %dpx flyout, got ok=%v rect=%+v", floatingInputFlyoutW, okBox, inputBoxRect)
-	}
-
-	// Verify lastActiveDockHWND target selection prefers the matching session over the last session.
+	// 3b. Active session selection prefers lastActiveDockHWND over the last session
 	a.mu.Lock()
 	sessLen := len(a.sessions)
 	if sessLen >= 2 {
@@ -2588,7 +2792,7 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 		a.sessions[sessLen-1].HWND = 0x2222
 		a.lastActiveDockHWND = 0x1111
 	}
-	picked, hasPicked := a.pickActiveInputTargetLocked()
+	picked, hasPicked := a.pickActiveSessionTargetLocked()
 	a.lastActiveDockHWND = 0
 	if sessLen >= 2 {
 		a.sessions[0].HWND = 0
@@ -2596,41 +2800,9 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 	}
 	a.mu.Unlock()
 	if sessLen >= 2 && (!hasPicked || picked.HWND != 0x1111) {
-		t.Fatalf("expected pickActiveInputTargetLocked to prefer lastActiveDockHWND 0x1111, got %+v (ok=%v)", picked, hasPicked)
+		t.Fatalf("expected pickActiveSessionTargetLocked to prefer lastActiveDockHWND 0x1111, got %+v (ok=%v)", picked, hasPicked)
 	}
-
-	if err := ttInput.Click("快捷中文输入框"); err != nil {
-		t.Fatal(err)
-	}
-	ttInput.Type("你好，世界")
-	ttInput.Key(0, ui.KeyEnter)
-	ttInput.Frame()
-	if copiedChinese != "你好，世界" || pastedCount != 1 || !strings.HasPrefix(a.footerTip.Peek(), "已粘贴到 ") {
-		t.Fatalf("expected Chinese text copied and pasted to active window, copied=%q pasted=%d footer=%q", copiedChinese, pastedCount, a.footerTip.Peek())
-	}
-	// Draft cleared after successful submit -> clicking 粘贴 does nothing
-	_ = ttInput.Click("粘贴")
-	if pastedCount != 1 {
-		t.Fatalf("expected draft cleared and 粘贴 disabled after submit, pasted=%d", pastedCount)
-	}
-
 	a.CloseAllSessions(false)
-	ttInput.Advance(3500 * time.Millisecond)
-	ttInput.Frame()
-	if !ttInput.HasText("仅复制") {
-		t.Fatalf("expected 仅复制 pill when no session is running, texts=%q", ttInput.Texts())
-	}
-	if err := ttInput.Click("快捷中文输入框"); err != nil {
-		t.Fatal(err)
-	}
-	ttInput.Type("测试复制")
-	if err := ttInput.Click("粘贴"); err != nil {
-		t.Fatal(err)
-	}
-	if copiedChinese != "测试复制" || pastedCount != 1 || a.footerTip.Peek() != "已复制到剪贴板（打开投屏窗口后按 Alt+V 粘贴）" {
-		t.Fatalf("expected copy-only fallback when idle, copied=%q pasted=%d footer=%q", copiedChinese, pastedCount, a.footerTip.Peek())
-	}
-	assertNoViewBugs(t, ttInput)
 
 	// 4. Control bar visibility rules for floating vs titlebar modes
 	a.LaunchApp(0, false)
@@ -2662,7 +2834,7 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 		t.Fatalf("expected blur restore (%v) and titlebar eligibility (%v)", showAfterBlur, showTitlebarWhileMainFocused)
 	}
 
-	// 5. Tray menu lists single Quick Apps flyout item instead of flat configured app list
+	// 5. Tray menu lists single Quick Apps flyout item instead of flat configured app list (no Quick Input)
 	trayItems := a.buildTrayMenuItems()
 	var hasQuickApps, hasQuickInput, hasControlCenter, hasModeMenu bool
 	var hasFlatApp, hasTitlebarOption, hasFloatingOption, hasOffOption bool
@@ -2690,7 +2862,7 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 			}
 		}
 	}
-	if !hasQuickApps || !hasQuickInput || !hasControlCenter || !hasModeMenu || hasFlatApp || !hasTitlebarOption || !hasFloatingOption || !hasOffOption {
+	if !hasQuickApps || hasQuickInput || !hasControlCenter || !hasModeMenu || hasFlatApp || !hasTitlebarOption || !hasFloatingOption || !hasOffOption {
 		t.Fatalf("unexpected tray menu structure: quickApps=%v quickInput=%v ctrl=%v modeMenu=%v flatApp=%v opts=(%v,%v,%v)",
 			hasQuickApps, hasQuickInput, hasControlCenter, hasModeMenu, hasFlatApp, hasTitlebarOption, hasFloatingOption, hasOffOption)
 	}
@@ -2760,14 +2932,22 @@ func TestSettingsFloatingBarAndGlobalHotkeyPersist(t *testing.T) {
 		t.Fatalf("expected Settings dialog height stable across Tab 0 and Tab 2 (%.1f vs %.1f)", h0.H, h2.H)
 	}
 	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 500)
-	if !tt.HasText("键盘与输入法") {
-		t.Fatalf("expected 键盘与输入法 section in Power & Input tab, texts=%q", tt.Texts())
+	if !tt.HasText("键盘与输入法") || !tt.HasText("输入方式") ||
+		!tt.HasText("物理键盘") || !tt.HasText("窗口软键盘") || !tt.HasText("手机主屏输入") ||
+		!tt.HasText("回退窗口软键盘") {
+		t.Fatalf("expected consolidated 输入方式 section and default physical keyboard hint in Power & Input tab, texts=%q", tt.Texts())
 	}
-	if err := tt.Click("物理键盘 (UHID)"); err != nil {
+	if err := tt.Click("窗口软键盘"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("窗口内显示"); err != nil {
+	if !tt.HasText("仅注入基础按键") {
+		t.Fatalf("expected window soft keyboard hint update, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("手机主屏输入"); err != nil {
 		t.Fatal(err)
+	}
+	if !tt.HasText("切回手机主屏输入") {
+		t.Fatalf("expected phone main screen input hint update, texts=%q", tt.Texts())
 	}
 
 	if err := tt.Click("保存"); err != nil {
@@ -2788,18 +2968,33 @@ func TestSettingsFloatingBarAndGlobalHotkeyPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	if loaded.Defaults.FloatingBarMode != floatingBarModeFloating || loaded.Defaults.GlobalHotkey != "Alt+Shift+S" ||
-		loaded.Defaults.KeyboardMode != "uhid" || loaded.Defaults.DisplayIMEPolicy != "local" {
-		t.Fatalf("expected FloatingBarMode=floating, GlobalHotkey=Alt+Shift+S, KeyboardMode=uhid, DisplayIMEPolicy=local persisted, got %+v", loaded.Defaults)
+		loaded.Defaults.KeyboardMode != "sdk" || loaded.Defaults.DisplayIMEPolicy != "fallback" {
+		t.Fatalf("expected FloatingBarMode=floating, GlobalHotkey=Alt+Shift+S, KeyboardMode=sdk, DisplayIMEPolicy=fallback persisted, got %+v", loaded.Defaults)
 	}
 
-	// Switch back to 嵌入标题栏 in Tab 1 and verify persistence
+	// Reopen Settings: verify saved 手机主屏输入 restores, switch back to 物理键盘 + 嵌入标题栏
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(250 * time.Millisecond)
+	if err := tt.Click("电源与输入"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 500)
+	if !tt.HasText("切回手机主屏输入") {
+		t.Fatalf("expected persisted 手机主屏输入 state restored on reopen, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("物理键盘"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("回退窗口软键盘") {
+		t.Fatalf("expected 物理键盘 hint restored after click, texts=%q", tt.Texts())
+	}
 	if err := tt.Click("画面与窗口"); err != nil {
 		t.Fatal(err)
 	}
+	tt.Advance(250 * time.Millisecond)
 	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 500)
 	if err := tt.Click("嵌入标题栏"); err != nil {
 		t.Fatal(err)
@@ -2811,8 +3006,9 @@ func TestSettingsFloatingBarAndGlobalHotkeyPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded2.Defaults.FloatingBarMode != floatingBarModeTitlebar {
-		t.Fatalf("expected FloatingBarMode=titlebar persisted, got %+v", loaded2.Defaults)
+	if loaded2.Defaults.FloatingBarMode != floatingBarModeTitlebar ||
+		loaded2.Defaults.KeyboardMode != "uhid" || loaded2.Defaults.DisplayIMEPolicy != "local" {
+		t.Fatalf("expected FloatingBarMode=titlebar, KeyboardMode=uhid, DisplayIMEPolicy=local persisted, got %+v", loaded2.Defaults)
 	}
 
 	assertNoViewBugs(t, tt)
@@ -3379,6 +3575,23 @@ func TestStepDiscretePctAndFill(t *testing.T) {
 		}
 	}
 
+	castStepCases := []struct {
+		cur, delta, want int
+	}{
+		{0, 1, 5},
+		{5, -1, 0},
+		{10, -1, 5},
+		{47, 1, 50},
+		{47, -1, 45},
+		{95, 1, 100},
+		{100, -1, 95},
+	}
+	for _, tc := range castStepCases {
+		if got := StepDiscretePct(tc.cur, tc.delta, 0, 100, castVolumeStepPct); got != tc.want {
+			t.Fatalf("StepDiscretePct(cast %d, delta=%d) = %d, want %d", tc.cur, tc.delta, got, tc.want)
+		}
+	}
+
 	volumeLevelCases := []struct {
 		idx, minV, maxV, wantLevel int
 	}{
@@ -3433,118 +3646,6 @@ func TestStepDiscretePctAndFill(t *testing.T) {
 	if got := countFilled(100, 0); got != 10 {
 		t.Fatalf("100%% filled bars = %d, want 10", got)
 	}
-}
-
-func TestQuickChineseInputLockAwareRouting(t *testing.T) {
-	a, _ := newTestApp(t)
-	a.trackMockSessions = true
-	a.mu.Lock()
-	a.lastDevice = scrcpy.DeviceStatus{
-		State:          scrcpy.StateConnected,
-		SelectedSerial: "MOCK-SERIAL",
-		Devices: []scrcpy.ConnectedDevice{
-			{Serial: "MOCK-SERIAL", State: "device", Model: "V2507A", Label: "V2507A · 无线"},
-		},
-	}
-	a.selectedSerial = "MOCK-SERIAL"
-	a.mu.Unlock()
-	a.device.Set(a.lastDevice)
-	a.LaunchApp(0, false)
-
-	var copied []string
-	var pasteCalls, injectCalls int
-	deviceLocked := true
-	a.copyTextHook = func(text string) error {
-		copied = append(copied, text)
-		return nil
-	}
-	a.pasteToWindowHook = func(uintptr, int) bool {
-		pasteCalls++
-		return true
-	}
-	a.injectTextToWindowHook = func(uintptr, int) bool {
-		injectCalls++
-		return true
-	}
-	a.queryDeviceLockHook = func(context.Context, string) (bool, bool) {
-		return deviceLocked, true
-	}
-
-	ttInput := ui.NewTester(a.FloatingTextInputFlyoutView, floatingInputFlyoutW, floatingInputFlyoutWarnH)
-	t.Cleanup(ttInput.Close)
-
-	a.RefreshInputLockStateAsync()
-	ttInput.Frame()
-	if !ttInput.HasText("手机已锁屏：英文自动按键输入，粘贴中文需先解锁手机") {
-		t.Fatalf("expected initial lock warning banner, texts=%q", ttInput.Texts())
-	}
-
-	// 1. Locked device + pure ASCII -> inject hook (Alt+Shift+V), NOT paste hook, clears draft
-	if err := ttInput.Click("快捷中文输入框"); err != nil {
-		t.Fatal(err)
-	}
-	ttInput.Type("hello 123")
-	ttInput.Key(0, ui.KeyEnter)
-	ttInput.Frame()
-
-	if injectCalls != 1 || pasteCalls != 0 {
-		t.Fatalf("expected inject=1 paste=0 for locked ASCII, got inject=%d paste=%d", injectCalls, pasteCalls)
-	}
-	if !strings.HasPrefix(a.footerTip.Peek(), "已按键输入到 ") {
-		t.Fatalf("unexpected footer after locked ASCII inject: %q", a.footerTip.Peek())
-	}
-	if got := ttInput.TextInputState().Text; got != "" {
-		t.Fatalf("expected draft cleared in TextInputState after ASCII submit, got %q", got)
-	}
-	_ = ttInput.Click("粘贴")
-	ttInput.Frame()
-	if injectCalls != 1 || pasteCalls != 0 {
-		t.Fatalf("expected draft cleared after ASCII submit, got inject=%d paste=%d", injectCalls, pasteCalls)
-	}
-
-	// 2. Locked device + Chinese -> copies to clipboard, invokes neither hook, preserves draft, shows lock warning
-	if err := ttInput.Click("快捷中文输入框"); err != nil {
-		t.Fatal(err)
-	}
-	ttInput.Type("你好世界")
-	ttInput.Key(0, ui.KeyEnter)
-	ttInput.Frame()
-
-	if pasteCalls != 0 || injectCalls != 1 {
-		t.Fatalf("expected locked Chinese NOT to invoke paste/inject hooks, got paste=%d inject=%d", pasteCalls, injectCalls)
-	}
-	if len(copied) == 0 || copied[len(copied)-1] != "你好世界" {
-		t.Fatalf("expected Chinese draft copied to clipboard, copied=%q", copied)
-	}
-	if !ttInput.HasText("手机已锁屏，系统禁止粘贴中文（已复制）；解锁手机后按 Enter 重试") {
-		t.Fatalf("expected Chinese locked warning banner, texts=%q", ttInput.Texts())
-	}
-	if got := ttInput.TextInputState().Text; got != "你好世界" {
-		t.Fatalf("expected draft preserved when locked Chinese blocked, TextInputState=%+v texts=%q", ttInput.TextInputState(), ttInput.Texts())
-	}
-
-	// 3. Unlock device + press Enter without retyping -> invokes pasteHook (Alt+V), clears draft & warning
-	deviceLocked = false
-	if err := ttInput.Click("快捷中文输入框"); err != nil {
-		t.Fatal(err)
-	}
-	ttInput.Key(0, ui.KeyEnter)
-	ttInput.Frame()
-
-	if pasteCalls != 1 || injectCalls != 1 {
-		t.Fatalf("expected unlocked retry to invoke paste=1 inject=1, got paste=%d inject=%d", pasteCalls, injectCalls)
-	}
-	if !strings.HasPrefix(a.footerTip.Peek(), "已粘贴到 ") {
-		t.Fatalf("unexpected footer after unlocked Chinese retry: %q", a.footerTip.Peek())
-	}
-	if ttInput.HasText("手机已锁屏") {
-		t.Fatalf("expected lock warning cleared after unlock submit, texts=%q", ttInput.Texts())
-	}
-	if got := ttInput.TextInputState().Text; got != "" {
-		t.Fatalf("expected draft cleared after unlocked retry, got %q", got)
-	}
-
-	assertNoViewBugs(t, ttInput)
 }
 
 func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
@@ -3710,6 +3811,22 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	}
 	waitKeepActive(tt, true)
 
+	findTrayCtrlItem := func(prefix string) *mygo.MenuItem {
+		t.Helper()
+		for _, top := range a.buildTrayMenuItems() {
+			if top.Label != "设备控制" {
+				continue
+			}
+			for _, sub := range top.Submenu {
+				if sub.Label == prefix || strings.HasPrefix(sub.Label, prefix+" (") {
+					return sub
+				}
+			}
+		}
+		t.Fatalf("tray device control item %q not found", prefix)
+		return nil
+	}
+
 	close(lockCh)
 	waitKeepActive(tt, false)
 	lockTriggerMu.Lock()
@@ -3721,16 +3838,99 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	if !a.physicalScreenOff.Peek() {
 		t.Fatal("expected physicalScreenOff=true after lock release")
 	}
+	if !a.deviceLocked.Peek() {
+		t.Fatal("expected deviceLocked=true after lock release")
+	}
 	if a.footerTip.Peek() != "手机已锁屏，防锁屏已自动失效" {
 		t.Fatalf("unexpected footer after lock auto-invalidation: %q", a.footerTip.Peek())
 	}
 
-	// 3. Control Center: Physical Screen tile, Keep-Unlocked tile (no +1h button), and SleepDeviceAsync
+	// While locked: toolbar, Control Center, and tray menu must disable both physical-screen-off and keep-unlocked.
+	if info, ok := tt.AccessNamed("手机息屏"); !ok || !info.Disabled {
+		t.Fatalf("expected toolbar 手机息屏 disabled when locked, got ok=%v info=%+v", ok, info)
+	}
+	if info, ok := tt.AccessNamed("防锁屏"); !ok || !info.Disabled {
+		t.Fatalf("expected toolbar 防锁屏 disabled when locked, got ok=%v info=%+v", ok, info)
+	}
+	if screenTray := findTrayCtrlItem("物理息屏"); !screenTray.Disabled || screenTray.Checked {
+		t.Fatalf("expected tray 物理息屏 disabled & unchecked when locked, got %+v", screenTray)
+	}
+	if keepTray := findTrayCtrlItem("防锁屏"); !keepTray.Disabled || keepTray.Checked {
+		t.Fatalf("expected tray 防锁屏 disabled & unchecked when locked, got %+v", keepTray)
+	}
+
+	_ = tt.Click("防锁屏")
+	_ = tt.Click("手机息屏")
+	tt.Frame()
+	select {
+	case <-startedCh:
+		t.Fatal("did not expect keepUnlockedHook started while device locked")
+	case <-time.After(40 * time.Millisecond):
+	}
+	powerMu.Lock()
+	if len(powerCalls) != 0 {
+		powerMu.Unlock()
+		t.Fatalf("did not expect physical screen hook called while locked, got %v", powerCalls)
+	}
+	powerMu.Unlock()
+
+	a.ToggleKeepUnlockedAsync()
+	tt.Frame()
+	if a.footerTip.Peek() != scrcpy.ErrDeviceLocked.Error() {
+		t.Fatalf("expected locked guard footer on ToggleKeepUnlockedAsync, got %q", a.footerTip.Peek())
+	}
+	a.TogglePhysicalScreenOffAsync()
+	tt.Frame()
+	if a.footerTip.Peek() != scrcpy.ErrDeviceLocked.Error() {
+		t.Fatalf("expected locked guard footer on TogglePhysicalScreenOffAsync, got %q", a.footerTip.Peek())
+	}
+
+	// 3. Control Center: shows 已锁屏 and disables both tiles while locked; re-enables upon unlock
 	if err := tt.Click("设备连接与快捷控制"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("已熄灭") {
-		t.Fatalf("expected Control Center physical screen tile to show screen off, texts=%q", tt.Texts())
+	if !tt.HasText("已锁屏") {
+		t.Fatalf("expected Control Center tiles to show 已锁屏 while locked, texts=%q", tt.Texts())
+	}
+	if info, ok := tt.AccessNamed("物理息屏"); !ok || !info.Disabled {
+		t.Fatalf("expected Control Center 物理息屏 disabled while locked, got ok=%v info=%+v", ok, info)
+	}
+	if info, ok := tt.AccessNamed("切换防锁屏"); !ok || !info.Disabled {
+		t.Fatalf("expected Control Center 切换防锁屏 disabled while locked, got ok=%v info=%+v", ok, info)
+	}
+	_ = tt.Click("物理息屏")
+	_ = tt.Click("切换防锁屏")
+	tt.Frame()
+	select {
+	case <-startedCh:
+		t.Fatal("did not expect Control Center keepUnlockedHook while locked")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// Simulate unlocking phone -> tiles & tray re-enable cleanly
+	a.applyQuickState(scrcpy.DeviceQuickState{
+		DeviceLockedKnown:   true,
+		DeviceLocked:        false,
+		PhysicalScreenKnown: true,
+		PhysicalScreenOff:   false,
+	})
+	tt.Frame()
+	if a.deviceLocked.Peek() {
+		t.Fatal("expected deviceLocked=false after unlock")
+	}
+	if info, ok := tt.AccessNamed("物理息屏"); !ok || info.Disabled {
+		t.Fatalf("expected Control Center 物理息屏 re-enabled after unlock, got ok=%v info=%+v", ok, info)
+	}
+	if info, ok := tt.AccessNamed("切换防锁屏"); !ok || info.Disabled {
+		t.Fatalf("expected Control Center 切换防锁屏 re-enabled after unlock, got ok=%v info=%+v", ok, info)
+	}
+
+	if err := tt.Click("物理息屏"); err != nil {
+		t.Fatal(err)
+	}
+	waitPowerIdle(tt)
+	if !a.physicalScreenOff.Peek() || !tt.HasText("已熄灭") {
+		t.Fatalf("expected physical screen turned off, off=%v texts=%q", a.physicalScreenOff.Peek(), tt.Texts())
 	}
 	if err := tt.Click("物理息屏"); err != nil {
 		t.Fatal(err)
@@ -3739,18 +3939,11 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	if a.physicalScreenOff.Peek() || !tt.HasText("息屏不锁屏") {
 		t.Fatalf("expected physical screen turned back on, off=%v texts=%q", a.physicalScreenOff.Peek(), tt.Texts())
 	}
-	if err := tt.Click("物理息屏"); err != nil {
-		t.Fatal(err)
-	}
-	waitPowerIdle(tt)
-	if !a.physicalScreenOff.Peek() || !tt.HasText("已熄灭") {
-		t.Fatalf("expected physical screen turned off again, off=%v texts=%q", a.physicalScreenOff.Peek(), tt.Texts())
-	}
 	powerMu.Lock()
 	gotPowerCalls := slices.Clone(powerCalls)
 	powerMu.Unlock()
-	if !slices.Equal(gotPowerCalls, []bool{false, true}) {
-		t.Fatalf("unexpected Control Center physical screen calls = %v, want [false true]", gotPowerCalls)
+	if !slices.Equal(gotPowerCalls, []bool{true, false}) {
+		t.Fatalf("unexpected Control Center physical screen calls = %v, want [true false]", gotPowerCalls)
 	}
 
 	if err := tt.Click("切换防锁屏"); err != nil {
@@ -3771,6 +3964,12 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	if tt.HasText("+1h") {
 		t.Fatalf("expected redundant +1h button removed from Control Center, texts=%q", tt.Texts())
 	}
+	if screenTray := findTrayCtrlItem("物理息屏"); screenTray.Disabled || screenTray.Checked {
+		t.Fatalf("expected tray 物理息屏 enabled & unchecked when unlocked/on, got %+v", screenTray)
+	}
+	if keepTray := findTrayCtrlItem("防锁屏"); keepTray.Disabled || !keepTray.Checked {
+		t.Fatalf("expected tray 防锁屏 enabled & checked when active, got %+v", keepTray)
+	}
 
 	if err := tt.Click("立即锁屏休眠"); err != nil {
 		t.Fatal(err)
@@ -3781,100 +3980,106 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 		t.Fatal("expected keepUnlockedHook canceled on SleepDeviceAsync")
 	}
 	waitKeepActive(tt, false)
-	if !a.physicalScreenOff.Peek() {
-		t.Fatal("expected physicalScreenOff=true after SleepDeviceAsync")
+	if !a.physicalScreenOff.Peek() || !a.deviceLocked.Peek() {
+		t.Fatalf("expected physicalScreenOff=true and deviceLocked=true after SleepDeviceAsync, off=%v locked=%v", a.physicalScreenOff.Peek(), a.deviceLocked.Peek())
 	}
+	if info, ok := tt.AccessNamed("物理息屏"); !ok || !info.Disabled {
+		t.Fatalf("expected 物理息屏 disabled after SleepDeviceAsync, got ok=%v info=%+v", ok, info)
+	}
+	if info, ok := tt.AccessNamed("切换防锁屏"); !ok || !info.Disabled {
+		t.Fatalf("expected 切换防锁屏 disabled after SleepDeviceAsync, got ok=%v info=%+v", ok, info)
+	}
+
+	// Race guard: even if UI signal is still false, queryDeviceLockHook returning locked must block both toggles
+	a.applyQuickState(scrcpy.DeviceQuickState{
+		DeviceLockedKnown:   true,
+		DeviceLocked:        false,
+		PhysicalScreenKnown: true,
+		PhysicalScreenOff:   false,
+	})
+	tt.Frame()
+	a.queryDeviceLockHook = func(context.Context, string) (bool, bool) {
+		return true, true
+	}
+	a.TogglePhysicalScreenOffAsync()
+	waitPowerIdle(tt)
+	if !a.deviceLocked.Peek() || a.physicalScreenOff.Peek() {
+		t.Fatalf("expected lock-hook race guard to abort screen-off and set deviceLocked=true, locked=%v off=%v", a.deviceLocked.Peek(), a.physicalScreenOff.Peek())
+	}
+	if a.footerTip.Peek() != scrcpy.ErrDeviceLocked.Error() {
+		t.Fatalf("expected ErrDeviceLocked footer after screen-off race guard, got %q", a.footerTip.Peek())
+	}
+
+	a.applyQuickState(scrcpy.DeviceQuickState{
+		DeviceLockedKnown:   true,
+		DeviceLocked:        false,
+		PhysicalScreenKnown: true,
+		PhysicalScreenOff:   false,
+	})
+	tt.Frame()
+	a.ToggleKeepUnlockedAsync()
+	deadline := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if a.deviceLocked.Peek() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !a.deviceLocked.Peek() || a.keepUnlockedActive.Peek() {
+		t.Fatalf("expected lock-hook race guard to abort keep-unlocked, locked=%v active=%v", a.deviceLocked.Peek(), a.keepUnlockedActive.Peek())
+	}
+	if a.footerTip.Peek() != scrcpy.ErrDeviceLocked.Error() {
+		t.Fatalf("expected ErrDeviceLocked footer after keep-unlocked race guard, got %q", a.footerTip.Peek())
+	}
+
+	// Backend ErrDeviceLocked fallback guard (when queryDeviceLockHook is nil/unknown)
+	a.queryDeviceLockHook = nil
+	origPowerHook := a.setPhysicalDisplayPowerHook
+	origKeepHook := a.keepUnlockedHook
+	a.setPhysicalDisplayPowerHook = func(context.Context, string, bool) error {
+		return scrcpy.ErrDeviceLocked
+	}
+	a.keepUnlockedHook = func(context.Context, string, time.Duration, func()) (bool, error) {
+		return false, scrcpy.ErrDeviceLocked
+	}
+	a.applyQuickState(scrcpy.DeviceQuickState{
+		DeviceLockedKnown:   true,
+		DeviceLocked:        false,
+		PhysicalScreenKnown: true,
+		PhysicalScreenOff:   false,
+	})
+	tt.Frame()
+	a.TogglePhysicalScreenOffAsync()
+	waitPowerIdle(tt)
+	if !a.deviceLocked.Peek() || a.physicalScreenOff.Peek() || a.footerTip.Peek() != scrcpy.ErrDeviceLocked.Error() {
+		t.Fatalf("expected ErrDeviceLocked fallback on screen-off, locked=%v off=%v footer=%q", a.deviceLocked.Peek(), a.physicalScreenOff.Peek(), a.footerTip.Peek())
+	}
+	a.applyQuickState(scrcpy.DeviceQuickState{
+		DeviceLockedKnown:   true,
+		DeviceLocked:        false,
+		PhysicalScreenKnown: true,
+		PhysicalScreenOff:   false,
+	})
+	tt.Frame()
+	a.ToggleKeepUnlockedAsync()
+	deadline2 := time.Now().Add(800 * time.Millisecond)
+	for time.Now().Before(deadline2) {
+		tt.Frame()
+		if a.deviceLocked.Peek() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !a.deviceLocked.Peek() || a.keepUnlockedActive.Peek() || a.footerTip.Peek() != scrcpy.ErrDeviceLocked.Error() {
+		t.Fatalf("expected ErrDeviceLocked fallback on keep-unlocked, locked=%v active=%v footer=%q", a.deviceLocked.Peek(), a.keepUnlockedActive.Peek(), a.footerTip.Peek())
+	}
+	a.setPhysicalDisplayPowerHook = origPowerHook
+	a.keepUnlockedHook = origKeepHook
+
 	assertNoViewBugs(t, tt)
 	tt.Close()
 	mainClosed = true
-
-	// 4. Quick Chinese Input flyout: Pin ("固定") replaces Keep-Unlocked and supports continuous multi-line submits
-	var copied []string
-	var pasteCalls int
-	a.copyTextHook = func(text string) error {
-		copied = append(copied, text)
-		return nil
-	}
-	a.pasteToWindowHook = func(uintptr, int) bool {
-		pasteCalls++
-		return true
-	}
-	a.queryDeviceLockHook = func(context.Context, string) (bool, bool) {
-		return false, true
-	}
-	a.LaunchApp(0, false)
-
-	ttInput := ui.NewTester(a.FloatingTextInputFlyoutView, floatingInputFlyoutW, floatingInputFlyoutH)
-	t.Cleanup(ttInput.Close)
-	if _, hasOldKeep := ttInput.Find("息屏防锁屏开关"); hasOldKeep {
-		t.Fatal("expected 息屏防锁屏开关 removed from Quick Chinese Input flyout")
-	}
-	if !ttInput.HasText("固定") {
-		t.Fatalf("expected 固定 pin button in flyout, texts=%q", ttInput.Texts())
-	}
-
-	a.mu.Lock()
-	a.floatingFlyoutKindCur = "input"
-	a.mu.Unlock()
-	a.floatingFlyoutKind.Set("input")
-
-	if err := ttInput.Click("快捷中文输入框"); err != nil {
-		t.Fatal(err)
-	}
-	ttInput.Type("第一句")
-	ttInput.Key(0, ui.KeyEnter)
-	ttInput.Frame()
-	if pasteCalls != 1 || len(copied) == 0 || copied[len(copied)-1] != "第一句" {
-		t.Fatalf("expected unpinned submit to copy & paste, pasteCalls=%d copied=%q", pasteCalls, copied)
-	}
-	if a.floatingFlyoutKind.Peek() != "" || a.floatingFlyoutKindCur != "" {
-		t.Fatalf("expected unpinned submit to close flyout, kind=%q cur=%q", a.floatingFlyoutKind.Peek(), a.floatingFlyoutKindCur)
-	}
-
-	// Re-open flyout and pin it for continuous input
-	a.mu.Lock()
-	a.floatingFlyoutKindCur = "input"
-	a.mu.Unlock()
-	a.floatingFlyoutKind.Set("input")
-
-	if err := ttInput.Click("固定快捷输入框"); err != nil {
-		t.Fatal(err)
-	}
-	if !a.inputPinned.Peek() || !ttInput.HasText("已固定") {
-		t.Fatalf("expected inputPinned=true and 已固定 label, pinned=%v texts=%q", a.inputPinned.Peek(), ttInput.Texts())
-	}
-
-	if err := ttInput.Click("快捷中文输入框"); err != nil {
-		t.Fatal(err)
-	}
-	ttInput.Type("连续第一")
-	ttInput.Key(0, ui.KeyEnter)
-	ttInput.Frame()
-	if pasteCalls != 2 || copied[len(copied)-1] != "连续第一" {
-		t.Fatalf("expected first pinned submit pasted, pasteCalls=%d copied=%q", pasteCalls, copied)
-	}
-	if a.floatingFlyoutKind.Peek() != "input" || a.floatingFlyoutKindCur != "input" {
-		t.Fatalf("expected pinned flyout to stay open after Enter, kind=%q cur=%q", a.floatingFlyoutKind.Peek(), a.floatingFlyoutKindCur)
-	}
-
-	// Second message immediately without re-clicking input field (refocus kept focus)
-	ttInput.Type("连续第二")
-	ttInput.Key(0, ui.KeyEnter)
-	ttInput.Frame()
-	if pasteCalls != 3 || copied[len(copied)-1] != "连续第二" {
-		t.Fatalf("expected second continuous pinned submit pasted, pasteCalls=%d copied=%q", pasteCalls, copied)
-	}
-	if a.floatingFlyoutKind.Peek() != "input" || a.floatingFlyoutKindCur != "input" {
-		t.Fatalf("expected pinned flyout still open after second Enter, kind=%q cur=%q", a.floatingFlyoutKind.Peek(), a.floatingFlyoutKindCur)
-	}
-
-	if err := ttInput.Click("固定快捷输入框"); err != nil {
-		t.Fatal(err)
-	}
-	if a.inputPinned.Peek() || !ttInput.HasText("固定") {
-		t.Fatalf("expected unpinned state after second click, pinned=%v texts=%q", a.inputPinned.Peek(), ttInput.Texts())
-	}
-	assertNoViewBugs(t, ttInput)
 }
 
 func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
@@ -3971,43 +4176,61 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	if !tt.HasText("100%") || !tt.HasExactText("投屏") {
 		t.Fatalf("expected cast volume badge and 100%% readout, texts=%q", tt.Texts())
 	}
-	if _, ok := tt.Find("投屏音量 70%"); !ok {
-		t.Fatalf("expected discrete cast volume bar segments, texts=%q", tt.Texts())
+	sliderRect, ok := tt.Find("投屏音量")
+	if !ok {
+		t.Fatalf("expected cast volume StepSlider, texts=%q", tt.Texts())
+	}
+	if _, hasSeg := tt.Find("投屏音量 70%"); hasSeg {
+		t.Fatalf("did not expect old 10%% segment buttons when using StepSlider, texts=%q", tt.Texts())
 	}
 	if !trayHasLabel("投屏静音") || !trayHasLabel("投屏音量 -") || !trayHasLabel("投屏音量 +") {
 		t.Fatal("expected tray volume items switched to 投屏音量/投屏静音 while casting audio")
 	}
 
-	// 3. Clicking segments, +/- steppers, and Mute routes to Windows per-app volume without altering phone VolumeIndex.
-	if err := tt.Click("投屏音量 70%"); err != nil {
-		t.Fatal(err)
+	// 3. Slider click, keyboard 5% stepping, +/- steppers, tray adjust, and Mute route to Windows per-app volume without altering phone VolumeIndex.
+	tt.ClickAt(ui.Point{X: sliderRect.X + 10 + (sliderRect.W-20)*0.70, Y: sliderRect.Y + 10})
+	tt.Frame()
+	if !tt.HasText("70%") || !tt.HasText("投屏音量 70%") || a.castAudioSliderSig.Peek() != 70 {
+		t.Fatalf("expected 70%% readout, footer, and slider=70 after clicking 70%%, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
 	}
-	if !tt.HasText("70%") || !tt.HasText("投屏音量 70%") {
-		t.Fatalf("expected 70%% readout and footer after clicking 70%%, texts=%q", tt.Texts())
+	tt.Key(0, ui.KeyLeft)
+	tt.Frame()
+	if !tt.HasText("65%") || !tt.HasText("投屏音量 65%") || a.castAudioSliderSig.Peek() != 65 {
+		t.Fatalf("expected 65%% after KeyLeft 5%% step on slider, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
 	}
 	if err := tt.Click("提高投屏音量"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("80%") {
-		t.Fatalf("expected 80%% after stepping cast volume up, texts=%q", tt.Texts())
+	if !tt.HasText("70%") || a.castAudioSliderSig.Peek() != 70 {
+		t.Fatalf("expected 70%% after stepping cast volume up by 5%%, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
 	}
 	if err := tt.Click("降低投屏音量"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("70%") {
-		t.Fatalf("expected 70%% after stepping cast volume down, texts=%q", tt.Texts())
+	if !tt.HasText("65%") || a.castAudioSliderSig.Peek() != 65 {
+		t.Fatalf("expected 65%% after stepping cast volume down by 5%%, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
 	}
 	if err := tt.Click("静音 / 取消静音"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("0%") || !tt.HasText("已静音投屏窗口") {
-		t.Fatalf("expected muted cast volume 0%% and footer, texts=%q", tt.Texts())
+	if !tt.HasText("0%") || !tt.HasText("已静音投屏窗口") || a.castAudioSliderSig.Peek() != 0 {
+		t.Fatalf("expected muted cast volume 0%% and footer, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
 	}
 	if err := tt.Click("静音 / 取消静音"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("70%") || !tt.HasText("已取消投屏静音") {
-		t.Fatalf("expected unmuted cast volume restored to 70%%, texts=%q", tt.Texts())
+	if !tt.HasText("65%") || !tt.HasText("已取消投屏静音") || a.castAudioSliderSig.Peek() != 65 {
+		t.Fatalf("expected unmuted cast volume restored to 65%%, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
+	}
+	a.AdjustVolumeAsync(-1)
+	tt.Frame()
+	if !tt.HasText("60%") || a.castAudioSliderSig.Peek() != 60 {
+		t.Fatalf("expected 60%% after tray AdjustVolumeAsync(-1), slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
+	}
+	a.AdjustVolumeAsync(1)
+	tt.Frame()
+	if !tt.HasText("65%") || a.castAudioSliderSig.Peek() != 65 {
+		t.Fatalf("expected 65%% after tray AdjustVolumeAsync(1), slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
 	}
 	if gotPhoneIdx := a.quickState.Peek().VolumeIndex; gotPhoneIdx != 120 {
 		t.Fatalf("expected phone VolumeIndex untouched at 120, got %d", gotPhoneIdx)
@@ -4016,10 +4239,13 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	mu.Lock()
 	wantWrites := []audioWrite{
 		{pct: 70, muted: false},
-		{pct: 80, muted: false},
+		{pct: 65, muted: false},
 		{pct: 70, muted: false},
-		{pct: 70, muted: true},
-		{pct: 70, muted: false},
+		{pct: 65, muted: false},
+		{pct: 65, muted: true},
+		{pct: 65, muted: false},
+		{pct: 60, muted: false},
+		{pct: 65, muted: false},
 	}
 	gotWrites := slices.Clone(writes)
 	mu.Unlock()
@@ -4027,7 +4253,7 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 		t.Fatalf("unexpected setAppAudioHook writes = %+v, want %+v", gotWrites, wantWrites)
 	}
 
-	// 4. Launch App B (WantsAudio=true, HasAudio=false), close App A -> relay takes over and preserves 70%.
+	// 4. Launch App B (WantsAudio=true, HasAudio=false), close App A -> relay takes over and preserves 65%.
 	a.LaunchMainDisplayWithOptions(false)
 	tt.Frame()
 	sessions := a.runningSessions.Peek()
@@ -4038,14 +4264,14 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	a.CloseSession(sessions[0].ID, false)
 	tt.Frame()
 
-	if !a.castAudioActive.Peek() || !tt.HasText("70%") {
-		t.Fatalf("expected cast audio active and preserved 70%% on relay handoff, active=%v texts=%q", a.castAudioActive.Peek(), tt.Texts())
+	if !a.castAudioActive.Peek() || !tt.HasText("65%") {
+		t.Fatalf("expected cast audio active and preserved 65%% on relay handoff, active=%v texts=%q", a.castAudioActive.Peek(), tt.Texts())
 	}
 	mu.Lock()
 	gotWritesAfterRelay := slices.Clone(writes)
 	mu.Unlock()
-	if len(gotWritesAfterRelay) <= writeCountBeforeRelay || gotWritesAfterRelay[len(gotWritesAfterRelay)-1] != (audioWrite{pct: 70, muted: false}) {
-		t.Fatalf("expected relay handoff to re-apply preserved 70%% volume, writes=%+v", gotWritesAfterRelay)
+	if len(gotWritesAfterRelay) <= writeCountBeforeRelay || gotWritesAfterRelay[len(gotWritesAfterRelay)-1] != (audioWrite{pct: 65, muted: false}) {
+		t.Fatalf("expected relay handoff to re-apply preserved 65%% volume, writes=%+v", gotWritesAfterRelay)
 	}
 
 	// 5. Close final session (stops relay) -> Control Center & tray revert to phone volume bar (12/15).
@@ -4054,12 +4280,341 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	if a.castAudioActive.Peek() || !tt.HasText("12/15") || tt.HasExactText("投屏") {
 		t.Fatalf("expected reversion to phone volume 12/15 without cast badge after closing all audio sessions, active=%v texts=%q", a.castAudioActive.Peek(), tt.Texts())
 	}
-	if _, ok := tt.Find("投屏音量 70%"); ok {
-		t.Fatal("did not expect cast volume bar after all sessions closed")
+	if _, ok := tt.Find("投屏音量"); ok {
+		t.Fatal("did not expect cast volume slider after all sessions closed")
 	}
 	if !trayHasLabel("静音") || trayHasLabel("投屏静音") {
 		t.Fatal("expected tray volume items reverted to phone controls after sessions closed")
 	}
 
 	assertNoViewBugs(t, tt)
+}
+
+func TestControlCenterNoReloadFlashWhenAlreadySynced(t *testing.T) {
+	a, _ := newTestApp(t)
+	mockSt := scrcpy.DeviceStatus{
+		State: scrcpy.StateConnected,
+		Text:  "Phone A · 无线",
+		Devices: []scrcpy.ConnectedDevice{
+			{Serial: "SER001", State: "device", Model: "Phone A", IsWireless: true, Label: "Phone A · 无线"},
+		},
+		SelectedSerial: "SER001",
+	}
+
+	a.mu.Lock()
+	a.disableDeviceActions = false
+	resolved := a.resolveDeviceStatusLocked(mockSt)
+	a.lastDevice = resolved
+	a.selectedSerial = "SER001"
+	a.mu.Unlock()
+
+	// 1. Cold device before initial notification sync requests fetch with spinner
+	serial, fetch, showSpinner := a.shouldFetchNotifications(false)
+	if serial != "SER001" || !fetch || !showSpinner {
+		t.Fatalf("cold notifications should fetch with spinner, got serial=%q fetch=%v spinner=%v", serial, fetch, showSpinner)
+	}
+
+	// Once synced and ForwardNotifications is enabled (live watcher active), switching tabs skips ADB fetch
+	a.applyNotificationsSnapshot("SER001", []scrcpy.DeviceNotification{
+		{Key: "k1", Package: "com.tencent.mm", Title: "张三", Text: "你好"},
+	}, false)
+	if _, fetch, showSpinner = a.shouldFetchNotifications(false); fetch || showSpinner {
+		t.Fatalf("synced live notifications should skip passive fetch, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+	a.mu.Lock()
+	a.lastNotifSyncAt = time.Now().Add(-time.Minute)
+	a.mu.Unlock()
+	if _, fetch, showSpinner = a.shouldFetchNotifications(false); fetch || showSpinner {
+		t.Fatalf("live-watched notifications should stay cached even after 60s, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+	// Explicit manual refresh fetches silently without hiding existing list behind a spinner
+	if _, fetch, showSpinner = a.shouldFetchNotifications(true); !fetch || showSpinner {
+		t.Fatalf("manual refresh should fetch without blocking spinner, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+
+	// With ForwardNotifications disabled, passive open respects 15s cache and refreshes silently when stale
+	a.mu.Lock()
+	a.cfg.Defaults.ForwardNotifications = false
+	a.lastNotifSyncAt = time.Now()
+	a.mu.Unlock()
+	if _, fetch, showSpinner = a.shouldFetchNotifications(false); fetch || showSpinner {
+		t.Fatalf("fresh cached notifications without watcher should skip fetch, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+	a.mu.Lock()
+	a.lastNotifSyncAt = time.Now().Add(-controlCenterCacheTTL - time.Second)
+	a.mu.Unlock()
+	if _, fetch, showSpinner = a.shouldFetchNotifications(false); !fetch || showSpinner {
+		t.Fatalf("stale cached notifications should refresh silently without spinner, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+
+	// 2. Background apps: cold fetch uses spinner, fresh cache skips, closed-app/stale/forced updates silently, disconnect resets
+	if _, fetch, showSpinner = a.shouldFetchBackgroundApps(false); !fetch || !showSpinner {
+		t.Fatalf("cold background apps should fetch with spinner, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+	a.mu.Lock()
+	a.bgAppsSyncedSerial = "SER001"
+	a.lastBgAppsSyncAt = time.Now()
+	a.mu.Unlock()
+	if _, fetch, showSpinner = a.shouldFetchBackgroundApps(false); fetch || showSpinner {
+		t.Fatalf("fresh background apps should skip passive fetch, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+	if _, fetch, showSpinner = a.shouldFetchBackgroundApps(true); !fetch || showSpinner {
+		t.Fatalf("forced background apps refresh should run without spinner, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+	a.recordClosedBackgroundApp("com.android.settings")
+	if _, fetch, showSpinner = a.shouldFetchBackgroundApps(false); !fetch || showSpinner {
+		t.Fatalf("after closing an app, background apps should reconcile silently, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+	a.mu.Lock()
+	a.lastBgAppsSyncAt = time.Now().Add(-controlCenterCacheTTL - time.Second)
+	a.mu.Unlock()
+	if _, fetch, showSpinner = a.shouldFetchBackgroundApps(false); !fetch || showSpinner {
+		t.Fatalf("stale background apps should refresh silently without spinner, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+	a.clearBackgroundApps()
+	if _, fetch, showSpinner = a.shouldFetchBackgroundApps(false); !fetch || !showSpinner {
+		t.Fatalf("after clearBackgroundApps (disconnect), cold fetch with spinner should re-arm, got fetch=%v spinner=%v", fetch, showSpinner)
+	}
+
+	// 3. UI defense-in-depth: existing notifications stay visible even if loadingNotifs is true
+	a.mu.Lock()
+	a.disableDeviceActions = true
+	a.mu.Unlock()
+	a.device.Set(resolved)
+	a.loadingNotifs.Set(true)
+
+	tt := ui.NewTester(a.View, 760, 560)
+	t.Cleanup(tt.Close)
+	if err := tt.Click("手机通知"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("你好") || tt.HasText("正在读取手机通知...") {
+		t.Fatalf("expected existing notification visible without loading spinner flash, texts=%q", tt.Texts())
+	}
+	assertNoViewBugs(t, tt)
+}
+
+func TestCardQuickRatioSubmenuAndPortraitLockGuard(t *testing.T) {
+	a, p := newTestApp(t)
+	a.mu.Lock()
+	a.pkgOrientLocks["com.android.settings"] = scrcpy.AppOrientPortraitLocked
+	a.pkgOrientLocks["com.tencent.mm"] = scrcpy.AppOrientFlexible
+	var launched [][]string
+	a.launchArgsHook = func(args []string) {
+		launched = append(launched, args)
+	}
+	a.mu.Unlock()
+
+	tt := ui.NewTester(a.View, 760, 560)
+	t.Cleanup(tt.Close)
+
+	// 1. Flexible app (WeChat): right-click quick submenu switches to 16:9, keeps -x on launch, switches to 2:3, and restores follow-global.
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("窗口比例", "16:9 宽屏"); err != nil {
+		t.Fatalf("ChooseMenuItem 窗口比例->16:9 failed: %v", err)
+	}
+	loaded, err := config.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !scrcpy.IsLandscapeDisplay(loaded.Apps[1].Display) || !scrcpy.DisplayMatchesRatio(loaded.Apps[1].Display, 1920, 1080) {
+		t.Fatalf("expected WeChat switched to 16:9 landscape, got %q", loaded.Apps[1].Display)
+	}
+
+	if err := tt.Click("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if len(launched) == 0 || !slices.Contains(launched[len(launched)-1], "-x") {
+		t.Fatalf("expected flexible app in 16:9 to keep -x flag, got %v", launched)
+	}
+
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("窗口比例", "2:3 宽竖"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = config.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !scrcpy.DisplayMatchesRatio(loaded.Apps[1].Display, 720, 1080) {
+		t.Fatalf("expected WeChat switched to 2:3 portrait, got %q", loaded.Apps[1].Display)
+	}
+
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("窗口比例", "跟随全局"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = config.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Apps[1].Display != "" {
+		t.Fatalf("expected WeChat follow-global cleared Display, got %q", loaded.Apps[1].Display)
+	}
+
+	// 2. Portrait-locked app (Settings): submenu marks landscape with 锁竖屏, Edit warns, landscape launch omits -x, 2:3 keeps -x.
+	if err := tt.RightClick("Settings"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("窗口比例", "16:9 宽屏（锁竖屏）"); err != nil {
+		t.Fatalf("expected locked-portrait suffix on landscape ratio item, got %v", err)
+	}
+	if err := tt.RightClick("Settings"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("编辑应用..."); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("该应用锁定竖屏，横屏启动将自动关闭实时缩放防闪烁") {
+		t.Fatalf("expected portrait-lock landscape warning in Edit dialog, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("2:3 宽竖"); err != nil {
+		t.Fatal(err)
+	}
+	if tt.HasText("横屏启动将自动关闭实时缩放防闪烁") || !tt.HasText("检测到该应用锁定竖屏") {
+		t.Fatalf("expected amber landscape warning replaced by muted hint when switching to 2:3, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeLaunchCount := len(launched)
+	if err := tt.Click("Settings"); err != nil {
+		t.Fatal(err)
+	}
+	if len(launched) != beforeLaunchCount+1 {
+		t.Fatalf("expected Settings launch recorded")
+	}
+	lockedLandscapeArgs := launched[len(launched)-1]
+	if slices.Contains(lockedLandscapeArgs, "-x") {
+		t.Fatalf("expected portrait-locked app in 16:9 to omit -x flag, got %v", lockedLandscapeArgs)
+	}
+	if !tt.HasText("已关闭实时缩放防闪烁") {
+		t.Fatalf("expected footer compat notice on portrait-locked landscape launch, texts=%q", tt.Texts())
+	}
+
+	if err := tt.RightClick("Settings"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("窗口比例", "2:3 宽竖"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Settings"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(launched[len(launched)-1], "-x") {
+		t.Fatalf("expected portrait-locked app in 2:3 portrait to keep -x flag, got %v", launched[len(launched)-1])
+	}
+
+	// 3. Runtime portrait conflict observation updates compat protection for dynamically locked apps (e.g. WeChat).
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("窗口比例", "16:9 宽屏"); err != nil {
+		t.Fatal(err)
+	}
+	a.markRuntimePortraitLocked("com.tencent.mm")
+	tt.Frame()
+	if err := tt.Click("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(launched[len(launched)-1], "-x") {
+		t.Fatalf("expected runtime portrait-locked app in 16:9 to omit -x flag, got %v", launched[len(launched)-1])
+	}
+
+	assertNoViewBugs(t, tt)
+}
+
+func TestCustomSegmentedAndSwitchRowInteractions(t *testing.T) {
+	sel := ui.NewSignal(0)
+	sw := ui.NewSignal(false)
+	disSw := ui.NewSignal(false)
+
+	view := func() {
+		ui.Current().SetThemes(appLightTheme, appDarkTheme)
+		ui.Column().Children(func() {
+			renderSegmentedLabels(sel, "测试分段", "选项一", "选项二", "选项三")
+			renderSwitchRow(sw, "启用特性", "测试切换开关行", nil)
+			renderSwitchRow(disSw, "禁用开关", "不可交互状态", func() bool { return true })
+		})
+	}
+
+	tt := ui.NewTesterWith(view, 420, 260, ui.TesterOptions{Dark: true})
+	t.Cleanup(tt.Close)
+
+	if err := tt.Click("选项二"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if got := sel.Peek(); got != 1 {
+		t.Fatalf("expected click on second segment to select index 1, got %d", got)
+	}
+
+	tt.Key(0, ui.KeyRight)
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if got := sel.Peek(); got != 2 {
+		t.Fatalf("expected Right arrow to advance selection to index 2, got %d", got)
+	}
+
+	tt.Key(0, ui.KeyLeft)
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if got := sel.Peek(); got != 1 {
+		t.Fatalf("expected Left arrow to move selection back to index 1, got %d", got)
+	}
+
+	if err := tt.Click("启用特性"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if !sw.Peek() {
+		t.Fatal("expected full-row switch click to enable toggle")
+	}
+
+	if err := tt.Click("启用特性"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if sw.Peek() {
+		t.Fatal("expected second switch row click to disable toggle")
+	}
+
+	_ = tt.Click("禁用开关")
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if disSw.Peek() {
+		t.Fatal("expected disabled switch row not to toggle on click")
+	}
+
+	assertNoViewBugs(t, tt)
+}
+
+func TestNarrowWindowActionBarNoClip(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		a, _ := newTestApp(t)
+		tt := ui.NewTesterWith(a.View, 560, 440, ui.TesterOptions{Dark: dark})
+		t.Cleanup(tt.Close)
+		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
+
+		searchRect, okSearch := tt.Find("搜索已添加应用")
+		addRect, okAdd := tt.Find("+ 添加")
+		if !okSearch || !okAdd {
+			t.Fatalf("dark=%v: expected search and add controls at 560x440 (search=%v add=%v)", dark, okSearch, okAdd)
+		}
+		if searchRect.X < 0 || addRect.X < 0 || addRect.X+addRect.W > 560 {
+			t.Fatalf("dark=%v: action bar clipped at 560x440: search=%+v add=%+v", dark, searchRect, addRect)
+		}
+		assertNoViewBugs(t, tt)
+	}
 }

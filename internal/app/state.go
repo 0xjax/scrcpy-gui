@@ -14,7 +14,6 @@ import (
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/webp"
@@ -25,7 +24,20 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/scrcpy"
 )
 
-const defaultFooterTip = "拖动排序 · Ctrl+K 搜索 · 拖入文件发往手机"
+const (
+	defaultFooterTip  = "拖动排序 · Ctrl+K 搜索 · 拖入文件发往手机"
+	castVolumeStepPct = 5
+)
+
+func castAudioSliderValue(pct int, muted bool) float64 {
+	if muted || pct <= 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return float64(pct)
+}
 
 // AppCard pairs a persisted config entry with its decoded UI bitmap and fallback badge metadata.
 type AppCard struct {
@@ -128,6 +140,10 @@ type App struct {
 	dismissedNotifs        map[string]string
 	unreadRegularCount     int
 	lastNotifSyncAt        time.Time
+	bgAppsSyncedSerial     string
+	lastBgAppsSyncAt       time.Time
+	pkgOrientLocks         map[string]scrcpy.AppOrientationLock
+	runtimePortraitPkgs    map[string]bool
 	lastPopoverClosedAt          time.Time
 	lastPopoverClosedTab         int
 	ignoreNextPopoverClose       bool
@@ -146,7 +162,6 @@ type App struct {
 	flyoutSeq             uint64
 	floatingCtx           *ui.Context
 	flyoutCtx             *ui.Context
-	flyoutIsInput         bool
 	floatingResizing      bool
 	floatingShiftX        int
 	floatingWinW          int
@@ -158,8 +173,7 @@ type App struct {
 	dockMovingSince       time.Time
 	sessionTitleBarDark   map[uintptr]bool
 	syncBarQueued         atomic.Bool
-	submittingInput       atomic.Bool
-	fetchingInputLock     atomic.Bool
+	fetchingPowerLock     atomic.Bool
 	physicalScreenBusy    atomic.Bool
 	registeredHotkey      string
 	capturingScreenshot   atomic.Bool
@@ -180,11 +194,13 @@ type App struct {
 	fetchingFiles     atomic.Bool
 	syncingCatalog    atomic.Bool
 	syncingNotifIcons atomic.Bool
+	syncingOrientLocks atomic.Bool
 	catalogCancelMu   sync.Mutex
 	catalogCancel     context.CancelFunc
 	notifWatchMu      sync.Mutex
 	notifWatchCancel  context.CancelFunc
 	notifWatchSerial  string
+	notifWatchForward bool
 
 	disableNativeLaunch           bool
 	disableDeviceActions          bool
@@ -197,8 +213,6 @@ type App struct {
 	dismissNotifHook              func(serial, key string) error
 	invokeNotifActionHook         func(serial, key string, actionIdx int) (scrcpy.ActionInvokeResult, error)
 	copyTextHook                  func(text string) error
-	pasteToWindowHook             func(hwnd uintptr, pid int) bool
-	injectTextToWindowHook        func(hwnd uintptr, pid int) bool
 	queryDeviceLockHook           func(ctx context.Context, serial string) (locked bool, known bool)
 	keepUnlockedHook              func(ctx context.Context, serial string, dur time.Duration, onAcquired func()) (endedByLock bool, err error)
 	setPhysicalDisplayPowerHook   func(ctx context.Context, serial string, screenOff bool) error
@@ -220,6 +234,7 @@ type App struct {
 	appCatalog         *ui.Signal[[]scrcpy.DeviceAppItem]
 	catalogSyncing     *ui.Signal[bool]
 	iconCacheRev       *ui.Signal[int]
+	pkgOrientRev       *ui.Signal[int]
 	runningSessions    *ui.Signal[[]RunningSession]
 	backgroundApps     *ui.Signal[[]scrcpy.DeviceBackgroundApp]
 	recentClosedBg     *ui.Signal[[]string]
@@ -235,6 +250,7 @@ type App struct {
 	castAudioActive    *ui.Signal[bool]
 	castAudioPctSig    *ui.Signal[int]
 	castAudioMutedSig  *ui.Signal[bool]
+	castAudioSliderSig *ui.Signal[float64]
 	notifications      *ui.Signal[[]scrcpy.DeviceNotification]
 	loadingNotifs      *ui.Signal[bool]
 	showOngoingNotifs  *ui.Signal[bool]
@@ -250,13 +266,11 @@ type App struct {
 	floatingFlyoutKind    *ui.Signal[string]
 	barDocked             *ui.Signal[bool]
 	barCompact            *ui.Signal[bool]
+	barHideMain           *ui.Signal[bool]
 	barHostDark           *ui.Signal[bool]
 	barHostThemeKnown     *ui.Signal[bool]
 	capturingShotSig      *ui.Signal[bool]
-	inputDeviceLocked     *ui.Signal[bool]
-	inputNotice           *ui.Signal[string]
-	inputSubmitting       *ui.Signal[bool]
-	inputPinned           *ui.Signal[bool]
+	deviceLocked          *ui.Signal[bool]
 	keepUnlockedActive    *ui.Signal[bool]
 	keepUnlockedRemainMin *ui.Signal[int]
 	searchInput           ui.Element
@@ -359,17 +373,20 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 		catalogNameByPkg:     catalogNames,
 		catalogIconAttempted: make(map[string]bool),
 		iconCache:            make(map[string]cachedBitmap),
-		audioRelays:          make(map[string]*audioRelaySession),
+		audioRelays:                 make(map[string]*audioRelaySession),
 		dismissedNotifs:             make(map[string]string),
+		pkgOrientLocks:              make(map[string]scrcpy.AppOrientationLock),
+		runtimePortraitPkgs:         make(map[string]bool),
 		sessionTitleBarDark:         make(map[uintptr]bool),
 		mainPopoverSuppressClickTab: -1,
 		trayIconPNG:                 trayIconPNG,
-		trayBadgedPNG:        RenderBadgedTrayIcon(trayIconPNG, 1),
-		appIconBmp:           appBmp,
-		cards:                ui.NewSignalFunc([]AppCard(nil), nil),
-		appCatalog:           ui.NewSignalFunc(slices.Clone(cache.Apps), deviceAppItemsEqual),
-		catalogSyncing:       ui.NewSignal(false),
-		iconCacheRev:         ui.NewSignal(0),
+		trayBadgedPNG:               RenderBadgedTrayIcon(trayIconPNG, 1),
+		appIconBmp:                  appBmp,
+		cards:                       ui.NewSignalFunc([]AppCard(nil), nil),
+		appCatalog:                  ui.NewSignalFunc(slices.Clone(cache.Apps), deviceAppItemsEqual),
+		catalogSyncing:              ui.NewSignal(false),
+		iconCacheRev:                ui.NewSignal(0),
+		pkgOrientRev:                ui.NewSignal(0),
 		runningSessions:      ui.NewSignalFunc([]RunningSession(nil), runningSessionsEqual),
 		backgroundApps:       ui.NewSignalFunc([]scrcpy.DeviceBackgroundApp(nil), slices.Equal),
 		recentClosedBg:       ui.NewSignalFunc([]string(nil), slices.Equal),
@@ -385,6 +402,7 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 		castAudioActive:      ui.NewSignal(false),
 		castAudioPctSig:      ui.NewSignal(100),
 		castAudioMutedSig:    ui.NewSignal(false),
+		castAudioSliderSig:   ui.NewSignal(100.0),
 		notifications:        ui.NewSignalFunc([]scrcpy.DeviceNotification(nil), scrcpy.DeviceNotificationsEqual),
 		loadingNotifs:        ui.NewSignal(false),
 		showOngoingNotifs:    ui.NewSignal(false),
@@ -400,13 +418,11 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 		floatingFlyoutKind:    ui.NewSignal(""),
 		barDocked:             ui.NewSignal(false),
 		barCompact:            ui.NewSignal(false),
+		barHideMain:           ui.NewSignal(false),
 		barHostDark:           ui.NewSignal(false),
 		barHostThemeKnown:     ui.NewSignal(false),
 		capturingShotSig:      ui.NewSignal(false),
-		inputDeviceLocked:     ui.NewSignal(false),
-		inputNotice:           ui.NewSignal(""),
-		inputSubmitting:       ui.NewSignal(false),
-		inputPinned:           ui.NewSignal(false),
+		deviceLocked:          ui.NewSignal(false),
 		keepUnlockedActive:    ui.NewSignal(false),
 		keepUnlockedRemainMin: ui.NewSignal(0),
 		showAdd:               ui.NewSignal(false),
@@ -457,7 +473,6 @@ func (a *App) setFooter(kind, text string) {
 		a.mu.Lock()
 		c := a.uiCtx
 		fc := a.flyoutCtx
-		flyIsInput := a.flyoutIsInput
 		win := a.win
 		mainFocused := a.mainWinFocused
 		a.mu.Unlock()
@@ -476,7 +491,7 @@ func (a *App) setFooter(kind, text string) {
 				c.AddToast(toast)
 			}
 			mainInactive := win == nil || !win.IsVisible() || !mainFocused
-			if fc != nil && mainInactive && !flyIsInput {
+			if fc != nil && mainInactive {
 				fc.AddToast(toast)
 			}
 		}
@@ -833,6 +848,10 @@ func (a *App) loadBitmapCachedLocked(iconPath string) *ui.Bitmap {
 }
 
 func (a *App) applyQuickState(st scrcpy.DeviceQuickState) {
+	var (
+		canceledKeep bool
+		keepCancel   context.CancelFunc
+	)
 	a.mu.Lock()
 	a.lastQuickState = st
 	a.lastDND = st.DNDEnabled
@@ -846,15 +865,62 @@ func (a *App) applyQuickState(st scrcpy.DeviceQuickState) {
 			}
 		}
 	}
+	if st.DeviceLockedKnown && st.DeviceLocked && a.keepUnlockedCancel != nil {
+		keepCancel = a.stopKeepUnlockedLocked()
+		canceledKeep = true
+	}
 	a.mu.Unlock()
+	if keepCancel != nil {
+		keepCancel()
+	}
 	a.post(func() {
 		a.quickState.Set(st)
 		a.dndEnabled.Set(st.DNDEnabled)
 		if st.PhysicalScreenKnown {
 			a.physicalScreenOff.Set(st.PhysicalScreenOff)
 		}
+		if st.DeviceLockedKnown {
+			a.deviceLocked.Set(st.DeviceLocked)
+		}
+		if canceledKeep {
+			a.keepUnlockedActive.Set(false)
+			a.keepUnlockedRemainMin.Set(0)
+		}
 	})
+	if canceledKeep {
+		a.setFooter("info", "手机已锁屏，防锁屏已自动失效")
+	}
 	a.updateTrayTooltip()
+}
+
+func (a *App) applyDeviceLockState(locked, cancelKeepUnlocked, notifyKeepCancel bool) {
+	var (
+		canceledKeep bool
+		keepCancel   context.CancelFunc
+	)
+	a.mu.Lock()
+	a.lastQuickState.DeviceLockedKnown = true
+	a.lastQuickState.DeviceLocked = locked
+	if locked && cancelKeepUnlocked && a.keepUnlockedCancel != nil {
+		keepCancel = a.stopKeepUnlockedLocked()
+		canceledKeep = true
+	}
+	st := a.lastQuickState
+	a.mu.Unlock()
+	if keepCancel != nil {
+		keepCancel()
+	}
+	a.post(func() {
+		a.quickState.Set(st)
+		a.deviceLocked.Set(locked)
+		if canceledKeep {
+			a.keepUnlockedActive.Set(false)
+			a.keepUnlockedRemainMin.Set(0)
+		}
+	})
+	if canceledKeep && notifyKeepCancel {
+		a.setFooter("info", "手机已锁屏，防锁屏已自动失效")
+	}
 }
 
 func (a *App) applyFetchedQuickState(qs scrcpy.DeviceQuickState, vSeq, bSeq int64) {
@@ -874,13 +940,97 @@ func (a *App) applyFetchedQuickState(qs scrcpy.DeviceQuickState, vSeq, bSeq int6
 		qs.BrightnessPct = prev.BrightnessPct
 		qs.AutoBrightness = prev.AutoBrightness
 	}
-	if a.physicalScreenBusy.Load() {
+	if a.physicalScreenBusy.Load() || !qs.PhysicalScreenKnown {
 		prev := a.lastQuickState
 		qs.PhysicalScreenKnown = prev.PhysicalScreenKnown
 		qs.PhysicalScreenOff = prev.PhysicalScreenOff
 	}
+	if !qs.DeviceLockedKnown {
+		prev := a.lastQuickState
+		qs.DeviceLockedKnown = prev.DeviceLockedKnown
+		qs.DeviceLocked = prev.DeviceLocked
+	}
 	a.mu.Unlock()
 	a.applyQuickState(qs)
+}
+
+// RefreshPowerLockStateAsync refreshes physical screen power and keyguard lock status for the active device.
+// It returns false when an ADB power/lock query is already in flight so callers can retry after debounce.
+func (a *App) RefreshPowerLockStateAsync() bool {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	lockHook := a.queryDeviceLockHook
+	a.mu.Unlock()
+
+	if !connected {
+		return true
+	}
+	if lockHook != nil {
+		locked, known := lockHook(context.Background(), serial)
+		if known {
+			a.applyDeviceLockState(locked, true, true)
+		}
+		return true
+	}
+	if disable || strings.TrimSpace(serial) == "" {
+		return true
+	}
+	if !a.fetchingPowerLock.CompareAndSwap(false, true) {
+		return false
+	}
+	go func() {
+		defer a.fetchingPowerLock.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		res := scrcpy.QueryDevicePowerLockState(ctx, a.paths, serial)
+		var (
+			canceledKeep bool
+			keepCancel   context.CancelFunc
+		)
+		a.mu.Lock()
+		stillConnected := a.lastDevice.State == scrcpy.StateConnected && a.selectedSerial == serial
+		if !stillConnected {
+			a.mu.Unlock()
+			return
+		}
+		updateScreen := res.PhysicalScreenKnown && !a.physicalScreenBusy.Load()
+		if updateScreen {
+			a.lastQuickState.PhysicalScreenKnown = true
+			a.lastQuickState.PhysicalScreenOff = res.PhysicalScreenOff
+		}
+		if res.DeviceLockedKnown {
+			a.lastQuickState.DeviceLockedKnown = true
+			a.lastQuickState.DeviceLocked = res.DeviceLocked
+			if res.DeviceLocked && a.keepUnlockedCancel != nil {
+				keepCancel = a.stopKeepUnlockedLocked()
+				canceledKeep = true
+			}
+		}
+		st := a.lastQuickState
+		a.mu.Unlock()
+		if keepCancel != nil {
+			keepCancel()
+		}
+		a.post(func() {
+			a.quickState.Set(st)
+			if updateScreen {
+				a.physicalScreenOff.Set(res.PhysicalScreenOff)
+			}
+			if res.DeviceLockedKnown {
+				a.deviceLocked.Set(res.DeviceLocked)
+			}
+			if canceledKeep {
+				a.keepUnlockedActive.Set(false)
+				a.keepUnlockedRemainMin.Set(0)
+			}
+		})
+		if canceledKeep {
+			a.setFooter("info", "手机已锁屏，防锁屏已自动失效")
+		}
+	}()
+	return true
 }
 
 func (a *App) applyVolumeResultIfCurrent(seq int64, res scrcpy.VolumeWriteResult) {
@@ -948,28 +1098,64 @@ func (a *App) RefreshQuickStateAsync() {
 	}()
 }
 
-// RefreshNotificationsAsync fetches an active notification snapshot over ADB without opening the main screen.
-func (a *App) RefreshNotificationsAsync() {
+const controlCenterCacheTTL = 15 * time.Second
+
+func (a *App) shouldFetchNotifications(force bool) (serial string, fetch bool, showSpinner bool) {
 	a.mu.Lock()
 	disable := a.disableDeviceActions
 	connected := a.lastDevice.State == scrcpy.StateConnected
-	serial := a.selectedSerial
+	serial = a.selectedSerial
+	forwardEnabled := a.cfg.Defaults.ForwardNotifications
+	synced := serial != "" && a.notifState.Initialized && a.notifState.Serial == serial && !a.lastNotifSyncAt.IsZero()
+	stale := a.lastNotifSyncAt.IsZero() || time.Since(a.lastNotifSyncAt) >= controlCenterCacheTTL
 	a.mu.Unlock()
-	if disable || !connected {
+
+	if disable || !connected || serial == "" {
+		return "", false, false
+	}
+	if !force {
+		if forwardEnabled && synced {
+			return serial, false, false
+		}
+		if !forwardEnabled && synced && !stale {
+			return serial, false, false
+		}
+	}
+	return serial, true, !synced
+}
+
+// EnsureNotificationsFreshAsync loads an initial notification snapshot (or refreshes when live
+// notification watching is off and the cache is stale), keeping live-tracked snapshots flicker-free.
+func (a *App) EnsureNotificationsFreshAsync() {
+	a.refreshNotifications(false)
+}
+
+// RefreshNotificationsAsync fetches an active notification snapshot over ADB without opening the main screen.
+func (a *App) RefreshNotificationsAsync() {
+	a.refreshNotifications(true)
+}
+
+func (a *App) refreshNotifications(force bool) {
+	serial, fetch, showSpinner := a.shouldFetchNotifications(force)
+	if !fetch {
 		return
 	}
 	if !a.fetchingNotifs.CompareAndSwap(false, true) {
 		return
 	}
-	a.post(func() { a.loadingNotifs.Set(true) })
+	if showSpinner {
+		a.post(func() { a.loadingNotifs.Set(true) })
+	}
 	go func() {
 		defer a.fetchingNotifs.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		items, err := scrcpy.QueryNotifications(ctx, a.paths, serial)
-		a.post(func() {
-			a.loadingNotifs.Set(false)
-		})
+		if showSpinner {
+			a.post(func() {
+				a.loadingNotifs.Set(false)
+			})
+		}
 		if err == nil && a.SelectedSerial() == serial {
 			a.applyNotificationsSnapshot(serial, items, true)
 		}
@@ -1098,9 +1284,9 @@ func (a *App) OpenControlCenter(tab int) {
 	case 0:
 		a.RefreshQuickStateAsync()
 	case 1:
-		a.RefreshNotificationsAsync()
+		a.EnsureNotificationsFreshAsync()
 	case 2:
-		a.RefreshBackgroundAppsAsync()
+		a.EnsureBackgroundAppsFreshAsync()
 	}
 }
 
@@ -1183,21 +1369,31 @@ func (a *App) SelectDevice(serial string) {
 	if a.catalogDeviceKey != "" && a.catalogDeviceKey != scrcpy.DeviceCatalogKey(*chosen) {
 		a.catalogIconAttempted = make(map[string]bool)
 	}
+	a.lastQuickState.DeviceLockedKnown = false
+	a.lastQuickState.DeviceLocked = false
+	a.lastQuickState.PhysicalScreenKnown = false
+	a.lastQuickState.PhysicalScreenOff = false
 	a.mu.Unlock()
 
 	a.post(func() {
 		a.device.Set(resolved)
+		a.deviceLocked.Set(false)
+		a.physicalScreenOff.Set(false)
+		a.physicalScreenPending.Set(false)
 	})
 	a.setFooter("info", "已切换目标设备："+chosen.Label)
 
 	a.resetNotificationTracking()
 	a.clearBackgroundApps()
+	a.clearPackageOrientationCache()
 	a.syncKeepUnlocked()
 	a.syncCastAudioStateOnMain()
 	if !disableActions {
 		a.RefreshQuickStateAsync()
 		a.ensureNotificationWatcher(true, chosen.Serial)
 		go a.syncNotificationsBaselineAsync(chosen.Serial)
+		a.warmupBackgroundAppsAsync()
+		go a.SyncAppOrientationLocksAsync()
 		go a.fetchMissingIconsAsync(nil, false)
 		go a.SyncAppCatalogAsync(false)
 	}
@@ -1386,6 +1582,8 @@ func (a *App) RefreshDeviceAsync(force bool) {
 				a.applyNotificationsSnapshot(resolved.SelectedSerial, items, alreadyInit)
 			}
 			a.ensureNotificationWatcher(true, resolved.SelectedSerial)
+			a.warmupBackgroundAppsAsync()
+			go a.SyncAppOrientationLocksAsync()
 			a.fetchMissingIconsAsync(nil, false)
 			go a.SyncAppCatalogAsync(false)
 		} else {
@@ -1394,9 +1592,11 @@ func (a *App) RefreshDeviceAsync(force bool) {
 			a.post(func() {
 				a.physicalScreenOff.Set(false)
 				a.physicalScreenPending.Set(false)
+				a.deviceLocked.Set(false)
 			})
 			a.resetNotificationTracking()
 			a.clearBackgroundApps()
+			a.clearPackageOrientationCache()
 		}
 	}()
 }
@@ -1779,10 +1979,12 @@ func (a *App) LaunchAppFresh(index int, forceNoAudio, forceTurnScreenOff, forceC
 	grantAudio := wantsAudio && !a.hasActiveAudioOwnerLocked(serial)
 	a.mu.Unlock()
 
+	disableFlexForCompat := a.shouldDisableFlexForPortraitCompat(defaults, appEntry)
 	args := scrcpy.BuildAppArgsWithOptions(defaults, appEntry, scrcpy.LaunchOptions{
 		ForceNoAudio:       !grantAudio,
 		ForceTurnScreenOff: forceTurnScreenOff,
 		ForceColdStart:     forceColdStart,
+		DisableFlexDisplay: disableFlexForCompat,
 		Serial:             serial,
 	})
 	label := strings.TrimSpace(appEntry.Name)
@@ -1795,6 +1997,9 @@ func (a *App) LaunchAppFresh(index int, forceNoAudio, forceTurnScreenOff, forceC
 		winOpts.IconDir = scrcpy.PrepareAppWindowIconDir(a.paths, appEntry, label)
 	}
 	a.launchManaged(args, label, appEntry.Package, serial, stopOnClose, false, grantAudio, wantsAudio, winOpts)
+	if disableFlexForCompat {
+		a.setFooter("info", "已启动 "+label+"（锁竖屏应用，已关闭实时缩放防闪烁）")
+	}
 }
 
 // LaunchMainDisplay mirrors the phone's primary display.
@@ -2058,7 +2263,7 @@ func (a *App) StepVolume(delta int) {
 	qs := a.lastQuickState
 	a.mu.Unlock()
 	if castActive {
-		next := StepDiscretePct(castCur, delta, 0, 100, 10)
+		next := StepDiscretePct(castCur, delta, 0, 100, castVolumeStepPct)
 		a.SetCastAudioPct(next)
 		return
 	}
@@ -2135,9 +2340,11 @@ func (a *App) LaunchPackageApp(pkg, fallbackLabel string) {
 	grantAudio := !a.hasActiveAudioOwnerLocked(serial)
 	a.mu.Unlock()
 
+	disableFlexForCompat := a.shouldDisableFlexForPortraitCompat(defaults, entry)
 	args := scrcpy.BuildAppArgsWithOptions(defaults, entry, scrcpy.LaunchOptions{
-		ForceNoAudio: !grantAudio,
-		Serial:       serial,
+		ForceNoAudio:       !grantAudio,
+		DisableFlexDisplay: disableFlexForCompat,
+		Serial:             serial,
 	})
 	stopOnClose := config.ResolveStopOnClose(defaults, entry)
 	winOpts := scrcpy.BuildAppWindowOptions(defaults, entry)
@@ -2145,6 +2352,9 @@ func (a *App) LaunchPackageApp(pkg, fallbackLabel string) {
 		winOpts.IconDir = scrcpy.PrepareAppWindowIconDir(a.paths, entry, label)
 	}
 	a.launchManaged(args, label, cleanPkg, serial, stopOnClose, false, grantAudio, wantsAudio, winOpts)
+	if disableFlexForCompat {
+		a.setFooter("info", "已启动 "+label+"（锁竖屏应用，已关闭实时缩放防闪烁）")
+	}
 }
 
 func formatRelativeTime(whenMs int64, now time.Time) string {
@@ -2301,6 +2511,7 @@ func (a *App) SetCastAudioPct(pct int) {
 	a.post(func() {
 		a.castAudioPctSig.Set(pct)
 		a.castAudioMutedSig.Set(muted)
+		a.castAudioSliderSig.Set(castAudioSliderValue(pct, muted))
 	})
 	a.setFooter("info", fmt.Sprintf("投屏音量 %d%%", pct))
 	a.applyProcessAudioAsync(seq, serial, pids, pct, muted, setHook, disableLaunch)
@@ -2447,6 +2658,7 @@ func (a *App) ToggleMuteAsync() {
 		a.post(func() {
 			a.castAudioPctSig.Set(targetPct)
 			a.castAudioMutedSig.Set(nextMuted)
+			a.castAudioSliderSig.Set(castAudioSliderValue(targetPct, nextMuted))
 		})
 		msg := "已取消投屏静音"
 		if nextMuted {
@@ -2563,19 +2775,64 @@ func (a *App) MediaPlayPauseAsync() {
 // SleepDeviceAsync stops keep-unlocked (if active) and puts the active device to sleep via KEYCODE_SLEEP.
 func (a *App) SleepDeviceAsync() {
 	a.mu.Lock()
+	quitting := a.quitting.Load()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	if quitting || !connected {
+		a.mu.Unlock()
+		a.setFooter("info", "请先连接手机")
+		return
+	}
+	prevScreenKnown := a.lastQuickState.PhysicalScreenKnown
+	prevScreenOff := a.lastQuickState.PhysicalScreenOff
+	prevLockKnown := a.lastQuickState.DeviceLockedKnown
+	prevLocked := a.lastQuickState.DeviceLocked
 	cancel := a.stopKeepUnlockedLocked()
 	a.lastQuickState.PhysicalScreenKnown = true
 	a.lastQuickState.PhysicalScreenOff = true
+	a.lastQuickState.DeviceLockedKnown = true
+	a.lastQuickState.DeviceLocked = true
+	st := a.lastQuickState
 	a.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	a.post(func() {
+		a.quickState.Set(st)
 		a.keepUnlockedActive.Set(false)
 		a.keepUnlockedRemainMin.Set(0)
 		a.physicalScreenOff.Set(true)
+		a.deviceLocked.Set(true)
 	})
-	a.runDeviceQuickAction("info", "已发送锁屏休眠指令", "发送锁屏休眠失败", scrcpy.SleepDevice)
+	if disable {
+		a.setFooter("info", "已发送锁屏休眠指令")
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := scrcpy.SleepDevice(ctx, a.paths, serial); err != nil {
+			a.mu.Lock()
+			if a.selectedSerial == serial {
+				a.lastQuickState.PhysicalScreenKnown = prevScreenKnown
+				a.lastQuickState.PhysicalScreenOff = prevScreenOff
+				a.lastQuickState.DeviceLockedKnown = prevLockKnown
+				a.lastQuickState.DeviceLocked = prevLocked
+			}
+			curSt := a.lastQuickState
+			a.mu.Unlock()
+			a.post(func() {
+				a.quickState.Set(curSt)
+				a.physicalScreenOff.Set(prevScreenOff)
+				a.deviceLocked.Set(prevLocked)
+			})
+			a.setFooter("error", "发送锁屏休眠失败")
+			a.RefreshPowerLockStateAsync()
+			return
+		}
+		a.setFooter("info", "已发送锁屏休眠指令")
+	}()
 }
 
 // TogglePhysicalScreenOffAsync immediately turns the phone's physical screen off or back on without locking.
@@ -2585,11 +2842,17 @@ func (a *App) TogglePhysicalScreenOffAsync() {
 	connected := a.lastDevice.State == scrcpy.StateConnected
 	serial := a.activeKeepUnlockedSerialLocked()
 	hook := a.setPhysicalDisplayPowerHook
+	lockHook := a.queryDeviceLockHook
 	disable := a.disableDeviceActions
+	lockedCached := a.lastQuickState.DeviceLockedKnown && a.lastQuickState.DeviceLocked
 	a.mu.Unlock()
 
 	if quitting || !connected {
 		a.setFooter("info", "请先连接手机")
+		return
+	}
+	if a.deviceLocked.Peek() || lockedCached {
+		a.setFooter("info", scrcpy.ErrDeviceLocked.Error())
 		return
 	}
 	if !a.physicalScreenBusy.CompareAndSwap(false, true) {
@@ -2603,6 +2866,22 @@ func (a *App) TogglePhysicalScreenOffAsync() {
 	a.mu.Unlock()
 
 	if hook == nil && disable {
+		if lockHook != nil {
+			if locked, known := lockHook(context.Background(), serial); known && locked {
+				a.mu.Lock()
+				a.lastQuickState.PhysicalScreenKnown = true
+				a.lastQuickState.PhysicalScreenOff = !wantOff
+				a.mu.Unlock()
+				a.physicalScreenBusy.Store(false)
+				a.applyDeviceLockState(true, true, false)
+				a.post(func() {
+					a.physicalScreenOff.Set(!wantOff)
+					a.physicalScreenPending.Set(false)
+				})
+				a.setFooter("info", scrcpy.ErrDeviceLocked.Error())
+				return
+			}
+		}
 		a.physicalScreenBusy.Store(false)
 		a.post(func() {
 			a.physicalScreenOff.Set(wantOff)
@@ -2630,10 +2909,17 @@ func (a *App) TogglePhysicalScreenOffAsync() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		var err error
-		if hook != nil {
-			err = hook(ctx, serial, wantOff)
-		} else {
-			err = scrcpy.SetPhysicalDisplayPower(ctx, a.paths, serial, wantOff)
+		if lockHook != nil {
+			if locked, known := lockHook(ctx, serial); known && locked {
+				err = scrcpy.ErrDeviceLocked
+			}
+		}
+		if err == nil {
+			if hook != nil {
+				err = hook(ctx, serial, wantOff)
+			} else {
+				err = scrcpy.SetPhysicalDisplayPower(ctx, a.paths, serial, wantOff)
+			}
 		}
 		if err != nil {
 			a.mu.Lock()
@@ -2644,6 +2930,11 @@ func (a *App) TogglePhysicalScreenOffAsync() {
 				a.physicalScreenOff.Set(!wantOff)
 				a.physicalScreenPending.Set(false)
 			})
+			if errors.Is(err, scrcpy.ErrDeviceLocked) {
+				a.applyDeviceLockState(true, true, false)
+				a.setFooter("info", scrcpy.ErrDeviceLocked.Error())
+				return
+			}
 			a.setFooter("error", err.Error())
 			return
 		}
@@ -2663,7 +2954,7 @@ func (a *App) TogglePhysicalScreenOffAsync() {
 }
 
 func (a *App) activeKeepUnlockedSerialLocked() string {
-	if target, hasTarget := a.pickActiveInputTargetLocked(); hasTarget && strings.TrimSpace(target.Serial) != "" {
+	if target, hasTarget := a.pickActiveSessionTargetLocked(); hasTarget && strings.TrimSpace(target.Serial) != "" {
 		return target.Serial
 	}
 	for i := len(a.sessions) - 1; i >= 0; i-- {
@@ -2721,6 +3012,7 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, notifyMsg stri
 	a.keepUnlockedMins = mins
 
 	hook := a.keepUnlockedHook
+	lockHook := a.queryDeviceLockHook
 	disableDev := a.disableDeviceActions
 	pathsRef := a.paths
 
@@ -2777,23 +3069,31 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, notifyMsg stri
 			endedByLock bool
 			err         error
 		)
-		switch {
-		case hook != nil:
-			endedByLock, err = hook(ctx, serial, dur, onAcquired)
-		case disableDev:
-			onAcquired()
-			timer := time.NewTimer(dur)
-			select {
-			case <-ctx.Done():
-			case <-timer.C:
+		if lockHook != nil {
+			if locked, known := lockHook(ctx, serial); known && locked {
+				err = scrcpy.ErrDeviceLocked
 			}
-			timer.Stop()
-		default:
-			endedByLock, err = scrcpy.RunKeepUnlocked(ctx, pathsRef, serial, dur, onAcquired)
+		}
+		if err == nil {
+			switch {
+			case hook != nil:
+				endedByLock, err = hook(ctx, serial, dur, onAcquired)
+			case disableDev:
+				onAcquired()
+				timer := time.NewTimer(dur)
+				select {
+				case <-ctx.Done():
+				case <-timer.C:
+				}
+				timer.Stop()
+			default:
+				endedByLock, err = scrcpy.RunKeepUnlocked(ctx, pathsRef, serial, dur, onAcquired)
+			}
 		}
 		close(tickDone)
 
 		wasCanceled := ctx.Err() != nil
+		lockedErr := !wasCanceled && errors.Is(err, scrcpy.ErrDeviceLocked)
 		a.mu.Lock()
 		stillCur := a.keepUnlockedSeq == seq
 		if stillCur {
@@ -2804,8 +3104,14 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, notifyMsg stri
 			if !wasCanceled && err == nil && endedByLock {
 				a.lastQuickState.PhysicalScreenKnown = true
 				a.lastQuickState.PhysicalScreenOff = true
+				a.lastQuickState.DeviceLockedKnown = true
+				a.lastQuickState.DeviceLocked = true
+			} else if lockedErr {
+				a.lastQuickState.DeviceLockedKnown = true
+				a.lastQuickState.DeviceLocked = true
 			}
 		}
+		st := a.lastQuickState
 		a.mu.Unlock()
 
 		if !stillCur {
@@ -2816,15 +3122,21 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, notifyMsg stri
 			ok := a.keepUnlockedSeq == seq && a.keepUnlockedCancel == nil
 			a.mu.Unlock()
 			if ok {
+				a.quickState.Set(st)
 				a.keepUnlockedActive.Set(false)
 				a.keepUnlockedRemainMin.Set(0)
 				if !wasCanceled && err == nil && endedByLock {
 					a.physicalScreenOff.Set(true)
+					a.deviceLocked.Set(true)
+				} else if lockedErr {
+					a.deviceLocked.Set(true)
 				}
 			}
 		})
 		if !wasCanceled {
 			switch {
+			case lockedErr:
+				a.setFooter("info", scrcpy.ErrDeviceLocked.Error())
 			case err != nil:
 				a.setFooter("error", "开启防锁屏失败："+err.Error())
 			case endedByLock:
@@ -2842,6 +3154,7 @@ func (a *App) ToggleKeepUnlockedAsync() {
 	active := a.keepUnlockedCancel != nil
 	quitting := a.quitting.Load()
 	connected := a.lastDevice.State == scrcpy.StateConnected
+	lockedCached := a.lastQuickState.DeviceLockedKnown && a.lastQuickState.DeviceLocked
 	if active {
 		cancel := a.stopKeepUnlockedLocked()
 		a.mu.Unlock()
@@ -2860,11 +3173,13 @@ func (a *App) ToggleKeepUnlockedAsync() {
 		a.setFooter("info", "请先连接手机")
 		return
 	}
+	if a.deviceLocked.Peek() || lockedCached {
+		a.mu.Unlock()
+		a.setFooter("info", scrcpy.ErrDeviceLocked.Error())
+		return
+	}
 	serial := a.activeKeepUnlockedSerialLocked()
 	msg := "已开启防锁屏（兜底 3 小时，手动锁屏后自动失效）"
-	if a.inputDeviceLocked.Peek() {
-		msg = "已开启防锁屏（兜底 3 小时）；请先解锁一次手机后生效"
-	}
 	a.startKeepUnlockedLocked(serial, scrcpy.DefaultKeepUnlockedMinutes, msg)
 	a.mu.Unlock()
 }
@@ -2880,6 +3195,10 @@ func (a *App) syncKeepUnlocked() {
 	connected := a.lastDevice.State == scrcpy.StateConnected
 	if quitting || !connected {
 		cancel := a.stopKeepUnlockedLocked()
+		a.lastQuickState.DeviceLockedKnown = false
+		a.lastQuickState.DeviceLocked = false
+		a.lastQuickState.PhysicalScreenKnown = false
+		a.lastQuickState.PhysicalScreenOff = false
 		a.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -2889,6 +3208,7 @@ func (a *App) syncKeepUnlocked() {
 			a.keepUnlockedRemainMin.Set(0)
 			a.physicalScreenOff.Set(false)
 			a.physicalScreenPending.Set(false)
+			a.deviceLocked.Set(false)
 		})
 		return
 	}
@@ -2916,7 +3236,7 @@ func sessionDisplayLabel(rs RunningSession) string {
 	return label
 }
 
-func (a *App) pickActiveInputTargetLocked() (RunningSession, bool) {
+func (a *App) pickActiveSessionTargetLocked() (RunningSession, bool) {
 	eligible := make([]RunningSession, 0, len(a.sessions))
 	for _, rs := range a.sessions {
 		if rs.mockLive && !a.trackMockSessions {
@@ -2944,270 +3264,6 @@ func (a *App) pickActiveInputTargetLocked() (RunningSession, bool) {
 		}
 	}
 	return eligible[len(eligible)-1], true
-}
-
-// RefreshInputLockStateAsync refreshes whether the active Android device is currently keyguard-locked.
-func (a *App) RefreshInputLockStateAsync() {
-	a.mu.Lock()
-	disable := a.disableDeviceActions
-	connected := a.lastDevice.State == scrcpy.StateConnected
-	lockHook := a.queryDeviceLockHook
-	target, hasTarget := a.pickActiveInputTargetLocked()
-	serial := a.selectedSerial
-	if hasTarget && strings.TrimSpace(target.Serial) != "" {
-		serial = target.Serial
-	}
-	a.mu.Unlock()
-
-	if lockHook != nil {
-		locked, known := lockHook(context.Background(), serial)
-		a.post(func() {
-			if known {
-				a.inputDeviceLocked.Set(locked)
-				if !locked {
-					a.inputNotice.Set("")
-				}
-			}
-		})
-		return
-	}
-	if disable || !connected {
-		a.post(func() {
-			a.inputDeviceLocked.Set(false)
-			if !connected {
-				a.inputNotice.Set("")
-			}
-		})
-		return
-	}
-	if !a.fetchingInputLock.CompareAndSwap(false, true) {
-		return
-	}
-	go func() {
-		defer a.fetchingInputLock.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		locked, known := scrcpy.QueryDeviceLockState(ctx, a.paths, serial)
-		a.post(func() {
-			a.mu.Lock()
-			stillConnected := a.lastDevice.State == scrcpy.StateConnected
-			a.mu.Unlock()
-			if !stillConnected {
-				a.inputDeviceLocked.Set(false)
-				a.inputNotice.Set("")
-				return
-			}
-			if known {
-				a.inputDeviceLocked.Set(locked)
-				if !locked {
-					a.inputNotice.Set("")
-				}
-			}
-		})
-	}()
-}
-
-// ToggleInputPinned toggles pin mode on the Quick Chinese Input flyout so it stays open for continuous typing.
-func (a *App) ToggleInputPinned() {
-	next := !a.inputPinned.Peek()
-	a.post(func() {
-		a.inputPinned.Set(next)
-	})
-}
-
-// SendTextToActiveScrcpy copies text to the host clipboard and triggers lock-aware paste or key injection into the active scrcpy window.
-func (a *App) SendTextToActiveScrcpy(raw string) bool {
-	return a.submitTextToActiveScrcpy(raw, nil, nil)
-}
-
-func (a *App) submitTextToActiveScrcpy(raw string, onClear func(), onRefocus func()) bool {
-	text := strings.TrimRight(raw, "\r\n")
-	if strings.TrimSpace(text) == "" {
-		return false
-	}
-	if !a.submittingInput.CompareAndSwap(false, true) {
-		return false
-	}
-
-	a.mu.Lock()
-	copyHook := a.copyTextHook
-	pasteHook := a.pasteToWindowHook
-	injectHook := a.injectTextToWindowHook
-	lockHook := a.queryDeviceLockHook
-	disableDev := a.disableDeviceActions
-	target, hasTarget := a.pickActiveInputTargetLocked()
-	serial := a.selectedSerial
-	if hasTarget && strings.TrimSpace(target.Serial) != "" {
-		serial = target.Serial
-	}
-	flyoutSeq := a.flyoutSeq
-	a.mu.Unlock()
-
-	if copyHook != nil {
-		if err := copyHook(text); err != nil {
-			a.submittingInput.Store(false)
-			a.setFooter("error", "写入剪贴板失败："+err.Error())
-			return false
-		}
-	} else if mygo.App.IsReady() {
-		if err := mygo.Clipboard.Write(transfer.TextData(text)); err != nil {
-			a.submittingInput.Store(false)
-			a.setFooter("error", "写入剪贴板失败："+err.Error())
-			return false
-		}
-		_ = mygo.Clipboard.Flush()
-	} else {
-		a.submittingInput.Store(false)
-		a.setFooter("error", "剪贴板不可用")
-		return false
-	}
-
-	if !hasTarget {
-		pinned := a.inputPinned.Peek()
-		a.inputNotice.Set("")
-		if onClear != nil {
-			onClear()
-		}
-		if !pinned {
-			a.CloseFloatingFlyout()
-		} else if onRefocus != nil {
-			onRefocus()
-		}
-		a.submittingInput.Store(false)
-		a.setFooter("info", "已复制到剪贴板（打开投屏窗口后按 Alt+V 粘贴）")
-		return true
-	}
-
-	finishOnUI := func(locked, known bool) bool {
-		asciiOnly := scrcpy.IsASCIIInjectableText(text)
-		label := sessionDisplayLabel(target)
-		if known && locked && !asciiOnly {
-			a.inputDeviceLocked.Set(true)
-			a.inputSubmitting.Set(false)
-			a.inputNotice.Set("手机已锁屏，系统禁止粘贴中文（已复制）；解锁手机后按 Enter 重试")
-			a.footerKind.Set("info")
-			a.footerTip.Set("手机已锁屏，已复制中文；请解锁手机后重试")
-			a.submittingInput.Store(false)
-			return false
-		}
-
-		useKeyInject := known && locked && asciiOnly
-		if known {
-			a.inputDeviceLocked.Set(locked)
-		}
-		pinned := a.inputPinned.Peek()
-		a.inputNotice.Set("")
-		a.inputSubmitting.Set(false)
-		if onClear != nil {
-			onClear()
-		}
-
-		if pasteHook != nil || injectHook != nil {
-			if !pinned {
-				a.CloseFloatingFlyout()
-			}
-			a.submittingInput.Store(false)
-			if useKeyInject {
-				if injectHook != nil && injectHook(target.HWND, target.PID) {
-					a.setFooter("success", "已按键输入到 "+label+"（锁屏兼容）")
-				} else {
-					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+Shift+V 输入")
-				}
-			} else {
-				if pasteHook != nil && pasteHook(target.HWND, target.PID) {
-					a.setFooter("success", "已粘贴到 "+label)
-				} else {
-					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+V 粘贴")
-				}
-			}
-			if pinned && onRefocus != nil {
-				onRefocus()
-			}
-			return true
-		}
-
-		var (
-			fly     *mygo.Window
-			flyHWND uintptr
-		)
-		if pinned {
-			a.mu.Lock()
-			fly = a.floatingFlyout
-			a.mu.Unlock()
-			if fly != nil {
-				flyHWND = fly.NativeHandle()
-			}
-		}
-
-		// Transfer foreground permission to the scrcpy window before pasting.
-		scrcpy.FocusWindow(target.HWND, target.PID)
-		if !pinned {
-			a.CloseFloatingFlyout()
-		}
-
-		hwnd, pid := target.HWND, target.PID
-		go func() {
-			defer a.submittingInput.Store(false)
-			if useKeyInject {
-				if scrcpy.FocusAndInjectTextToWindow(hwnd, pid) {
-					a.setFooter("success", "已按键输入到 "+label+"（锁屏兼容）")
-				} else {
-					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+Shift+V 输入")
-				}
-			} else {
-				if scrcpy.FocusAndPasteToWindow(hwnd, pid) {
-					a.setFooter("success", "已粘贴到 "+label)
-				} else {
-					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+V 粘贴")
-				}
-			}
-			if pinned && fly != nil {
-				time.Sleep(90 * time.Millisecond)
-				a.post(func() {
-					a.mu.Lock()
-					stillSame := a.flyoutSeq == flyoutSeq && a.floatingFlyout == fly
-					a.mu.Unlock()
-					if stillSame && fly.IsVisible() && a.inputPinned.Peek() {
-						if flyHWND != 0 {
-							scrcpy.RefocusWindow(flyHWND)
-						}
-						fly.Focus()
-						if onRefocus != nil {
-							onRefocus()
-						}
-					}
-				})
-			}
-		}()
-		return true
-	}
-
-	if lockHook != nil {
-		locked, known := lockHook(context.Background(), serial)
-		return finishOnUI(locked, known)
-	}
-	if disableDev || pasteHook != nil || injectHook != nil || !mygo.App.IsReady() {
-		return finishOnUI(false, false)
-	}
-
-	a.inputSubmitting.Set(true)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-		locked, known := scrcpy.QueryDeviceLockState(ctx, a.paths, serial)
-		cancel()
-		a.post(func() {
-			a.mu.Lock()
-			stillOpen := a.flyoutSeq == flyoutSeq
-			a.mu.Unlock()
-			if !stillOpen {
-				a.inputSubmitting.Set(false)
-				a.submittingInput.Store(false)
-				return
-			}
-			_ = finishOnUI(locked, known)
-		})
-	}()
-	return true
 }
 
 func (a *App) writePNGToClipboard(pngBytes []byte, clipHook func([]byte) error) error {
@@ -3769,6 +3825,7 @@ func (a *App) recordClosedBackgroundApp(pkg string) {
 		}
 	}
 	a.recentClosedApps = next
+	a.lastBgAppsSyncAt = time.Time{}
 	snap := slices.Clone(next)
 	a.mu.Unlock()
 
@@ -3811,6 +3868,8 @@ func (a *App) removeBackgroundAppLocal(pkg string) {
 func (a *App) clearBackgroundApps() {
 	a.mu.Lock()
 	a.recentClosedApps = nil
+	a.bgAppsSyncedSerial = ""
+	a.lastBgAppsSyncAt = time.Time{}
 	a.mu.Unlock()
 	a.post(func() {
 		a.backgroundApps.Set(nil)
@@ -3819,28 +3878,61 @@ func (a *App) clearBackgroundApps() {
 	})
 }
 
-// RefreshBackgroundAppsAsync queries recent tasks and active background processes over read-only ADB.
-func (a *App) RefreshBackgroundAppsAsync() {
+func (a *App) shouldFetchBackgroundApps(force bool) (serial string, fetch bool, showSpinner bool) {
 	a.mu.Lock()
 	disable := a.disableDeviceActions
 	connected := a.lastDevice.State == scrcpy.StateConnected
-	serial := a.selectedSerial
+	serial = a.selectedSerial
+	synced := serial != "" && a.bgAppsSyncedSerial == serial
+	fresh := synced && !a.lastBgAppsSyncAt.IsZero() && time.Since(a.lastBgAppsSyncAt) < controlCenterCacheTTL
 	a.mu.Unlock()
+
 	if disable || !connected || serial == "" {
+		return "", false, false
+	}
+	if !force && fresh {
+		return serial, false, false
+	}
+	return serial, true, !synced
+}
+
+// EnsureBackgroundAppsFreshAsync populates background apps when cold or beyond cache TTL,
+// avoiding redundant ADB queries and loading flashes on rapid tab switches.
+func (a *App) EnsureBackgroundAppsFreshAsync() {
+	a.refreshBackgroundApps(false, true)
+}
+
+// RefreshBackgroundAppsAsync queries recent tasks and active background processes over read-only ADB.
+func (a *App) RefreshBackgroundAppsAsync() {
+	a.refreshBackgroundApps(true, true)
+}
+
+func (a *App) warmupBackgroundAppsAsync() {
+	a.refreshBackgroundApps(false, false)
+}
+
+func (a *App) refreshBackgroundApps(force, allowSpinner bool) {
+	serial, fetch, showSpinner := a.shouldFetchBackgroundApps(force)
+	if !fetch {
 		return
 	}
 	if !a.fetchingBgApps.CompareAndSwap(false, true) {
 		return
 	}
-	a.post(func() { a.loadingBgApps.Set(true) })
+	useSpinner := allowSpinner && showSpinner
+	if useSpinner {
+		a.post(func() { a.loadingBgApps.Set(true) })
+	}
 	go func() {
 		defer a.fetchingBgApps.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		items, err := scrcpy.QueryBackgroundApps(ctx, a.paths, serial)
-		a.post(func() {
-			a.loadingBgApps.Set(false)
-		})
+		if useSpinner {
+			a.post(func() {
+				a.loadingBgApps.Set(false)
+			})
+		}
 		if err != nil || a.SelectedSerial() != serial {
 			return
 		}
@@ -3857,6 +3949,8 @@ func (a *App) RefreshBackgroundAppsAsync() {
 		}
 
 		a.mu.Lock()
+		a.bgAppsSyncedSerial = serial
+		a.lastBgAppsSyncAt = time.Now()
 		if hasLiveInfo {
 			kept := make([]string, 0, len(a.recentClosedApps))
 			for _, pkg := range a.recentClosedApps {
@@ -4009,6 +4103,7 @@ func (a *App) syncCastAudioStateOnMain() {
 		a.castAudioActive.Set(active)
 		a.castAudioPctSig.Set(pct)
 		a.castAudioMutedSig.Set(muted)
+		a.castAudioSliderSig.Set(castAudioSliderValue(pct, muted))
 	})
 }
 
@@ -4192,6 +4287,7 @@ func (a *App) applyObservedWASAPIState(serial string, st scrcpy.AppAudioState, s
 		}
 		a.castAudioPctSig.Set(st.VolumePct)
 		a.castAudioMutedSig.Set(st.Muted)
+		a.castAudioSliderSig.Set(castAudioSliderValue(st.VolumePct, st.Muted))
 	})
 }
 
@@ -4488,6 +4584,13 @@ func (a *App) launchManaged(args []string, label, pkg, serial string, stopOnClos
 				a.SyncFloatingBarVisibility()
 			}
 		},
+		OnPortraitConflict: func() {
+			if strings.TrimSpace(pkg) == "" {
+				return
+			}
+			a.markRuntimePortraitLocked(pkg)
+			a.setFooter("info", "检测到「"+label+"」强制竖屏，建议右键切为 2:3 宽竖（下次横屏将自动防闪烁）")
+		},
 		OnExit: func(exitCode int, _ string) {
 			a.mu.Lock()
 			var exited *RunningSession
@@ -4682,6 +4785,227 @@ func (a *App) UpdateApp(index int, name, pkg, display string, noAudio bool, stop
 	a.syncCardsOnMain()
 	a.setFooter("success", "已保存 "+cleanName)
 	return nil
+}
+
+func (a *App) bumpPkgOrientRev() {
+	a.post(func() {
+		a.pkgOrientRev.Set(a.pkgOrientRev.Peek() + 1)
+	})
+}
+
+func (a *App) clearPackageOrientationCache() {
+	a.mu.Lock()
+	a.pkgOrientLocks = make(map[string]scrcpy.AppOrientationLock)
+	a.runtimePortraitPkgs = make(map[string]bool)
+	a.mu.Unlock()
+	a.bumpPkgOrientRev()
+}
+
+// PackageOrientationStatus reports whether pkg is known to lock portrait via runtime conflict
+// observation or static Android launcher activity metadata.
+func (a *App) PackageOrientationStatus(pkg string) (portraitLocked bool, fromRuntime bool) {
+	k := strings.ToLower(strings.TrimSpace(pkg))
+	if k == "" {
+		return false, false
+	}
+	a.mu.Lock()
+	rt := a.runtimePortraitPkgs[k]
+	staticLock := a.pkgOrientLocks[k]
+	a.mu.Unlock()
+	if rt {
+		return true, true
+	}
+	return staticLock == scrcpy.AppOrientPortraitLocked, false
+}
+
+func (a *App) markRuntimePortraitLocked(pkg string) {
+	k := strings.ToLower(strings.TrimSpace(pkg))
+	if k == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.runtimePortraitPkgs == nil {
+		a.runtimePortraitPkgs = make(map[string]bool)
+	}
+	already := a.runtimePortraitPkgs[k]
+	a.runtimePortraitPkgs[k] = true
+	a.mu.Unlock()
+	if !already {
+		a.bumpPkgOrientRev()
+	}
+}
+
+func (a *App) shouldDisableFlexForPortraitCompat(defaults config.DefaultsConfig, appEntry config.AppEntry) bool {
+	if !defaults.FlexDisplay || scrcpy.HasFullscreenFlag(appEntry.ExtraArgs) {
+		return false
+	}
+	effDisp := strings.TrimSpace(appEntry.Display)
+	if effDisp == "" {
+		effDisp = strings.TrimSpace(defaults.Display)
+	}
+	if !scrcpy.IsLandscapeDisplay(effDisp) {
+		return false
+	}
+	portraitLocked, _ := a.PackageOrientationStatus(appEntry.Package)
+	return portraitLocked
+}
+
+// SyncAppOrientationLocksAsync fetches launcher screenOrientation policies for all configured apps in one batch.
+func (a *App) SyncAppOrientationLocksAsync() {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	pkgs := make([]string, 0, len(a.cfg.Apps))
+	for _, entry := range a.cfg.Apps {
+		if scrcpy.IsValidPackageName(entry.Package) {
+			pkgs = append(pkgs, entry.Package)
+		}
+	}
+	a.mu.Unlock()
+	if disable || !connected || serial == "" || len(pkgs) == 0 {
+		return
+	}
+	if !a.syncingOrientLocks.CompareAndSwap(false, true) {
+		return
+	}
+	defer a.syncingOrientLocks.Store(false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	locks := scrcpy.QueryAppsOrientationLocks(ctx, a.paths, serial, pkgs)
+	if len(locks) == 0 || a.SelectedSerial() != serial {
+		return
+	}
+
+	changed := false
+	a.mu.Lock()
+	if a.pkgOrientLocks == nil {
+		a.pkgOrientLocks = make(map[string]scrcpy.AppOrientationLock, len(locks))
+	}
+	for k, lock := range locks {
+		if prev, exists := a.pkgOrientLocks[k]; !exists || prev != lock {
+			a.pkgOrientLocks[k] = lock
+			changed = true
+		}
+	}
+	a.mu.Unlock()
+	if changed {
+		a.bumpPkgOrientRev()
+	}
+}
+
+// EnsureAppOrientationLockAsync resolves launcher orientation lock for pkg lazily when not yet cached.
+func (a *App) EnsureAppOrientationLockAsync(pkg string) {
+	cleanPkg := strings.TrimSpace(pkg)
+	if !scrcpy.IsValidPackageName(cleanPkg) {
+		return
+	}
+	k := strings.ToLower(cleanPkg)
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	_, cached := a.pkgOrientLocks[k]
+	a.mu.Unlock()
+	if disable || !connected || serial == "" || cached {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		lock := scrcpy.QueryAppOrientationLock(ctx, a.paths, serial, cleanPkg)
+		if lock == scrcpy.AppOrientUnknown || a.SelectedSerial() != serial {
+			return
+		}
+		a.mu.Lock()
+		if a.pkgOrientLocks == nil {
+			a.pkgOrientLocks = make(map[string]scrcpy.AppOrientationLock)
+		}
+		prev, exists := a.pkgOrientLocks[k]
+		a.pkgOrientLocks[k] = lock
+		a.mu.Unlock()
+		if !exists || prev != lock {
+			a.bumpPkgOrientRev()
+		}
+	}()
+}
+
+// SetAppDisplayPreset updates an app's display aspect ratio (or clears to follow-global when baseW/baseH <= 0).
+func (a *App) SetAppDisplayPreset(index int, baseW, baseH int) {
+	a.mu.Lock()
+	if index < 0 || index >= len(a.cfg.Apps) {
+		a.mu.Unlock()
+		return
+	}
+	entry := a.cfg.Apps[index]
+	defaults := a.cfg.Defaults
+	a.mu.Unlock()
+
+	label := strings.TrimSpace(entry.Name)
+	if label == "" {
+		label = entry.Package
+	}
+
+	if baseW <= 0 || baseH <= 0 {
+		a.mu.Lock()
+		if index < 0 || index >= len(a.cfg.Apps) {
+			a.mu.Unlock()
+			return
+		}
+		a.cfg.Apps[index].Display = ""
+		err := config.Save(a.paths, a.cfg)
+		a.mu.Unlock()
+		if err != nil {
+			a.setFooter("error", err.Error())
+			return
+		}
+		a.syncCardsOnMain()
+		a.setFooter("success", "已将「"+label+"」设为跟随全局比例")
+		return
+	}
+
+	safeW, safeH, _, hasBounds := scrcpy.TryGetSafeFlexBounds()
+	base := strings.TrimSpace(entry.Display)
+	if base == "" {
+		base = seedCustomDisplayFromGlobal(defaults.Display, safeW, safeH, hasBounds)
+	}
+	fallbackDPI := scrcpy.DefaultDisplayDPI
+	if fbSpec, ok := scrcpy.ParseDisplaySpec(defaults.Display); ok && fbSpec.DPI > 0 {
+		fallbackDPI = fbSpec.DPI
+	} else if curSpec, ok := scrcpy.ParseDisplaySpec(base); ok && curSpec.DPI > 0 {
+		fallbackDPI = curSpec.DPI
+	}
+	newDisp := scrcpy.ApplyDisplayRatioInBounds(base, baseW, baseH, safeW, safeH, scrcpy.DefaultWindowScale, fallbackDPI)
+
+	a.mu.Lock()
+	if index < 0 || index >= len(a.cfg.Apps) {
+		a.mu.Unlock()
+		return
+	}
+	a.cfg.Apps[index].Display = newDisp
+	err := config.Save(a.paths, a.cfg)
+	a.mu.Unlock()
+	if err != nil {
+		a.setFooter("error", err.Error())
+		return
+	}
+	a.syncCardsOnMain()
+
+	presetLabel := scrcpy.FormatAspectRatio(baseW, baseH)
+	for _, r := range displayRatioPresets {
+		if r.baseW == baseW && r.baseH == baseH {
+			presetLabel = r.label
+			break
+		}
+	}
+	msg := fmt.Sprintf("已将「%s」设为 %s（%s）", label, presetLabel, newDisp)
+	if baseW > baseH {
+		if portraitLocked, _ := a.PackageOrientationStatus(entry.Package); portraitLocked {
+			msg += "（锁竖屏·横屏将自动防闪烁）"
+		}
+	}
+	a.setFooter("success", msg)
 }
 
 // DeleteApp removes the app entry at index and persists data/apps.json.
@@ -5488,7 +5812,7 @@ func (a *App) ensureNotificationWatcher(connected bool, serial string) {
 	disableActions := a.disableDeviceActions
 	a.mu.Unlock()
 
-	want := connected && strings.TrimSpace(serial) != "" && forwardEnabled && !disableActions
+	want := connected && strings.TrimSpace(serial) != "" && !disableActions
 
 	a.notifWatchMu.Lock()
 	defer a.notifWatchMu.Unlock()
@@ -5498,11 +5822,12 @@ func (a *App) ensureNotificationWatcher(connected bool, serial string) {
 			a.notifWatchCancel()
 			a.notifWatchCancel = nil
 			a.notifWatchSerial = ""
+			a.notifWatchForward = false
 		}
 		return
 	}
 
-	if a.notifWatchCancel != nil && a.notifWatchSerial == serial {
+	if a.notifWatchCancel != nil && a.notifWatchSerial == serial && a.notifWatchForward == forwardEnabled {
 		return
 	}
 	if a.notifWatchCancel != nil {
@@ -5512,13 +5837,15 @@ func (a *App) ensureNotificationWatcher(connected bool, serial string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.notifWatchCancel = cancel
 	a.notifWatchSerial = serial
-	go a.runNotificationWatcher(ctx, serial)
+	a.notifWatchForward = forwardEnabled
+	go a.runNotificationWatcher(ctx, serial, forwardEnabled)
 }
 
-func (a *App) runNotificationWatcher(ctx context.Context, serial string) {
+func (a *App) runNotificationWatcher(ctx context.Context, serial string, forwardEnabled bool) {
 	eventCh := make(chan struct{}, 1)
+	powerLockCh := make(chan struct{}, 1)
 
-	// Stream Android notification events in a reconnect loop with backoff.
+	// Stream Android notification and power/lock events in a reconnect loop with backoff.
 	go func() {
 		backoff := 3 * time.Second
 		for {
@@ -5526,11 +5853,20 @@ func (a *App) runNotificationWatcher(ctx context.Context, serial string) {
 				return
 			}
 			started := time.Now()
-			_ = scrcpy.WatchNotificationEvents(ctx, a.paths, serial, func() {
-				select {
-				case eventCh <- struct{}{}:
-				default:
-				}
+			_ = scrcpy.WatchDeviceEvents(ctx, a.paths, serial, scrcpy.DeviceEventCallbacks{
+				WatchNotifications: forwardEnabled,
+				OnNotification: func() {
+					select {
+					case eventCh <- struct{}{}:
+					default:
+					}
+				},
+				OnPowerLock: func() {
+					select {
+					case powerLockCh <- struct{}{}:
+					default:
+					}
+				},
 			})
 			if ctx.Err() != nil {
 				return
@@ -5553,24 +5889,33 @@ func (a *App) runNotificationWatcher(ctx context.Context, serial string) {
 		}
 	}()
 
-	var debounce *time.Timer
-	var debounceC <-chan time.Time
-	reconcile := time.NewTicker(30 * time.Second)
-	defer reconcile.Stop()
+	var (
+		debounce           *time.Timer
+		debounceC          <-chan time.Time
+		powerLockDebounce  *time.Timer
+		powerLockDebounceC <-chan time.Time
+		reconcile          *time.Ticker
+		reconcileC         <-chan time.Time
+	)
+	if forwardEnabled {
+		reconcile = time.NewTicker(30 * time.Second)
+		reconcileC = reconcile.C
+		defer reconcile.Stop()
+	}
 
-	armDebounce := func(d time.Duration) {
-		if debounce == nil {
-			debounce = time.NewTimer(d)
-			debounceC = debounce.C
+	armTimer := func(timer **time.Timer, ch *<-chan time.Time, d time.Duration) {
+		if *timer == nil {
+			*timer = time.NewTimer(d)
+			*ch = (*timer).C
 		} else {
-			if !debounce.Stop() {
+			if !(*timer).Stop() {
 				select {
-				case <-debounce.C:
+				case <-(*timer).C:
 				default:
 				}
 			}
-			debounce.Reset(d)
-			debounceC = debounce.C
+			(*timer).Reset(d)
+			*ch = (*timer).C
 		}
 	}
 
@@ -5580,15 +5925,25 @@ func (a *App) runNotificationWatcher(ctx context.Context, serial string) {
 			if debounce != nil {
 				debounce.Stop()
 			}
+			if powerLockDebounce != nil {
+				powerLockDebounce.Stop()
+			}
 			return
 		case <-eventCh:
-			armDebounce(450 * time.Millisecond)
+			armTimer(&debounce, &debounceC, 450*time.Millisecond)
 		case <-debounceC:
 			debounceC = nil
 			if !a.syncNotificationsFromEvent(ctx, serial) {
-				armDebounce(300 * time.Millisecond)
+				armTimer(&debounce, &debounceC, 300*time.Millisecond)
 			}
-		case <-reconcile.C:
+		case <-powerLockCh:
+			armTimer(&powerLockDebounce, &powerLockDebounceC, 250*time.Millisecond)
+		case <-powerLockDebounceC:
+			powerLockDebounceC = nil
+			if !a.RefreshPowerLockStateAsync() {
+				armTimer(&powerLockDebounce, &powerLockDebounceC, 300*time.Millisecond)
+			}
+		case <-reconcileC:
 			a.mu.Lock()
 			lastSync := a.lastNotifSyncAt
 			connected := a.lastDevice.State == scrcpy.StateConnected && a.selectedSerial == serial
