@@ -14,6 +14,7 @@ import (
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/webp"
@@ -24,7 +25,7 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/scrcpy"
 )
 
-const defaultFooterTip = "左键启动 · 右键菜单 · Ctrl+K 搜索 · 拖入图片换图标"
+const defaultFooterTip = "左键启动 · 拖动排序 · 右键菜单 · Ctrl+K 搜索 · 拖入图片换图标"
 
 // AppCard pairs a persisted config entry with its decoded UI bitmap and fallback badge metadata.
 type AppCard struct {
@@ -46,6 +47,30 @@ type RuntimeRow struct {
 	Release     *runtime.UpstreamRelease
 }
 
+// RunningSession represents an active scrcpy window spawned by this launcher.
+type RunningSession struct {
+	ID          int64
+	Package     string
+	Label       string
+	Serial      string
+	PID         int
+	HWND        uintptr
+	StopOnClose bool
+	IsMirror    bool
+	HasAudio    bool
+	WantsAudio  bool
+	StartedAt   time.Time
+	killFn      func() error
+	mockLive    bool
+}
+
+type audioRelaySession struct {
+	Serial   string
+	PID      int
+	killFn   func() error
+	mockLive bool
+}
+
 type cachedBitmap struct {
 	modTime int64
 	size    int64
@@ -63,51 +88,200 @@ type App struct {
 	quitting          atomic.Bool
 	checkingDevice    atomic.Bool
 	lastDeviceCheck   time.Time
-	selectedSerial    string
-	lastDevice        scrcpy.DeviceStatus
-	lastQuickState    scrcpy.DeviceQuickState
-	lastDND           bool
-	autoIconAttempted map[string]bool
-	iconCache         map[string]cachedBitmap
-	trayIconPNG       []byte
-	appIconBmp        *ui.Bitmap
+	selectedSerial       string
+	lastDevice           scrcpy.DeviceStatus
+	lastMDNSServices     []scrcpy.MDNSService
+	lastQuickState         scrcpy.DeviceQuickState
+	lastDND                bool
+	lastNonZeroVolumePct   int
+	lastNonZeroVolumeLevel int
+	autoIconAttempted    map[string]bool
+	catalogItems         []scrcpy.DeviceAppItem
+	catalogDeviceKey     string
+	catalogUpdatedAt     time.Time
+	catalogNameByPkg     map[string]string
+	catalogIconAttempted map[string]bool
+	iconCache            map[string]cachedBitmap
+	trayIconPNG          []byte
+	trayBadgedPNG        []byte
+	trayBadgeShown       bool
+	appIconBmp           *ui.Bitmap
 
-	monitorMu      sync.Mutex
-	monitorStop    chan struct{}
-	brightTimer    *time.Timer
-	fetchingQuick  atomic.Bool
-	fetchingNotifs atomic.Bool
+	sessions               []RunningSession
+	audioRelays            map[string]*audioRelaySession
+	nextSessionID          int64
+	keepUnlockedCancel     context.CancelFunc
+	keepUnlockedSeq        uint64
+	keepUnlockedSerial     string
+	keepUnlockedUntil      time.Time
+	keepUnlockedMins       int
+	keepUnlockedOverride   int
+	keepUnlockedHadSession bool
+	recentClosedApps       []string
+	notifState             NotifForwardState
+	lastDesktopToast       *DesktopToastSpec
+	lastVisibleNotifs      []scrcpy.DeviceNotification
+	dismissedNotifs        map[string]string
+	unreadRegularCount     int
+	lastNotifSyncAt        time.Time
+	lastPopoverClosedAt          time.Time
+	lastPopoverClosedTab         int
+	ignoreNextPopoverClose       bool
+	popoverOutsideDismissPending bool
+	popoverOutsideDismissTab     int
+	popoverOutsideDismissSeq     uint64
+	mainPopoverSuppressClickTab  int
+	lastFlyoutClosedAt           time.Time
+	lastFlyoutClosedKind         string
+
+	floatingWin           *mygo.Window
+	mainWinVisible        bool
+	mainWinFocused        bool
+	floatingFlyout        *mygo.Window
+	floatingFlyoutKindCur string
+	flyoutSeq             uint64
+	floatingCtx           *ui.Context
+	flyoutCtx             *ui.Context
+	floatingResizing      bool
+	floatingShiftX        int
+	floatingWinW          int
+	floatingSavedPos      *mygo.Point
+	dockWatcher           *scrcpy.WindowDockWatcher
+	dockReconcileStop     chan struct{}
+	lastActiveDockHWND    uintptr
+	dockMovingHWND        uintptr
+	dockMovingSince       time.Time
+	sessionTitleBarDark   map[uintptr]bool
+	syncBarQueued         atomic.Bool
+	submittingInput       atomic.Bool
+	fetchingInputLock     atomic.Bool
+	registeredHotkey      string
+	capturingScreenshot   atomic.Bool
+
+	monitorMu         sync.Mutex
+	monitorStop       chan struct{}
+	brightTimer       *time.Timer
+	volTimer          *time.Timer
+	brightSeq         atomic.Int64
+	brightPending     atomic.Bool
+	volSeq            atomic.Int64
+	volPending        atomic.Bool
+	fetchingQuick     atomic.Bool
+	fetchingNotifs    atomic.Bool
+	fetchingBgApps    atomic.Bool
+	fetchingFiles     atomic.Bool
+	syncingCatalog    atomic.Bool
+	syncingNotifIcons atomic.Bool
+	catalogCancelMu   sync.Mutex
+	catalogCancel     context.CancelFunc
+	notifWatchMu      sync.Mutex
+	notifWatchCancel  context.CancelFunc
+	notifWatchSerial  string
 
 	disableNativeLaunch           bool
 	disableDeviceActions          bool
+	trackMockSessions             bool
+	downloadDirOverride           string
 	startMenuShortcutPathOverride string
+	desktopNotifyHook             func(DesktopToastSpec)
+	badgeCountHook                func(int)
+	forceStopHook                 func(serial, pkg string)
+	dismissNotifHook              func(serial, key string) error
+	invokeNotifActionHook         func(serial, key string, actionIdx int) (scrcpy.ActionInvokeResult, error)
+	copyTextHook                  func(text string) error
+	pasteToWindowHook             func(hwnd uintptr, pid int) bool
+	injectTextToWindowHook        func(hwnd uintptr, pid int) bool
+	queryDeviceLockHook           func(ctx context.Context, serial string) (locked bool, known bool)
+	keepUnlockedHook              func(ctx context.Context, serial string, dur time.Duration, onAcquired func()) error
+	clipboardWriteImageHook       func([]byte) error
+	tileWindowsHook               func([]scrcpy.WindowTarget) bool
+	screenshotCaptureHook         func(context.Context, string) ([]byte, error)
+	windowCaptureHook             func(hwnd uintptr, pid int) ([]byte, error)
+	launchArgsHook                func(args []string)
+	audioRelayHook                func(action, serial string, args []string)
+	listPhoneFilesHook            func(context.Context, string, []string) ([]scrcpy.PhoneFileItem, error)
+	pullPhoneFileHook             func(context.Context, string, string, string) error
+	pushPhoneFileHook             func(context.Context, string, string, string) (string, error)
 
 	// Reactive UI signals (written only on the UI thread via post/handlers)
-	cards             *ui.Signal[[]AppCard]
-	device            *ui.Signal[scrcpy.DeviceStatus]
-	activeVersion     *ui.Signal[string]
-	footerTip         *ui.Signal[string]
-	footerKind        *ui.Signal[string]
-	refreshingDevice  *ui.Signal[bool]
-	dndEnabled        *ui.Signal[bool]
-	quickState        *ui.Signal[scrcpy.DeviceQuickState]
-	brightnessSlider  *ui.Signal[float64]
-	notifications     *ui.Signal[[]scrcpy.DeviceNotification]
-	loadingNotifs     *ui.Signal[bool]
-	showOngoingNotifs *ui.Signal[bool]
-	controlCenterTab  *ui.Signal[int]
-	searchQuery       *ui.Signal[string]
-	showDevicePopover *ui.Signal[bool]
-	turnScreenOff     *ui.Signal[bool]
-	themeMode         *ui.Signal[string]
-	searchInput       ui.Element
+	cards              *ui.Signal[[]AppCard]
+	appCatalog         *ui.Signal[[]scrcpy.DeviceAppItem]
+	catalogSyncing     *ui.Signal[bool]
+	iconCacheRev       *ui.Signal[int]
+	runningSessions    *ui.Signal[[]RunningSession]
+	backgroundApps     *ui.Signal[[]scrcpy.DeviceBackgroundApp]
+	recentClosedBg     *ui.Signal[[]string]
+	loadingBgApps      *ui.Signal[bool]
+	device             *ui.Signal[scrcpy.DeviceStatus]
+	mdnsServices       *ui.Signal[[]scrcpy.MDNSService]
+	activeVersion      *ui.Signal[string]
+	footerTip          *ui.Signal[string]
+	footerKind         *ui.Signal[string]
+	refreshingDevice   *ui.Signal[bool]
+	dndEnabled         *ui.Signal[bool]
+	quickState         *ui.Signal[scrcpy.DeviceQuickState]
+	notifications      *ui.Signal[[]scrcpy.DeviceNotification]
+	loadingNotifs      *ui.Signal[bool]
+	showOngoingNotifs  *ui.Signal[bool]
+	controlCenterTab   *ui.Signal[int]
+	searchQuery        *ui.Signal[string]
+	showDevicePopover  *ui.Signal[bool]
+	turnScreenOff      *ui.Signal[bool]
+	themeMode          *ui.Signal[string]
+	floatingBarMode    *ui.Signal[string]
+	globalHotkey       *ui.Signal[string]
+	floatingFlyoutKind *ui.Signal[string]
+	barDocked          *ui.Signal[bool]
+	barCompact         *ui.Signal[bool]
+	barHostDark        *ui.Signal[bool]
+	barHostThemeKnown  *ui.Signal[bool]
+	capturingShotSig   *ui.Signal[bool]
+	inputDeviceLocked     *ui.Signal[bool]
+	inputNotice           *ui.Signal[string]
+	inputSubmitting       *ui.Signal[bool]
+	keepUnlockedActive    *ui.Signal[bool]
+	keepUnlockedRemainMin *ui.Signal[int]
+	keepUnlockedDefaultMin *ui.Signal[int]
+	searchInput           ui.Element
 
 	showAdd          *ui.Signal[bool]
 	editingCard      *ui.Signal[*AppCard]
 	showSettings     *ui.Signal[bool]
 	showRuntime      *ui.Signal[bool]
-	showWireless     *ui.Signal[bool]
-	upstreamReleases *ui.Signal[[]runtime.UpstreamRelease]
+	showWireless      *ui.Signal[bool]
+	showPhoneFiles    *ui.Signal[bool]
+	phoneFiles        *ui.Signal[[]scrcpy.PhoneFileItem]
+	loadingPhoneFiles *ui.Signal[bool]
+	phoneFileCategory *ui.Signal[string]
+	pushingFiles      *ui.Signal[bool]
+	upstreamReleases  *ui.Signal[[]runtime.UpstreamRelease]
+}
+
+func runningSessionsEqual(x, y []RunningSession) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		a, b := x[i], y[i]
+		if a.ID != b.ID ||
+			a.Package != b.Package ||
+			a.Label != b.Label ||
+			a.Serial != b.Serial ||
+			a.PID != b.PID ||
+			a.HWND != b.HWND ||
+			a.StopOnClose != b.StopOnClose ||
+			a.IsMirror != b.IsMirror ||
+			a.HasAudio != b.HasAudio ||
+			a.WantsAudio != b.WantsAudio ||
+			!a.StartedAt.Equal(b.StartedAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func deviceAppItemsEqual(x, y []scrcpy.DeviceAppItem) bool {
+	return slices.Equal(x, y)
 }
 
 func deviceStatusEqual(a, b scrcpy.DeviceStatus) bool {
@@ -134,40 +308,94 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 	if len(trayIconPNG) > 0 {
 		appBmp, _ = ui.DecodeBitmapScaled(trayIconPNG, 48)
 	}
+	cache := scrcpy.LoadAppCatalogCache(p)
+	catalogNames := make(map[string]string, len(cache.Apps))
+	for _, it := range cache.Apps {
+		k := strings.ToLower(strings.TrimSpace(it.Package))
+		name := strings.TrimSpace(it.Name)
+		if k != "" && name != "" {
+			if _, exists := catalogNames[k]; !exists {
+				catalogNames[k] = name
+			}
+		}
+	}
+	var catalogUpdatedAt time.Time
+	if cache.UpdatedAt > 0 {
+		catalogUpdatedAt = time.Unix(cache.UpdatedAt, 0)
+	}
+
 	initDevice := scrcpy.DeviceStatus{State: scrcpy.StateDisconnected, Text: "正在检测设备..."}
-	initQuick := scrcpy.DeviceQuickState{BatteryLevel: -1, BrightnessPct: 50}
+	initQuick := scrcpy.DeviceQuickState{BatteryLevel: -1, BrightnessPct: 50, VolumePct: -1, VolumeIndex: -1}
 	a := &App{
-		paths:             p,
-		cfg:               cfg,
-		lastDevice:        initDevice,
-		lastQuickState:    initQuick,
-		autoIconAttempted: make(map[string]bool),
-		iconCache:         make(map[string]cachedBitmap),
-		trayIconPNG:       trayIconPNG,
-		appIconBmp:        appBmp,
-		cards:             ui.NewSignalFunc([]AppCard(nil), nil),
-		device:            ui.NewSignalFunc(initDevice, deviceStatusEqual),
-		activeVersion:     ui.NewSignal(runtime.ActiveVersion(p)),
-		footerTip:         ui.NewSignal(defaultFooterTip),
-		footerKind:        ui.NewSignal(""),
-		refreshingDevice:  ui.NewSignal(false),
-		dndEnabled:        ui.NewSignal(false),
-		quickState:        ui.NewSignal(initQuick),
-		brightnessSlider:  ui.NewSignal(50.0),
-		notifications:     ui.NewSignalFunc([]scrcpy.DeviceNotification(nil), nil),
-		loadingNotifs:     ui.NewSignal(false),
-		showOngoingNotifs: ui.NewSignal(false),
-		controlCenterTab:  ui.NewSignal(0),
-		searchQuery:       ui.NewSignal(""),
-		showDevicePopover: ui.NewSignal(false),
-		turnScreenOff:     ui.NewSignal(cfg.Defaults.TurnScreenOff),
-		themeMode:         ui.NewSignal(initTheme),
-		showAdd:           ui.NewSignal(false),
-		editingCard:       ui.NewSignal[*AppCard](nil),
-		showSettings:      ui.NewSignal(false),
-		showRuntime:       ui.NewSignal(false),
-		showWireless:      ui.NewSignal(false),
-		upstreamReleases:  ui.NewSignalFunc([]runtime.UpstreamRelease(nil), nil),
+		paths:                p,
+		cfg:                  cfg,
+		lastDevice:           initDevice,
+		lastQuickState:         initQuick,
+		lastNonZeroVolumePct:   50,
+		lastNonZeroVolumeLevel: 8,
+		autoIconAttempted:    make(map[string]bool),
+		catalogItems:         slices.Clone(cache.Apps),
+		catalogDeviceKey:     cache.DeviceKey,
+		catalogUpdatedAt:     catalogUpdatedAt,
+		catalogNameByPkg:     catalogNames,
+		catalogIconAttempted: make(map[string]bool),
+		iconCache:            make(map[string]cachedBitmap),
+		audioRelays:          make(map[string]*audioRelaySession),
+		dismissedNotifs:             make(map[string]string),
+		sessionTitleBarDark:         make(map[uintptr]bool),
+		mainPopoverSuppressClickTab: -1,
+		trayIconPNG:                 trayIconPNG,
+		trayBadgedPNG:        RenderBadgedTrayIcon(trayIconPNG, 1),
+		appIconBmp:           appBmp,
+		cards:                ui.NewSignalFunc([]AppCard(nil), nil),
+		appCatalog:           ui.NewSignalFunc(slices.Clone(cache.Apps), deviceAppItemsEqual),
+		catalogSyncing:       ui.NewSignal(false),
+		iconCacheRev:         ui.NewSignal(0),
+		runningSessions:      ui.NewSignalFunc([]RunningSession(nil), runningSessionsEqual),
+		backgroundApps:       ui.NewSignalFunc([]scrcpy.DeviceBackgroundApp(nil), slices.Equal),
+		recentClosedBg:       ui.NewSignalFunc([]string(nil), slices.Equal),
+		loadingBgApps:        ui.NewSignal(false),
+		device:               ui.NewSignalFunc(initDevice, deviceStatusEqual),
+		mdnsServices:         ui.NewSignalFunc([]scrcpy.MDNSService(nil), slices.Equal),
+		activeVersion:        ui.NewSignal(runtime.ActiveVersion(p)),
+		footerTip:            ui.NewSignal(defaultFooterTip),
+		footerKind:           ui.NewSignal(""),
+		refreshingDevice:     ui.NewSignal(false),
+		dndEnabled:           ui.NewSignal(false),
+		quickState:           ui.NewSignal(initQuick),
+		notifications:        ui.NewSignalFunc([]scrcpy.DeviceNotification(nil), scrcpy.DeviceNotificationsEqual),
+		loadingNotifs:        ui.NewSignal(false),
+		showOngoingNotifs:    ui.NewSignal(false),
+		controlCenterTab:     ui.NewSignal(0),
+		searchQuery:          ui.NewSignal(""),
+		showDevicePopover:    ui.NewSignal(false),
+		turnScreenOff:        ui.NewSignal(cfg.Defaults.TurnScreenOff),
+		themeMode:            ui.NewSignal(initTheme),
+		floatingBarMode:      ui.NewSignal(cfg.Defaults.FloatingBarMode),
+		globalHotkey:         ui.NewSignal(cfg.Defaults.GlobalHotkey),
+		floatingFlyoutKind:   ui.NewSignal(""),
+		barDocked:            ui.NewSignal(false),
+		barCompact:           ui.NewSignal(false),
+		barHostDark:          ui.NewSignal(false),
+		barHostThemeKnown:    ui.NewSignal(false),
+		capturingShotSig:     ui.NewSignal(false),
+		inputDeviceLocked:      ui.NewSignal(false),
+		inputNotice:            ui.NewSignal(""),
+		inputSubmitting:        ui.NewSignal(false),
+		keepUnlockedActive:     ui.NewSignal(false),
+		keepUnlockedRemainMin:  ui.NewSignal(0),
+		keepUnlockedDefaultMin: ui.NewSignal(config.NormalizeKeepUnlockedMinutes(cfg.Defaults.KeepUnlockedMinutes)),
+		showAdd:                ui.NewSignal(false),
+		editingCard:          ui.NewSignal[*AppCard](nil),
+		showSettings:         ui.NewSignal(false),
+		showRuntime:          ui.NewSignal(false),
+		showWireless:         ui.NewSignal(false),
+		showPhoneFiles:       ui.NewSignal(false),
+		phoneFiles:           ui.NewSignalFunc([]scrcpy.PhoneFileItem(nil), slices.Equal),
+		loadingPhoneFiles:    ui.NewSignal(false),
+		phoneFileCategory:    ui.NewSignal("all"),
+		pushingFiles:         ui.NewSignal(false),
+		upstreamReleases:     ui.NewSignalFunc([]runtime.UpstreamRelease(nil), nil),
 	}
 	a.mu.Lock()
 	initial := a.rebuildCardsLocked()
@@ -179,9 +407,20 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 func (a *App) post(fn func()) {
 	a.mu.Lock()
 	c := a.uiCtx
+	if c == nil {
+		c = a.flyoutCtx
+	}
+	if c == nil {
+		c = a.floatingCtx
+	}
+	win := a.win
 	a.mu.Unlock()
 	if c != nil {
 		c.Post(fn)
+		return
+	}
+	if win != nil && mygo.App.IsReady() {
+		win.Update(fn)
 		return
 	}
 	fn()
@@ -193,18 +432,28 @@ func (a *App) setFooter(kind, text string) {
 		a.footerTip.Set(text)
 		a.mu.Lock()
 		c := a.uiCtx
+		fc := a.flyoutCtx
+		win := a.win
+		mainFocused := a.mainWinFocused
 		a.mu.Unlock()
-		if c != nil && text != "" && text != defaultFooterTip {
+		if text != "" && text != defaultFooterTip {
 			toastType := "info"
 			if kind == "error" || kind == "success" {
 				toastType = kind
 			}
-			c.AddToast(ui.Toast{
+			toast := ui.Toast{
 				ID:      "status",
 				Title:   text,
 				Type:    toastType,
 				Timeout: 3 * time.Second,
-			})
+			}
+			if c != nil {
+				c.AddToast(toast)
+			}
+			mainInactive := win == nil || !win.IsVisible() || !mainFocused
+			if fc != nil && mainInactive {
+				fc.AddToast(toast)
+			}
 		}
 	})
 }
@@ -218,6 +467,277 @@ func (a *App) syncCardsOnMain() {
 	a.post(func() {
 		a.cards.Set(cards)
 		a.activeVersion.Set(ver)
+		a.iconCacheRev.Update(func(v int) int { return v + 1 })
+	})
+}
+
+func (a *App) bumpIconCacheRev() {
+	a.post(func() {
+		a.iconCacheRev.Update(func(v int) int { return v + 1 })
+	})
+}
+
+func (a *App) loadAnyBitmapForPackage(pkg string) *ui.Bitmap {
+	clean := strings.TrimSpace(pkg)
+	if clean == "" {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	iconPath := scrcpy.ResolveAnyIconPath(a.paths, config.AppEntry{Package: clean})
+	return a.loadBitmapCachedLocked(iconPath)
+}
+
+func (a *App) resolveCatalogAppNameLocked(pkg, channelName string) string {
+	key := strings.ToLower(strings.TrimSpace(pkg))
+	if key != "" {
+		if name := strings.TrimSpace(a.catalogNameByPkg[key]); name != "" {
+			return name
+		}
+		for _, it := range a.appCatalog.Peek() {
+			if strings.EqualFold(strings.TrimSpace(it.Package), key) {
+				if name := strings.TrimSpace(it.Name); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	return fallbackAppName(pkg, channelName)
+}
+
+func (a *App) currentDeviceCatalogKeyLocked() string {
+	for _, d := range a.lastDevice.Devices {
+		if d.Serial == a.selectedSerial {
+			return scrcpy.DeviceCatalogKey(d)
+		}
+	}
+	if len(a.lastDevice.Devices) > 0 {
+		return scrcpy.DeviceCatalogKey(a.lastDevice.Devices[0])
+	}
+	return strings.TrimSpace(a.selectedSerial)
+}
+
+func (a *App) setAppCatalog(items []scrcpy.DeviceAppItem, deviceKey string, persist bool) {
+	cloned := slices.Clone(items)
+	nameMap := make(map[string]string, len(cloned))
+	for _, it := range cloned {
+		k := strings.ToLower(strings.TrimSpace(it.Package))
+		name := strings.TrimSpace(it.Name)
+		if k != "" && name != "" {
+			if _, exists := nameMap[k]; !exists {
+				nameMap[k] = name
+			}
+		}
+	}
+	now := time.Now()
+
+	a.mu.Lock()
+	a.catalogItems = cloned
+	a.catalogDeviceKey = deviceKey
+	a.catalogUpdatedAt = now
+	a.catalogNameByPkg = nameMap
+	p := a.paths
+	a.mu.Unlock()
+
+	if persist {
+		_ = scrcpy.SaveAppCatalogCache(p, scrcpy.AppCatalogCache{
+			DeviceKey: deviceKey,
+			UpdatedAt: now.Unix(),
+			Apps:      cloned,
+		})
+	}
+	a.post(func() {
+		a.appCatalog.Set(slices.Clone(cloned))
+	})
+}
+
+// CachedMDNSServices returns the latest known LAN wireless debugging services.
+func (a *App) CachedMDNSServices() []scrcpy.MDNSService {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.lastDevice.MDNSServices) > 0 {
+		return slices.Clone(a.lastDevice.MDNSServices)
+	}
+	return slices.Clone(a.lastMDNSServices)
+}
+
+// UpdateCachedMDNSServices updates cached mDNS service discovery results across dialog opens.
+func (a *App) UpdateCachedMDNSServices(services []scrcpy.MDNSService) {
+	cloned := slices.Clone(services)
+	a.mu.Lock()
+	a.lastMDNSServices = cloned
+	a.lastDevice.MDNSServices = cloned
+	st := a.lastDevice
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.device.Set(st)
+		a.mdnsServices.Set(cloned)
+	})
+}
+
+// SyncAppCatalogAsync refreshes the installed app catalog and warms missing icons in data/cache/.
+func (a *App) SyncAppCatalogAsync(force bool) {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	deviceKey := a.currentDeviceCatalogKeyLocked()
+	fresh := !force &&
+		len(a.catalogItems) > 0 &&
+		a.catalogDeviceKey == deviceKey &&
+		!a.catalogUpdatedAt.IsZero() &&
+		time.Since(a.catalogUpdatedAt) < 10*time.Minute
+	itemsSnap := slices.Clone(a.catalogItems)
+	a.mu.Unlock()
+
+	if disable || !connected || serial == "" || a.quitting.Load() {
+		return
+	}
+	if fresh {
+		go a.warmCatalogIconsAsync(serial, itemsSnap)
+		return
+	}
+	if !a.syncingCatalog.CompareAndSwap(false, true) {
+		return
+	}
+
+	a.catalogCancelMu.Lock()
+	if a.catalogCancel != nil {
+		a.catalogCancel()
+	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	a.catalogCancel = baseCancel
+	a.catalogCancelMu.Unlock()
+
+	a.post(func() { a.catalogSyncing.Set(true) })
+
+	go func() {
+		defer a.syncingCatalog.Store(false)
+		defer baseCancel()
+
+		listCtx, listCancel := context.WithTimeout(baseCtx, 28*time.Second)
+		items, err := scrcpy.FetchInstalledAppsForDevice(listCtx, a.paths, serial)
+		listCancel()
+
+		a.post(func() { a.catalogSyncing.Set(false) })
+		if err != nil || len(items) == 0 || baseCtx.Err() != nil {
+			return
+		}
+		a.setAppCatalog(items, deviceKey, true)
+
+		iconCtx, iconCancel := context.WithTimeout(baseCtx, 45*time.Second)
+		defer iconCancel()
+		a.warmCatalogIcons(iconCtx, serial, items)
+	}()
+}
+
+func (a *App) warmCatalogIconsAsync(serial string, items []scrcpy.DeviceAppItem) {
+	if a.quitting.Load() || len(items) == 0 || strings.TrimSpace(serial) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	a.warmCatalogIcons(ctx, serial, items)
+}
+
+func (a *App) warmCatalogIcons(ctx context.Context, serial string, items []scrcpy.DeviceAppItem) {
+	if ctx.Err() != nil || a.quitting.Load() || strings.TrimSpace(serial) == "" || len(items) == 0 {
+		return
+	}
+
+	ordered := make([]scrcpy.DeviceAppItem, 0, len(items))
+	for _, it := range items {
+		if !it.IsSystem {
+			ordered = append(ordered, it)
+		}
+	}
+	for _, it := range items {
+		if it.IsSystem {
+			ordered = append(ordered, it)
+		}
+	}
+
+	var missing []string
+	seen := make(map[string]struct{}, len(ordered))
+	a.mu.Lock()
+	if a.disableDeviceActions {
+		a.mu.Unlock()
+		return
+	}
+	for _, it := range ordered {
+		pkg := strings.TrimSpace(it.Package)
+		if !scrcpy.IsValidPackageName(pkg) {
+			continue
+		}
+		key := strings.ToLower(pkg)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if scrcpy.ResolveAnyIconPath(a.paths, config.AppEntry{Package: pkg}) != "" {
+			continue
+		}
+		if a.catalogIconAttempted[key] {
+			continue
+		}
+		a.catalogIconAttempted[key] = true
+		missing = append(missing, pkg)
+	}
+	a.mu.Unlock()
+
+	if len(missing) == 0 {
+		return
+	}
+	_, _ = scrcpy.FetchAppIconsToDir(ctx, a.paths, serial, a.paths.CacheIconsDir(), missing, func([]string) {
+		a.bumpIconCacheRev()
+	})
+}
+
+func (a *App) fetchNotificationIconsAsync(serial string, pkgs []string) {
+	if a.quitting.Load() || strings.TrimSpace(serial) == "" || len(pkgs) == 0 {
+		return
+	}
+	if !a.syncingNotifIcons.CompareAndSwap(false, true) {
+		return
+	}
+	defer a.syncingNotifIcons.Store(false)
+
+	var missing []string
+	seen := make(map[string]struct{}, len(pkgs))
+	a.mu.Lock()
+	if a.disableDeviceActions {
+		a.mu.Unlock()
+		return
+	}
+	for _, raw := range pkgs {
+		pkg := strings.TrimSpace(raw)
+		if !scrcpy.IsValidPackageName(pkg) {
+			continue
+		}
+		key := strings.ToLower(pkg)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if scrcpy.ResolveAnyIconPath(a.paths, config.AppEntry{Package: pkg}) != "" {
+			continue
+		}
+		if a.catalogIconAttempted[key] {
+			continue
+		}
+		a.catalogIconAttempted[key] = true
+		missing = append(missing, pkg)
+	}
+	a.mu.Unlock()
+
+	if len(missing) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_, _ = scrcpy.FetchAppIconsToDir(ctx, a.paths, serial, a.paths.CacheIconsDir(), missing, func([]string) {
+		a.bumpIconCacheRev()
 	})
 }
 
@@ -291,15 +811,79 @@ func (a *App) applyQuickState(st scrcpy.DeviceQuickState) {
 	a.mu.Lock()
 	a.lastQuickState = st
 	a.lastDND = st.DNDEnabled
+	if st.VolumeKnown {
+		if st.VolumePct > 0 {
+			a.lastNonZeroVolumePct = st.VolumePct
+		}
+		if st.VolumeIndex > st.VolumeMin {
+			if lvl := scrcpy.VolumeLevelForIndex(st.VolumeIndex, st.VolumeMin, st.VolumeMax); lvl > 0 {
+				a.lastNonZeroVolumeLevel = lvl
+			}
+		}
+	}
 	a.mu.Unlock()
 	a.post(func() {
 		a.quickState.Set(st)
 		a.dndEnabled.Set(st.DNDEnabled)
-		if st.BrightnessPct >= 0 {
-			a.brightnessSlider.Set(float64(st.BrightnessPct))
-		}
 	})
 	a.updateTrayTooltip()
+}
+
+func (a *App) applyFetchedQuickState(qs scrcpy.DeviceQuickState, vSeq, bSeq int64) {
+	a.mu.Lock()
+	if a.volSeq.Load() != vSeq || a.volPending.Load() {
+		prev := a.lastQuickState
+		qs.VolumeKnown = prev.VolumeKnown
+		qs.VolumePct = prev.VolumePct
+		qs.VolumeIndex = prev.VolumeIndex
+		qs.VolumeMin = prev.VolumeMin
+		qs.VolumeMax = prev.VolumeMax
+		qs.VolumeMuted = prev.VolumeMuted
+		qs.StreamMutedFlag = prev.StreamMutedFlag
+	}
+	if a.brightSeq.Load() != bSeq || a.brightPending.Load() {
+		prev := a.lastQuickState
+		qs.BrightnessPct = prev.BrightnessPct
+		qs.AutoBrightness = prev.AutoBrightness
+	}
+	a.mu.Unlock()
+	a.applyQuickState(qs)
+}
+
+func (a *App) applyVolumeResultIfCurrent(seq int64, res scrcpy.VolumeWriteResult) {
+	if !res.VolumeKnown || a.volSeq.Load() != seq {
+		return
+	}
+	a.mu.Lock()
+	if a.volSeq.Load() != seq {
+		a.mu.Unlock()
+		return
+	}
+	st := a.lastQuickState
+	st.VolumeKnown = true
+	st.VolumePct = res.VolumePct
+	st.VolumeIndex = res.VolumeIndex
+	st.VolumeMin = res.VolumeMin
+	st.VolumeMax = res.VolumeMax
+	st.VolumeMuted = res.VolumePct == 0
+	if res.VolumePct > 0 {
+		st.StreamMutedFlag = false
+		a.lastNonZeroVolumePct = res.VolumePct
+	}
+	if res.VolumeIndex > res.VolumeMin {
+		if lvl := scrcpy.VolumeLevelForIndex(res.VolumeIndex, res.VolumeMin, res.VolumeMax); lvl > 0 {
+			a.lastNonZeroVolumeLevel = lvl
+		}
+	}
+	a.lastQuickState = st
+	a.mu.Unlock()
+
+	a.post(func() {
+		if a.volSeq.Load() != seq {
+			return
+		}
+		a.quickState.Set(st)
+	})
 }
 
 // RefreshQuickStateAsync refreshes phone battery and quick toggle telemetry off the UI thread.
@@ -317,10 +901,12 @@ func (a *App) RefreshQuickStateAsync() {
 	}
 	go func() {
 		defer a.fetchingQuick.Store(false)
+		vSeq := a.volSeq.Load()
+		bSeq := a.brightSeq.Load()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if qs, err := scrcpy.QueryDeviceQuickState(ctx, a.paths, serial); err == nil {
-			a.applyQuickState(qs)
+			a.applyFetchedQuickState(qs, vSeq, bSeq)
 		}
 	}()
 }
@@ -346,26 +932,149 @@ func (a *App) RefreshNotificationsAsync() {
 		items, err := scrcpy.QueryNotifications(ctx, a.paths, serial)
 		a.post(func() {
 			a.loadingNotifs.Set(false)
-			if err == nil {
-				a.notifications.Set(items)
-			}
 		})
+		if err == nil && a.SelectedSerial() == serial {
+			a.applyNotificationsSnapshot(serial, items, true)
+		}
 	}()
 }
 
-// OpenControlCenter opens the Device Control Center popover on tab (0: quick controls, 1: notifications).
+// OpenControlCenter opens the Device Control Center popover on tab (0: quick controls, 1: notifications, 2: tasks).
+const toggleDismissSuppressWindow = 280 * time.Millisecond
+
+// RecordMainPopoverClosed records an external dismissal of the main control center popover.
+func (a *App) RecordMainPopoverClosed(tab int) {
+	a.mu.Lock()
+	if a.ignoreNextPopoverClose {
+		a.ignoreNextPopoverClose = false
+		a.mu.Unlock()
+		return
+	}
+	a.lastPopoverClosedAt = time.Now()
+	a.lastPopoverClosedTab = tab
+	a.popoverOutsideDismissPending = true
+	a.popoverOutsideDismissTab = tab
+	a.popoverOutsideDismissSeq++
+	seq := a.popoverOutsideDismissSeq
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.clearMainPopoverOutsideDismiss(seq)
+	})
+}
+
+func (a *App) clearMainPopoverOutsideDismiss(seq uint64) {
+	a.mu.Lock()
+	if a.popoverOutsideDismissSeq == seq {
+		a.popoverOutsideDismissPending = false
+	}
+	a.mu.Unlock()
+}
+
+// OnMainControlCenterTriggerPress binds press-time outside-dismissal detection to a main titlebar
+// popover trigger so slow clicks never reopen a popover dismissed on PointerDown.
+func (a *App) OnMainControlCenterTriggerPress(tab int) {
+	a.mu.Lock()
+	if (a.popoverOutsideDismissPending || (!a.lastPopoverClosedAt.IsZero() && time.Since(a.lastPopoverClosedAt) < 80*time.Millisecond)) &&
+		a.lastPopoverClosedTab == tab {
+		a.mainPopoverSuppressClickTab = tab
+		a.popoverOutsideDismissPending = false
+		a.lastPopoverClosedAt = time.Time{}
+	} else {
+		a.mainPopoverSuppressClickTab = -1
+	}
+	a.mu.Unlock()
+}
+
+// CancelMainControlCenterTriggerPress clears any pending press-level click suppression.
+func (a *App) CancelMainControlCenterTriggerPress(tab int) {
+	a.mu.Lock()
+	if a.mainPopoverSuppressClickTab == tab {
+		a.mainPopoverSuppressClickTab = -1
+	}
+	a.mu.Unlock()
+}
+
+// DismissMainPopover closes the main control center popover explicitly without triggering toggle suppression.
+func (a *App) DismissMainPopover() {
+	if !a.showDevicePopover.Peek() {
+		return
+	}
+	a.mu.Lock()
+	a.ignoreNextPopoverClose = true
+	a.popoverOutsideDismissPending = false
+	a.mainPopoverSuppressClickTab = -1
+	a.lastPopoverClosedAt = time.Time{}
+	a.mu.Unlock()
+	a.showDevicePopover.Set(false)
+}
+
+// ToggleMainControlCenter toggles or switches the main window control center popover safely against outside-press dismissal.
+func (a *App) ToggleMainControlCenter(tab int, matchTab bool) {
+	if a.showDevicePopover.Peek() {
+		if !matchTab || a.controlCenterTab.Peek() == tab {
+			a.DismissMainPopover()
+			return
+		}
+		a.OpenControlCenter(tab)
+		return
+	}
+	a.mu.Lock()
+	pressSuppressed := matchTab && a.mainPopoverSuppressClickTab == tab
+	if pressSuppressed {
+		a.mainPopoverSuppressClickTab = -1
+		a.popoverOutsideDismissPending = false
+		a.lastPopoverClosedAt = time.Time{}
+		a.mu.Unlock()
+		return
+	}
+	a.mainPopoverSuppressClickTab = -1
+	closedAt := a.lastPopoverClosedAt
+	closedTab := a.lastPopoverClosedTab
+	suppress := matchTab && !closedAt.IsZero() && time.Since(closedAt) < toggleDismissSuppressWindow && closedTab == tab
+	if suppress {
+		a.lastPopoverClosedAt = time.Time{}
+		a.lastPopoverClosedTab = 0
+	}
+	a.mu.Unlock()
+	if suppress {
+		return
+	}
+	a.OpenControlCenter(tab)
+}
+
 func (a *App) OpenControlCenter(tab int) {
-	if tab != 1 {
+	if tab < 0 || tab > 2 {
 		tab = 0
 	}
+	a.mu.Lock()
+	a.ignoreNextPopoverClose = false
+	a.popoverOutsideDismissPending = false
+	a.mainPopoverSuppressClickTab = -1
+	a.lastPopoverClosedAt = time.Time{}
+	a.mu.Unlock()
 	a.post(func() {
 		a.controlCenterTab.Set(tab)
 		a.showDevicePopover.Set(true)
 	})
-	a.RefreshQuickStateAsync()
-	if tab == 1 {
+	switch tab {
+	case 0:
+		a.RefreshQuickStateAsync()
+	case 1:
 		a.RefreshNotificationsAsync()
+	case 2:
+		a.RefreshBackgroundAppsAsync()
 	}
+}
+
+// SetMainWindowFocusState tracks whether the main window is currently visible and focused
+// and updates floating bar visibility accordingly.
+func (a *App) SetMainWindowFocusState(visible, focused bool) {
+	a.mu.Lock()
+	a.mainWinVisible = visible
+	a.mainWinFocused = focused
+	a.mu.Unlock()
+	a.SyncFloatingBarVisibility()
 }
 
 func (a *App) resolveDeviceStatusLocked(st scrcpy.DeviceStatus) scrcpy.DeviceStatus {
@@ -434,6 +1143,9 @@ func (a *App) SelectDevice(serial string) {
 	a.selectedSerial = chosen.Serial
 	resolved := a.resolveDeviceStatusLocked(st)
 	disableActions := a.disableDeviceActions
+	if a.catalogDeviceKey != "" && a.catalogDeviceKey != scrcpy.DeviceCatalogKey(*chosen) {
+		a.catalogIconAttempted = make(map[string]bool)
+	}
 	a.mu.Unlock()
 
 	a.post(func() {
@@ -441,16 +1153,20 @@ func (a *App) SelectDevice(serial string) {
 	})
 	a.setFooter("info", "已切换目标设备："+chosen.Label)
 
+	a.resetNotificationTracking()
+	a.clearBackgroundApps()
+	a.syncKeepUnlocked()
 	if !disableActions {
 		a.RefreshQuickStateAsync()
-		if a.showDevicePopover.Peek() && a.controlCenterTab.Peek() == 1 {
-			a.RefreshNotificationsAsync()
-		}
+		a.ensureNotificationWatcher(true, chosen.Serial)
+		go a.syncNotificationsBaselineAsync(chosen.Serial)
 		go a.fetchMissingIconsAsync(nil, false)
+		go a.SyncAppCatalogAsync(false)
 	}
 }
 
-// StartDeviceMonitor runs a lightweight 45s wireless ADB heartbeat to recover idle drops via mDNS.
+// StartDeviceMonitor runs an end-to-end 30s wireless ADB keepalive heartbeat, periodically
+// retries mDNS discovery/reconnect while disconnected, and refreshes quick telemetry every 60s.
 func (a *App) StartDeviceMonitor() {
 	a.monitorMu.Lock()
 	if a.monitorStop != nil {
@@ -462,8 +1178,12 @@ func (a *App) StartDeviceMonitor() {
 	a.monitorMu.Unlock()
 
 	go func() {
-		ticker := time.NewTicker(45 * time.Second)
+		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
+		lastHeartbeat := time.Now()
+		lastQuickRefresh := time.Now()
+		var lastDisconnectPoll time.Time
+		disconnectedMisses := 0
 		for {
 			select {
 			case <-stop:
@@ -476,10 +1196,26 @@ func (a *App) StartDeviceMonitor() {
 				disable := a.disableDeviceActions
 				st := a.lastDevice
 				serial := a.selectedSerial
+				win := a.win
+				hasSessions := len(a.sessions) > 0
 				a.mu.Unlock()
-				if disable || st.State != scrcpy.StateConnected {
+				if disable || st.State == scrcpy.StateUnauthorized {
 					continue
 				}
+				now := time.Now()
+				if st.State != scrcpy.StateConnected {
+					interval := 20 * time.Second
+					if disconnectedMisses >= 4 {
+						interval = 30 * time.Second
+					}
+					if lastDisconnectPoll.IsZero() || now.Sub(lastDisconnectPoll) >= interval {
+						lastDisconnectPoll = now
+						disconnectedMisses++
+						a.RefreshDeviceAsync(false)
+					}
+					continue
+				}
+				disconnectedMisses = 0
 				isWireless := false
 				for _, d := range st.Devices {
 					if d.Serial == serial {
@@ -487,21 +1223,27 @@ func (a *App) StartDeviceMonitor() {
 						break
 					}
 				}
-				if !isWireless {
-					continue
+				if isWireless && now.Sub(lastHeartbeat) >= 30*time.Second {
+					lastHeartbeat = now
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					alive := scrcpy.CheckDeviceAlive(ctx, a.paths, serial)
+					cancel()
+					if !alive {
+						a.RefreshDeviceAsync(true)
+						continue
+					}
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				alive := scrcpy.CheckDeviceAlive(ctx, a.paths, serial)
-				cancel()
-				if !alive {
-					a.RefreshDeviceAsync(true)
+				winVisible := win == nil || win.IsVisible() || a.isFloatingBarVisible()
+				if (winVisible || hasSessions) && now.Sub(lastQuickRefresh) >= 60*time.Second {
+					lastQuickRefresh = now
+					a.RefreshQuickStateAsync()
 				}
 			}
 		}
 	}()
 }
 
-// StopDeviceMonitor terminates the background wireless ADB heartbeat goroutine and pending timers.
+// StopDeviceMonitor terminates the background wireless ADB heartbeat goroutine, notification watcher, and pending timers.
 func (a *App) StopDeviceMonitor() {
 	a.monitorMu.Lock()
 	stop := a.monitorStop
@@ -510,12 +1252,24 @@ func (a *App) StopDeviceMonitor() {
 	if stop != nil {
 		close(stop)
 	}
+	a.ensureNotificationWatcher(false, "")
+	a.catalogCancelMu.Lock()
+	if a.catalogCancel != nil {
+		a.catalogCancel()
+		a.catalogCancel = nil
+	}
+	a.catalogCancelMu.Unlock()
 	a.mu.Lock()
 	if a.brightTimer != nil {
 		a.brightTimer.Stop()
 		a.brightTimer = nil
 	}
+	if a.volTimer != nil {
+		a.volTimer.Stop()
+		a.volTimer = nil
+	}
 	a.mu.Unlock()
+	a.updateUnreadBadges(0)
 }
 
 // RefreshDeviceAsync polls `adb devices -l` (with mDNS auto-reconnect) off the main thread unless throttled.
@@ -544,38 +1298,389 @@ func (a *App) RefreshDeviceAsync(force bool) {
 
 		a.mu.Lock()
 		resolved := a.resolveDeviceStatusLocked(st)
+		updateMDNS := len(resolved.MDNSServices) > 0 || resolved.State != scrcpy.StateConnected
+		var mdnsCopy []scrcpy.MDNSService
+		if updateMDNS {
+			mdnsCopy = slices.Clone(resolved.MDNSServices)
+			a.lastMDNSServices = mdnsCopy
+		}
 		a.mu.Unlock()
 
 		a.post(func() {
 			a.device.Set(resolved)
+			if updateMDNS {
+				a.mdnsServices.Set(mdnsCopy)
+			}
 			a.refreshingDevice.Set(false)
 		})
+		a.syncKeepUnlocked()
 		if resolved.AutoConnected {
 			a.setFooter("success", "已通过局域网自动重连："+resolved.Text)
 		}
 		if resolved.State == scrcpy.StateConnected {
+			vSeq := a.volSeq.Load()
+			bSeq := a.brightSeq.Load()
 			qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			qs, qErr := scrcpy.QueryDeviceQuickState(qCtx, a.paths, resolved.SelectedSerial)
 			qCancel()
 			if qErr == nil {
-				a.applyQuickState(qs)
+				a.applyFetchedQuickState(qs, vSeq, bSeq)
 			}
+			a.mu.Lock()
+			alreadyInit := a.notifState.Initialized && a.notifState.Serial == resolved.SelectedSerial
+			a.mu.Unlock()
 			if items, nErr := func() ([]scrcpy.DeviceNotification, error) {
 				nCtx, nCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer nCancel()
 				return scrcpy.QueryNotifications(nCtx, a.paths, resolved.SelectedSerial)
-			}(); nErr == nil {
-				a.post(func() { a.notifications.Set(items) })
+			}(); nErr == nil && a.SelectedSerial() == resolved.SelectedSerial {
+				a.applyNotificationsSnapshot(resolved.SelectedSerial, items, alreadyInit)
 			}
+			a.ensureNotificationWatcher(true, resolved.SelectedSerial)
 			a.fetchMissingIconsAsync(nil, false)
+			go a.SyncAppCatalogAsync(false)
 		} else {
-			a.applyQuickState(scrcpy.DeviceQuickState{BatteryLevel: -1, BrightnessPct: 50})
-			a.post(func() { a.notifications.Set(nil) })
+			a.ensureNotificationWatcher(false, "")
+			a.applyQuickState(scrcpy.DeviceQuickState{BatteryLevel: -1, BrightnessPct: 50, VolumePct: -1, VolumeIndex: -1})
+			a.resetNotificationTracking()
+			a.clearBackgroundApps()
 		}
 	}()
 }
 
-// LaunchApp launches app at index in a new scrcpy virtual display window.
+// OpenPhoneFilesDialog opens the Phone Files quick-access dialog and loads recent phone files.
+func (a *App) OpenPhoneFilesDialog() {
+	a.post(func() {
+		a.showPhoneFiles.Set(true)
+	})
+	a.RefreshPhoneFilesAsync("")
+}
+
+// RefreshPhoneFilesAsync fetches recent files for categoryID from the connected device.
+func (a *App) RefreshPhoneFilesAsync(categoryID string) {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	listHook := a.listPhoneFilesHook
+	a.mu.Unlock()
+
+	if strings.TrimSpace(categoryID) != "" {
+		cat := scrcpy.PhoneCategoryByID(categoryID)
+		a.post(func() { a.phoneFileCategory.Set(cat.ID) })
+		categoryID = cat.ID
+	} else {
+		categoryID = a.phoneFileCategory.Peek()
+	}
+	cat := scrcpy.PhoneCategoryByID(categoryID)
+
+	if !connected && listHook == nil {
+		a.post(func() {
+			a.phoneFiles.Set(nil)
+			a.loadingPhoneFiles.Set(false)
+		})
+		return
+	}
+	if disable && listHook == nil {
+		a.post(func() { a.loadingPhoneFiles.Set(false) })
+		return
+	}
+	if !a.fetchingFiles.CompareAndSwap(false, true) {
+		return
+	}
+	a.post(func() { a.loadingPhoneFiles.Set(true) })
+
+	go func() {
+		defer func() {
+			a.fetchingFiles.Store(false)
+			a.post(func() { a.loadingPhoneFiles.Set(false) })
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+		defer cancel()
+
+		var (
+			items []scrcpy.PhoneFileItem
+			err   error
+		)
+		if listHook != nil {
+			items, err = listHook(ctx, serial, cat.Dirs)
+		} else {
+			items, err = scrcpy.ListPhoneFiles(ctx, a.paths, serial, cat.Dirs, 120)
+		}
+		if err != nil {
+			a.setFooter("error", err.Error())
+			return
+		}
+		a.post(func() {
+			a.phoneFiles.Set(items)
+		})
+	}()
+}
+
+func (a *App) resolveDownloadsDir() (string, error) {
+	a.mu.Lock()
+	override := strings.TrimSpace(a.downloadDirOverride)
+	a.mu.Unlock()
+	if override != "" {
+		if err := os.MkdirAll(override, 0o755); err != nil {
+			return "", err
+		}
+		return override, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", errors.New("无法定位本地下载目录。")
+	}
+	dir := filepath.Join(home, "Downloads")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func resolveUniqueDestPath(dir, fileName string) string {
+	base := strings.TrimSpace(filepath.Base(fileName))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "phone-file"
+	}
+	candidate := filepath.Join(dir, base)
+	if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
+		return candidate
+	}
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for i := 1; i <= 999; i++ {
+		next := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+		if _, err := os.Stat(next); errors.Is(err, os.ErrNotExist) {
+			return next
+		}
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, time.Now().Unix(), ext))
+}
+
+// CopyPhoneImageToClipboardAsync pulls a phone image file to a temporary file, converts it to PNG, and copies to clipboard.
+func (a *App) CopyPhoneImageToClipboardAsync(item scrcpy.PhoneFileItem) {
+	if !item.IsImage {
+		a.PullAndSavePhoneFileAsync(item, true)
+		return
+	}
+	a.mu.Lock()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	pullHook := a.pullPhoneFileHook
+	clipHook := a.clipboardWriteImageHook
+	a.mu.Unlock()
+
+	if !connected && pullHook == nil {
+		a.setFooter("error", "请先连接手机后再复制图片")
+		return
+	}
+	if disable && pullHook == nil {
+		a.setFooter("success", "已复制图片到剪贴板："+item.Name)
+		return
+	}
+
+	a.setFooter("info", "正在读取图片："+item.Name+"...")
+	go func() {
+		tmpFile, err := os.CreateTemp("", "scrcpy-clip-*"+filepath.Ext(item.Name))
+		if err != nil {
+			a.setFooter("error", "创建临时文件失败")
+			return
+		}
+		tmpPath := tmpFile.Name()
+		_ = tmpFile.Close()
+		defer os.Remove(tmpPath)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if pullHook != nil {
+			err = pullHook(ctx, serial, item.Path, tmpPath)
+		} else {
+			err = scrcpy.PullPhoneFile(ctx, a.paths, serial, item.Path, tmpPath)
+		}
+		if err != nil {
+			a.setFooter("error", err.Error())
+			return
+		}
+		raw, err := os.ReadFile(tmpPath)
+		if err != nil {
+			a.setFooter("error", "读取拉取的图片失败")
+			return
+		}
+		pngBytes, err := scrcpy.ConvertImageBytesToPNG(raw)
+		if err != nil {
+			a.setFooter("error", err.Error())
+			return
+		}
+		if clipErr := a.writePNGToClipboard(pngBytes, clipHook); clipErr != nil {
+			a.setFooter("error", clipErr.Error())
+			return
+		}
+		a.setFooter("success", "已复制图片到剪贴板："+item.Name)
+	}()
+}
+
+// PullAndSavePhoneFileAsync pulls a file from the phone to the user's Downloads folder and optionally opens or reveals it.
+func (a *App) PullAndSavePhoneFileAsync(item scrcpy.PhoneFileItem, openAfter bool) {
+	a.mu.Lock()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	pullHook := a.pullPhoneFileHook
+	a.mu.Unlock()
+
+	if !connected && pullHook == nil {
+		a.setFooter("error", "请先连接手机后再拉取文件")
+		return
+	}
+	if disable && pullHook == nil {
+		if openAfter {
+			a.setFooter("success", "已拉取并打开："+item.Name)
+		} else {
+			a.setFooter("success", "已保存到下载目录："+item.Name)
+		}
+		return
+	}
+
+	dir, err := a.resolveDownloadsDir()
+	if err != nil {
+		a.setFooter("error", err.Error())
+		return
+	}
+	dest := resolveUniqueDestPath(dir, item.Name)
+	a.setFooter("info", "正在拉取："+item.Name+"...")
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		var pullErr error
+		if pullHook != nil {
+			pullErr = pullHook(ctx, serial, item.Path, dest)
+		} else {
+			pullErr = scrcpy.PullPhoneFile(ctx, a.paths, serial, item.Path, dest)
+		}
+		if pullErr != nil {
+			a.setFooter("error", pullErr.Error())
+			return
+		}
+		if !disable && mygo.App.IsReady() {
+			if openAfter {
+				_ = mygo.Shell.OpenPath(dest)
+			} else {
+				mygo.Shell.ShowItemInFolder(dest)
+			}
+		}
+		if openAfter {
+			a.setFooter("success", "已拉取并打开："+item.Name)
+		} else {
+			a.setFooter("success", "已保存到下载目录："+filepath.Base(dest))
+		}
+	}()
+}
+
+// PickAndPushFilesToPhoneAsync opens a multi-file picker and pushes selected local files to remoteDir.
+func (a *App) PickAndPushFilesToPhoneAsync(remoteDir string) {
+	a.mu.Lock()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	win := a.win
+	a.mu.Unlock()
+	if !connected {
+		a.setFooter("error", "请先连接手机后再发送文件")
+		return
+	}
+	go func() {
+		selected, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:   win,
+			Title:    "选择要发送到手机的文件",
+			Multiple: true,
+		})
+		if err != nil || len(selected) == 0 {
+			return
+		}
+		a.PushFilesToPhoneAsync(selected, remoteDir)
+	}()
+}
+
+// PushFilesToPhoneAsync pushes local regular files into remoteDir on the connected phone via `adb push`.
+func (a *App) PushFilesToPhoneAsync(files []string, remoteDir string) {
+	a.mu.Lock()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	pushHook := a.pushPhoneFileHook
+	a.mu.Unlock()
+
+	cleanDir := strings.TrimRight(strings.TrimSpace(remoteDir), "/")
+	if cleanDir == "" {
+		cleanDir = "/sdcard/Download"
+	}
+
+	var regularFiles []string
+	for _, f := range files {
+		if info, err := os.Stat(f); err == nil && !info.IsDir() {
+			regularFiles = append(regularFiles, f)
+		}
+	}
+	if len(regularFiles) == 0 {
+		if len(files) > 0 {
+			a.setFooter("error", "请拖入文件而非文件夹")
+		}
+		return
+	}
+	if !connected && pushHook == nil {
+		a.setFooter("error", "请先连接手机后再发送文件")
+		return
+	}
+	if disable && pushHook == nil {
+		if len(regularFiles) == 1 {
+			a.setFooter("success", fmt.Sprintf("已发送到手机 %s：%s", cleanDir, filepath.Base(regularFiles[0])))
+		} else {
+			a.setFooter("success", fmt.Sprintf("已发送 %d 个文件到手机 %s", len(regularFiles), cleanDir))
+		}
+		return
+	}
+
+	a.post(func() { a.pushingFiles.Set(true) })
+	a.setFooter("info", fmt.Sprintf("正在发送 %d 个文件到 %s...", len(regularFiles), cleanDir))
+
+	go func() {
+		defer a.post(func() { a.pushingFiles.Set(false) })
+		sentCount := 0
+		var lastName string
+		var lastErr error
+		for _, localPath := range regularFiles {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			var err error
+			if pushHook != nil {
+				_, err = pushHook(ctx, serial, localPath, cleanDir)
+			} else {
+				_, err = scrcpy.PushFileToPhone(ctx, a.paths, serial, localPath, cleanDir)
+			}
+			cancel()
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			sentCount++
+			lastName = filepath.Base(localPath)
+		}
+		if sentCount == 0 && lastErr != nil {
+			a.setFooter("error", lastErr.Error())
+			return
+		}
+		if sentCount == 1 {
+			a.setFooter("success", fmt.Sprintf("已发送到手机 %s：%s", cleanDir, lastName))
+		} else {
+			a.setFooter("success", fmt.Sprintf("已发送 %d 个文件到手机 %s", sentCount, cleanDir))
+		}
+		if a.showPhoneFiles.Peek() {
+			a.RefreshPhoneFilesAsync("")
+		}
+	}()
+}
+
+// LaunchApp launches app at index in a new scrcpy virtual display window (or focuses it if already running).
 func (a *App) LaunchApp(index int, forceNoAudio bool) {
 	a.LaunchAppWithOptions(index, forceNoAudio, false)
 }
@@ -588,20 +1693,55 @@ func (a *App) LaunchAppWithOptions(index int, forceNoAudio, forceTurnScreenOff b
 		return
 	}
 	appEntry := a.cfg.Apps[index]
+	serial := a.selectedSerial
+	var existing *RunningSession
+	if !forceNoAudio && !forceTurnScreenOff {
+		if sess, ok := a.findRunningSessionLocked(serial, appEntry.Package); ok {
+			existing = &sess
+		}
+	}
+	a.mu.Unlock()
+
+	if existing != nil && a.FocusSession(existing.ID) {
+		return
+	}
+	a.LaunchAppFresh(index, forceNoAudio, forceTurnScreenOff, false)
+}
+
+// LaunchAppFresh launches a fresh scrcpy virtual display window for app at index without reusing an existing window.
+func (a *App) LaunchAppFresh(index int, forceNoAudio, forceTurnScreenOff, forceColdStart bool) {
+	wantsAudio := !forceNoAudio
+	a.mu.Lock()
+	if index < 0 || index >= len(a.cfg.Apps) {
+		a.mu.Unlock()
+		return
+	}
+	appEntry := a.cfg.Apps[index]
 	defaults := a.cfg.Defaults
 	serial := a.selectedSerial
+	disableLaunch := a.disableNativeLaunch
+	if appEntry.NoAudio {
+		wantsAudio = false
+	}
+	grantAudio := wantsAudio && !a.hasActiveAudioOwnerLocked(serial)
 	a.mu.Unlock()
 
 	args := scrcpy.BuildAppArgsWithOptions(defaults, appEntry, scrcpy.LaunchOptions{
-		ForceNoAudio:       forceNoAudio,
+		ForceNoAudio:       !grantAudio,
 		ForceTurnScreenOff: forceTurnScreenOff,
+		ForceColdStart:     forceColdStart,
 		Serial:             serial,
 	})
 	label := strings.TrimSpace(appEntry.Name)
 	if label == "" {
 		label = appEntry.Package
 	}
-	a.launchWithArgs(args, label)
+	stopOnClose := config.ResolveStopOnClose(defaults, appEntry)
+	winOpts := scrcpy.BuildAppWindowOptions(defaults, appEntry)
+	if !disableLaunch {
+		winOpts.IconDir = scrcpy.PrepareAppWindowIconDir(a.paths, appEntry, label)
+	}
+	a.launchManaged(args, label, appEntry.Package, serial, stopOnClose, false, grantAudio, wantsAudio, winOpts)
 }
 
 // LaunchMainDisplay mirrors the phone's primary display.
@@ -611,16 +1751,24 @@ func (a *App) LaunchMainDisplay() {
 
 // LaunchMainDisplayWithOptions mirrors the phone's primary display with optional screen-off override.
 func (a *App) LaunchMainDisplayWithOptions(forceTurnScreenOff bool) {
+	wantsAudio := true
 	a.mu.Lock()
 	defaults := a.cfg.Defaults
 	serial := a.selectedSerial
+	disableLaunch := a.disableNativeLaunch
+	grantAudio := !a.hasActiveAudioOwnerLocked(serial)
 	a.mu.Unlock()
 
 	args := scrcpy.BuildMirrorArgsWithOptions(defaults, scrcpy.LaunchOptions{
+		ForceNoAudio:       !grantAudio,
 		ForceTurnScreenOff: forceTurnScreenOff,
 		Serial:             serial,
 	})
-	a.launchWithArgs(args, "手机主屏")
+	winOpts := scrcpy.BuildMirrorWindowOptions(defaults)
+	if !disableLaunch {
+		winOpts.IconDir = scrcpy.PrepareMirrorWindowIconDir(a.paths)
+	}
+	a.launchManaged(args, "手机主屏", "", serial, false, true, grantAudio, wantsAudio, winOpts)
 }
 
 // LaunchNotifications opens the main display mirror and expands the Android notification shade.
@@ -775,15 +1923,24 @@ func (a *App) ScheduleSetBrightness(pct int) {
 		a.brightTimer.Stop()
 		a.brightTimer = nil
 	}
+	bSeq := a.brightSeq.Add(1)
 	if !disable {
+		a.brightPending.Store(true)
 		a.brightTimer = time.AfterFunc(180*time.Millisecond, func() {
+			defer func() {
+				if a.brightSeq.Load() == bSeq {
+					a.brightPending.Store(false)
+				}
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
 			if err := scrcpy.SetBrightnessPct(ctx, a.paths, serial, pct, hasFloat); err != nil {
 				a.setFooter("error", "调节屏幕亮度失败")
 				return
 			}
-			a.setFooter("info", fmt.Sprintf("屏幕亮度 %d%%", pct))
+			if a.brightSeq.Load() == bSeq {
+				a.setFooter("info", fmt.Sprintf("屏幕亮度 %d%%", pct))
+			}
 		})
 	}
 	a.mu.Unlock()
@@ -796,39 +1953,135 @@ func (a *App) ScheduleSetBrightness(pct int) {
 	}
 }
 
-// LaunchNotificationApp opens the notification's app in a virtual display, falling back to main-screen notifications for system items.
+// StepDiscretePct moves curPct one discrete step up (delta > 0) or down (delta < 0)
+// on the step grid within [minPct, maxPct], skipping a grid point closer than step/2
+// so quantized Android levels (e.g. 15-step volume = 33%) always advance monotonically.
+func StepDiscretePct(curPct, delta, minPct, maxPct, step int) int {
+	if step <= 0 {
+		step = 10
+	}
+	cur := max(minPct, min(curPct, maxPct))
+	minDelta := max(1, step/2)
+	if delta > 0 {
+		next := ((cur / step) + 1) * step
+		if next-cur < minDelta {
+			next = min(maxPct, next+step)
+		}
+		return min(maxPct, max(minPct, next))
+	}
+	if delta < 0 {
+		if cur <= step {
+			return minPct
+		}
+		prev := ((cur - 1) / step) * step
+		if cur-prev < minDelta {
+			prev = max(minPct, prev-step)
+		}
+		return max(minPct, min(maxPct, prev))
+	}
+	return cur
+}
+
+// StepBrightness steps screen brightness one discrete 10% level up (delta > 0) or down (delta < 0).
+func (a *App) StepBrightness(delta int) {
+	a.mu.Lock()
+	cur := a.lastQuickState.BrightnessPct
+	a.mu.Unlock()
+	if cur < 0 {
+		cur = 50
+	}
+	next := StepDiscretePct(cur, delta, 5, 100, 10)
+	a.ScheduleSetBrightness(next)
+}
+
+// StepVolume steps media volume one native discrete level up (delta > 0) or down (delta < 0).
+func (a *App) StepVolume(delta int) {
+	a.mu.Lock()
+	qs := a.lastQuickState
+	a.mu.Unlock()
+	volMin, volMax := qs.VolumeMin, qs.VolumeMax
+	if volMax <= volMin {
+		volMin, volMax = 0, 15
+	}
+	steps := scrcpy.VolumeNativeSteps(volMin, volMax)
+	cur := steps / 2
+	if qs.VolumeMuted {
+		cur = 0
+	} else if qs.VolumeKnown && qs.VolumeIndex >= volMin {
+		cur = scrcpy.VolumeLevelForIndex(qs.VolumeIndex, volMin, volMax)
+	}
+	next := max(0, min(cur+delta, steps))
+	a.ScheduleSetVolumeLevel(next)
+}
+
+// LaunchNotificationApp focuses an existing window or opens the notification's app in a virtual display,
+// falling back to main-screen notifications for system items.
 func (a *App) LaunchNotificationApp(n scrcpy.DeviceNotification) {
 	pkg := strings.TrimSpace(n.Package)
 	if n.IsSystem || !scrcpy.IsValidPackageName(pkg) {
 		a.LaunchNotifications()
 		return
 	}
+	a.LaunchPackageApp(pkg, n.ChannelName)
+}
+
+// LaunchPackageApp focuses an existing window or opens pkg in an adapted virtual display.
+func (a *App) LaunchPackageApp(pkg, fallbackLabel string) {
+	cleanPkg := strings.TrimSpace(pkg)
+	if !scrcpy.IsValidPackageName(cleanPkg) {
+		return
+	}
 
 	a.mu.Lock()
 	matchedIdx := -1
 	for i, entry := range a.cfg.Apps {
-		if strings.EqualFold(strings.TrimSpace(entry.Package), pkg) {
+		if strings.EqualFold(strings.TrimSpace(entry.Package), cleanPkg) {
 			matchedIdx = i
 			break
 		}
 	}
 	defaults := a.cfg.Defaults
 	serial := a.selectedSerial
+	catalogLabel := a.resolveCatalogAppNameLocked(cleanPkg, fallbackLabel)
+	var existing *RunningSession
+	if sess, ok := a.findRunningSessionLocked(serial, cleanPkg); ok {
+		existing = &sess
+	}
 	a.mu.Unlock()
 
-	if matchedIdx >= 0 {
-		a.LaunchApp(matchedIdx, false)
+	if existing != nil && a.FocusSession(existing.ID) {
 		return
 	}
 
-	label := fallbackAppName(pkg, n.ChannelName)
-	args := scrcpy.BuildAppArgsWithOptions(defaults, config.AppEntry{
+	if matchedIdx >= 0 {
+		a.LaunchAppFresh(matchedIdx, false, false, false)
+		return
+	}
+
+	label := strings.TrimSpace(catalogLabel)
+	if label == "" {
+		label = cleanPkg
+	}
+	entry := config.AppEntry{
 		Name:    label,
-		Package: pkg,
-	}, scrcpy.LaunchOptions{
-		Serial: serial,
+		Package: cleanPkg,
+	}
+	wantsAudio := true
+	a.mu.Lock()
+	disableLaunch := a.disableNativeLaunch
+	grantAudio := !a.hasActiveAudioOwnerLocked(serial)
+	a.mu.Unlock()
+
+	args := scrcpy.BuildAppArgsWithOptions(defaults, entry, scrcpy.LaunchOptions{
+		ForceNoAudio: !grantAudio,
+		Serial:       serial,
 	})
-	a.launchWithArgs(args, label)
+	stopOnClose := config.ResolveStopOnClose(defaults, entry)
+	winOpts := scrcpy.BuildAppWindowOptions(defaults, entry)
+	if !disableLaunch {
+		winOpts.IconDir = scrcpy.PrepareAppWindowIconDir(a.paths, entry, label)
+	}
+	a.launchManaged(args, label, cleanPkg, serial, stopOnClose, false, grantAudio, wantsAudio, winOpts)
 }
 
 func formatRelativeTime(whenMs int64, now time.Time) string {
@@ -886,6 +2139,149 @@ func (a *App) runDeviceQuickAction(successKind, successMsg, failMsg string, fn f
 	}()
 }
 
+// ScheduleSetVolumeLevel updates media volume state immediately by native discrete level and debounces ADB writes by 180ms.
+func (a *App) ScheduleSetVolumeLevel(level int) {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	serial := a.selectedSerial
+	st := a.lastQuickState
+	volMin, volMax := st.VolumeMin, st.VolumeMax
+	if volMax <= volMin {
+		volMin, volMax = 0, 15
+		st.VolumeMin, st.VolumeMax = volMin, volMax
+	}
+	steps := scrcpy.VolumeNativeSteps(volMin, volMax)
+	if level < 0 {
+		level = 0
+	} else if level > steps {
+		level = steps
+	}
+	idx := scrcpy.VolumeIndexForLevel(level, volMin, volMax)
+	pct := scrcpy.VolumePctForIndex(idx, volMin, volMax)
+	if level > 0 {
+		a.lastNonZeroVolumeLevel = level
+		if pct > 0 {
+			a.lastNonZeroVolumePct = pct
+		}
+		st.StreamMutedFlag = false
+	}
+	st.VolumeKnown = true
+	st.VolumeIndex = idx
+	st.VolumePct = pct
+	st.VolumeMuted = level == 0
+	a.lastQuickState = st
+	if a.volTimer != nil {
+		a.volTimer.Stop()
+		a.volTimer = nil
+	}
+	seq := a.volSeq.Add(1)
+	if !disable {
+		a.volPending.Store(true)
+		a.volTimer = time.AfterFunc(180*time.Millisecond, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			res, err := scrcpy.SetMediaVolumeLevel(ctx, a.paths, serial, level, volMin, volMax)
+			if a.volSeq.Load() == seq {
+				a.volPending.Store(false)
+			}
+			if err != nil {
+				if res.VolumeKnown {
+					a.applyVolumeResultIfCurrent(seq, res)
+				}
+				a.setFooter("error", err.Error())
+				return
+			}
+			shownLevel, shownSteps := level, steps
+			if res.VolumeKnown {
+				a.applyVolumeResultIfCurrent(seq, res)
+				shownLevel = scrcpy.VolumeLevelForIndex(res.VolumeIndex, res.VolumeMin, res.VolumeMax)
+				shownSteps = scrcpy.VolumeNativeSteps(res.VolumeMin, res.VolumeMax)
+			}
+			if a.volSeq.Load() == seq {
+				a.setFooter("info", fmt.Sprintf("媒体音量 %d/%d", shownLevel, shownSteps))
+			}
+		})
+	}
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.quickState.Set(st)
+	})
+	if disable {
+		a.setFooter("info", fmt.Sprintf("媒体音量 %d/%d", level, steps))
+	}
+}
+
+// ScheduleSetVolume updates media volume state immediately and debounces ADB writes by 180ms.
+func (a *App) ScheduleSetVolume(pct int) {
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	serial := a.selectedSerial
+	st := a.lastQuickState
+	volMin, volMax := st.VolumeMin, st.VolumeMax
+	if volMax <= volMin {
+		volMin, volMax = 0, 15
+		st.VolumeMin, st.VolumeMax = volMin, volMax
+	}
+	st.VolumeKnown = true
+	st.VolumePct = pct
+	st.VolumeMuted = pct == 0
+	if pct > 0 {
+		a.lastNonZeroVolumePct = pct
+		st.StreamMutedFlag = false
+	}
+	st.VolumeIndex = scrcpy.VolumeIndexForPct(pct, volMin, volMax)
+	if lvl := scrcpy.VolumeLevelForIndex(st.VolumeIndex, volMin, volMax); lvl > 0 {
+		a.lastNonZeroVolumeLevel = lvl
+	}
+	a.lastQuickState = st
+	if a.volTimer != nil {
+		a.volTimer.Stop()
+		a.volTimer = nil
+	}
+	seq := a.volSeq.Add(1)
+	if !disable {
+		a.volPending.Store(true)
+		a.volTimer = time.AfterFunc(180*time.Millisecond, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			res, err := scrcpy.SetMediaVolumePct(ctx, a.paths, serial, pct, volMin, volMax)
+			if a.volSeq.Load() == seq {
+				a.volPending.Store(false)
+			}
+			if err != nil {
+				if res.VolumeKnown {
+					a.applyVolumeResultIfCurrent(seq, res)
+				}
+				a.setFooter("error", err.Error())
+				return
+			}
+			shownPct := pct
+			if res.VolumeKnown {
+				a.applyVolumeResultIfCurrent(seq, res)
+				shownPct = res.VolumePct
+			}
+			if a.volSeq.Load() == seq {
+				a.setFooter("info", fmt.Sprintf("媒体音量 %d%%", shownPct))
+			}
+		})
+	}
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.quickState.Set(st)
+	})
+	if disable {
+		a.setFooter("info", fmt.Sprintf("媒体音量 %d%%", pct))
+	}
+}
+
 // AdjustVolumeAsync sends a volume up or down key event to the active device.
 func (a *App) AdjustVolumeAsync(delta int) {
 	msg := "音量 +"
@@ -893,13 +2289,115 @@ func (a *App) AdjustVolumeAsync(delta int) {
 		msg = "音量 -"
 	}
 	a.runDeviceQuickAction("info", msg, "调节音量失败", func(ctx context.Context, p *paths.Paths, serial string) error {
-		return scrcpy.AdjustVolume(ctx, p, serial, delta)
+		if err := scrcpy.AdjustVolume(ctx, p, serial, delta); err != nil {
+			return err
+		}
+		a.RefreshQuickStateAsync()
+		return nil
 	})
 }
 
 // ToggleMuteAsync toggles device audio mute state.
 func (a *App) ToggleMuteAsync() {
-	a.runDeviceQuickAction("info", "已切换静音", "切换静音失败", scrcpy.ToggleMute)
+	a.mu.Lock()
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	prev := a.lastQuickState
+	volMin, volMax := prev.VolumeMin, prev.VolumeMax
+	if volMax <= volMin {
+		volMin, volMax = 0, 15
+	}
+	steps := scrcpy.VolumeNativeSteps(volMin, volMax)
+	curLevel := scrcpy.VolumeLevelForIndex(prev.VolumeIndex, volMin, volMax)
+	isMuted := prev.VolumeMuted || (prev.VolumeKnown && curLevel == 0)
+	nextMuted := !isMuted
+	if nextMuted && prev.VolumeKnown {
+		if prev.VolumePct > 0 {
+			a.lastNonZeroVolumePct = prev.VolumePct
+		}
+		if curLevel > 0 {
+			a.lastNonZeroVolumeLevel = curLevel
+		}
+	}
+	restoreLevel := a.lastNonZeroVolumeLevel
+	if restoreLevel <= 0 && a.lastNonZeroVolumePct > 0 {
+		restoreLevel = scrcpy.VolumeLevelForIndex(scrcpy.VolumeIndexForPct(a.lastNonZeroVolumePct, volMin, volMax), volMin, volMax)
+	}
+	if restoreLevel <= 0 {
+		restoreLevel = max(1, steps/2)
+	}
+	restoreLevel = min(restoreLevel, steps)
+
+	updated := prev
+	updated.VolumeMuted = nextMuted
+	if nextMuted {
+		if prev.VolumeKnown {
+			updated.VolumePct = 0
+			updated.VolumeIndex = volMin
+		}
+	} else {
+		updated.StreamMutedFlag = false
+		if prev.VolumeKnown {
+			idx := scrcpy.VolumeIndexForLevel(restoreLevel, volMin, volMax)
+			updated.VolumeIndex = idx
+			updated.VolumePct = scrcpy.VolumePctForIndex(idx, volMin, volMax)
+		}
+	}
+	a.lastQuickState = updated
+	if a.volTimer != nil {
+		a.volTimer.Stop()
+		a.volTimer = nil
+	}
+	seq := a.volSeq.Add(1)
+	if !disable {
+		a.volPending.Store(true)
+	}
+	a.mu.Unlock()
+
+	msg := "已取消静音"
+	if nextMuted {
+		msg = "已开启静音"
+	}
+
+	a.post(func() {
+		a.quickState.Set(updated)
+	})
+
+	if disable {
+		a.setFooter("info", msg)
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		if !nextMuted && prev.StreamMutedFlag {
+			_ = scrcpy.ToggleMute(ctx, a.paths, serial)
+		}
+		targetLevel := 0
+		if !nextMuted {
+			targetLevel = restoreLevel
+		}
+		res, err := scrcpy.SetMediaVolumeLevel(ctx, a.paths, serial, targetLevel, volMin, volMax)
+		if a.volSeq.Load() == seq {
+			a.volPending.Store(false)
+		}
+		if err != nil {
+			if res.VolumeKnown {
+				a.applyVolumeResultIfCurrent(seq, res)
+			} else if a.volSeq.Load() == seq {
+				a.applyQuickState(prev)
+			}
+			a.setFooter("error", err.Error())
+			return
+		}
+		if res.VolumeKnown {
+			a.applyVolumeResultIfCurrent(seq, res)
+		}
+		if a.volSeq.Load() == seq {
+			a.setFooter("info", msg)
+		}
+	}()
 }
 
 // MediaPlayPauseAsync sends a media play/pause key event to the active device.
@@ -907,9 +2405,783 @@ func (a *App) MediaPlayPauseAsync() {
 	a.runDeviceQuickAction("info", "已切换播放/暂停", "媒体控制失败", scrcpy.MediaPlayPause)
 }
 
-// SleepDeviceAsync puts the active device to sleep via idempotent KEYCODE_SLEEP.
+// SleepDeviceAsync stops keep-unlocked (if active) and puts the active device to sleep via KEYCODE_SLEEP.
 func (a *App) SleepDeviceAsync() {
+	a.mu.Lock()
+	if len(a.sessions) > 0 {
+		a.keepUnlockedOverride = -1
+	} else {
+		a.keepUnlockedOverride = 0
+	}
+	cancel := a.stopKeepUnlockedLocked()
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.post(func() {
+		a.keepUnlockedActive.Set(false)
+		a.keepUnlockedRemainMin.Set(0)
+	})
 	a.runDeviceQuickAction("info", "已发送锁屏休眠指令", "发送锁屏休眠失败", scrcpy.SleepDevice)
+}
+
+func (a *App) activeKeepUnlockedSerialLocked() string {
+	if target, hasTarget := a.pickActiveInputTargetLocked(); hasTarget && strings.TrimSpace(target.Serial) != "" {
+		return target.Serial
+	}
+	for i := len(a.sessions) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(a.sessions[i].Serial); s != "" {
+			return s
+		}
+	}
+	return a.selectedSerial
+}
+
+func (a *App) defaultKeepUnlockedTempMinutesLocked() int {
+	if m := config.NormalizeKeepUnlockedMinutes(a.cfg.Defaults.KeepUnlockedMinutes); m > 0 {
+		return m
+	}
+	return 30
+}
+
+func (a *App) stopKeepUnlockedLocked() context.CancelFunc {
+	cancel := a.keepUnlockedCancel
+	a.keepUnlockedCancel = nil
+	a.keepUnlockedSeq++
+	a.keepUnlockedSerial = ""
+	a.keepUnlockedUntil = time.Time{}
+	a.keepUnlockedMins = 0
+	a.keepUnlockedHadSession = false
+	return cancel
+}
+
+// StopKeepUnlocked stops any active screen-bright WakeLock session and restores normal auto-lock behavior.
+func (a *App) StopKeepUnlocked(notify bool) {
+	a.mu.Lock()
+	hadActive := a.keepUnlockedCancel != nil
+	cancel := a.stopKeepUnlockedLocked()
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.post(func() {
+		a.keepUnlockedActive.Set(false)
+		a.keepUnlockedRemainMin.Set(0)
+	})
+	if notify && hadActive {
+		a.setFooter("info", "已关闭息屏防锁屏")
+	}
+}
+
+func (a *App) startKeepUnlockedLocked(serial string, minutes int, hadSession bool, notifyStart bool) {
+	if prev := a.stopKeepUnlockedLocked(); prev != nil {
+		prev()
+	}
+	mins := config.NormalizeKeepUnlockedMinutes(minutes)
+	if mins <= 0 {
+		mins = 30
+	}
+	dur := time.Duration(mins) * time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	a.keepUnlockedSeq++
+	seq := a.keepUnlockedSeq
+	until := time.Now().Add(dur)
+	a.keepUnlockedCancel = cancel
+	a.keepUnlockedSerial = serial
+	a.keepUnlockedUntil = until
+	a.keepUnlockedMins = mins
+	a.keepUnlockedHadSession = hadSession
+
+	hook := a.keepUnlockedHook
+	disableDev := a.disableDeviceActions
+	pathsRef := a.paths
+
+	onAcquired := func() {
+		a.mu.Lock()
+		stillCur := a.keepUnlockedSeq == seq && ctx.Err() == nil
+		a.mu.Unlock()
+		if !stillCur {
+			return
+		}
+		a.post(func() {
+			a.mu.Lock()
+			ok := a.keepUnlockedSeq == seq && ctx.Err() == nil
+			a.mu.Unlock()
+			if !ok {
+				return
+			}
+			a.keepUnlockedActive.Set(true)
+			a.keepUnlockedRemainMin.Set(mins)
+		})
+		if notifyStart {
+			if a.inputDeviceLocked.Peek() {
+				a.setFooter("info", fmt.Sprintf("已开启息屏防锁屏（%d分钟）；请先解锁一次手机后生效", mins))
+			} else {
+				a.setFooter("info", fmt.Sprintf("已开启息屏防锁屏（%d分钟，不改系统设置）", mins))
+			}
+		}
+	}
+
+	go func() {
+		defer cancel()
+
+		tickDone := make(chan struct{})
+		go func() {
+			t := time.NewTicker(30 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tickDone:
+					return
+				case <-t.C:
+					rem := scrcpy.ComputeKeepUnlockedRemainingMinutes(until, time.Now())
+					a.post(func() {
+						a.mu.Lock()
+						stillCur := a.keepUnlockedSeq == seq && ctx.Err() == nil
+						a.mu.Unlock()
+						if stillCur {
+							a.keepUnlockedRemainMin.Set(rem)
+						}
+					})
+				}
+			}
+		}()
+
+		var err error
+		switch {
+		case hook != nil:
+			err = hook(ctx, serial, dur, onAcquired)
+		case disableDev:
+			onAcquired()
+			timer := time.NewTimer(dur)
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
+		default:
+			err = scrcpy.RunKeepUnlocked(ctx, pathsRef, serial, dur, onAcquired)
+		}
+		close(tickDone)
+
+		wasCanceled := ctx.Err() != nil
+		a.mu.Lock()
+		stillCur := a.keepUnlockedSeq == seq
+		if stillCur {
+			a.keepUnlockedCancel = nil
+			a.keepUnlockedSerial = ""
+			a.keepUnlockedUntil = time.Time{}
+			a.keepUnlockedMins = 0
+			a.keepUnlockedHadSession = false
+			if !wasCanceled && err == nil {
+				a.keepUnlockedOverride = 0
+			}
+		}
+		a.mu.Unlock()
+
+		if !stillCur {
+			return
+		}
+		a.post(func() {
+			a.mu.Lock()
+			ok := a.keepUnlockedSeq == seq && a.keepUnlockedCancel == nil
+			a.mu.Unlock()
+			if ok {
+				a.keepUnlockedActive.Set(false)
+				a.keepUnlockedRemainMin.Set(0)
+			}
+		})
+		if !wasCanceled {
+			if err != nil {
+				a.setFooter("error", "开启息屏防锁屏失败："+err.Error())
+			} else {
+				a.setFooter("info", "息屏防锁屏定时已结束，手机将恢复自动锁屏")
+			}
+		}
+	}()
+}
+
+// ToggleKeepUnlockedTempAsync temporarily enables or disables keep-unlocked WakeLock protection on the active phone.
+func (a *App) ToggleKeepUnlockedTempAsync() {
+	a.mu.Lock()
+	if a.keepUnlockedCancel != nil {
+		if len(a.sessions) > 0 {
+			a.keepUnlockedOverride = -1
+		} else {
+			a.keepUnlockedOverride = 0
+		}
+		cancel := a.stopKeepUnlockedLocked()
+		a.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		a.post(func() {
+			a.keepUnlockedActive.Set(false)
+			a.keepUnlockedRemainMin.Set(0)
+		})
+		a.setFooter("info", "已关闭息屏防锁屏")
+		return
+	}
+	if a.quitting.Load() || a.lastDevice.State != scrcpy.StateConnected {
+		a.mu.Unlock()
+		a.setFooter("info", "请先连接手机")
+		return
+	}
+	serial := a.activeKeepUnlockedSerialLocked()
+	mins := a.defaultKeepUnlockedTempMinutesLocked()
+	a.keepUnlockedOverride = 1
+	a.startKeepUnlockedLocked(serial, mins, len(a.sessions) > 0, true)
+	a.mu.Unlock()
+}
+
+func (a *App) syncKeepUnlocked() {
+	a.mu.Lock()
+	quitting := a.quitting.Load()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	if quitting || !connected {
+		cancel := a.stopKeepUnlockedLocked()
+		a.keepUnlockedOverride = 0
+		a.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		a.post(func() {
+			a.keepUnlockedActive.Set(false)
+			a.keepUnlockedRemainMin.Set(0)
+		})
+		return
+	}
+
+	hasSessions := len(a.sessions) > 0
+	active := a.keepUnlockedCancel != nil
+	if hasSessions && active {
+		a.keepUnlockedHadSession = true
+	}
+
+	if !hasSessions {
+		if active && (a.keepUnlockedHadSession || a.keepUnlockedOverride != 1) {
+			cancel := a.stopKeepUnlockedLocked()
+			a.keepUnlockedOverride = 0
+			a.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			a.post(func() {
+				a.keepUnlockedActive.Set(false)
+				a.keepUnlockedRemainMin.Set(0)
+			})
+			return
+		}
+		if !active {
+			a.keepUnlockedOverride = 0
+		}
+		a.mu.Unlock()
+		return
+	}
+
+	wantSerial := a.activeKeepUnlockedSerialLocked()
+	defMins := config.NormalizeKeepUnlockedMinutes(a.cfg.Defaults.KeepUnlockedMinutes)
+	if active {
+		if wantSerial != a.keepUnlockedSerial {
+			mins := defMins
+			if mins <= 0 || a.keepUnlockedOverride == 1 {
+				if rem := scrcpy.ComputeKeepUnlockedRemainingMinutes(a.keepUnlockedUntil, time.Now()); rem > 0 {
+					mins = config.NormalizeKeepUnlockedMinutes(a.keepUnlockedMins)
+					if mins <= 0 {
+						mins = a.defaultKeepUnlockedTempMinutesLocked()
+					}
+				} else {
+					mins = a.defaultKeepUnlockedTempMinutesLocked()
+				}
+			}
+			a.startKeepUnlockedLocked(wantSerial, mins, true, false)
+		}
+		a.mu.Unlock()
+		return
+	}
+
+	if a.keepUnlockedOverride != -1 && defMins > 0 {
+		a.startKeepUnlockedLocked(wantSerial, defMins, true, false)
+	}
+	a.mu.Unlock()
+}
+
+func sessionDisplayLabel(rs RunningSession) string {
+	label := strings.TrimSpace(rs.Label)
+	if label == "" {
+		label = strings.TrimSpace(rs.Package)
+	}
+	if label == "" {
+		label = "手机主屏"
+	}
+	return label
+}
+
+func (a *App) pickActiveInputTargetLocked() (RunningSession, bool) {
+	eligible := make([]RunningSession, 0, len(a.sessions))
+	for _, rs := range a.sessions {
+		if rs.mockLive && !a.trackMockSessions {
+			continue
+		}
+		eligible = append(eligible, rs)
+	}
+	if len(eligible) == 0 {
+		return RunningSession{}, false
+	}
+	if a.lastActiveDockHWND != 0 {
+		for _, rs := range eligible {
+			if rs.HWND == a.lastActiveDockHWND {
+				return rs, true
+			}
+		}
+	}
+	if !a.trackMockSessions {
+		targets := make([]scrcpy.WindowTarget, len(eligible))
+		for i, rs := range eligible {
+			targets[i] = scrcpy.WindowTarget{HWND: rs.HWND, PID: rs.PID}
+		}
+		if idx := scrcpy.PickPreferredWindowTarget(targets); idx >= 0 {
+			return eligible[idx], true
+		}
+	}
+	return eligible[len(eligible)-1], true
+}
+
+// RefreshInputLockStateAsync refreshes whether the active Android device is currently keyguard-locked.
+func (a *App) RefreshInputLockStateAsync() {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	lockHook := a.queryDeviceLockHook
+	target, hasTarget := a.pickActiveInputTargetLocked()
+	serial := a.selectedSerial
+	if hasTarget && strings.TrimSpace(target.Serial) != "" {
+		serial = target.Serial
+	}
+	a.mu.Unlock()
+
+	if lockHook != nil {
+		locked, known := lockHook(context.Background(), serial)
+		a.post(func() {
+			if known {
+				a.inputDeviceLocked.Set(locked)
+				if !locked {
+					a.inputNotice.Set("")
+				}
+			}
+		})
+		return
+	}
+	if disable || !connected {
+		a.post(func() {
+			a.inputDeviceLocked.Set(false)
+			if !connected {
+				a.inputNotice.Set("")
+			}
+		})
+		return
+	}
+	if !a.fetchingInputLock.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.fetchingInputLock.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		locked, known := scrcpy.QueryDeviceLockState(ctx, a.paths, serial)
+		a.post(func() {
+			a.mu.Lock()
+			stillConnected := a.lastDevice.State == scrcpy.StateConnected
+			a.mu.Unlock()
+			if !stillConnected {
+				a.inputDeviceLocked.Set(false)
+				a.inputNotice.Set("")
+				return
+			}
+			if known {
+				a.inputDeviceLocked.Set(locked)
+				if !locked {
+					a.inputNotice.Set("")
+				}
+			}
+		})
+	}()
+}
+
+// SendTextToActiveScrcpy copies text to the host clipboard and triggers lock-aware paste or key injection into the active scrcpy window.
+func (a *App) SendTextToActiveScrcpy(raw string) bool {
+	return a.submitTextToActiveScrcpy(raw, nil)
+}
+
+func (a *App) submitTextToActiveScrcpy(raw string, onClear func()) bool {
+	text := strings.TrimRight(raw, "\r\n")
+	if strings.TrimSpace(text) == "" {
+		return false
+	}
+	if !a.submittingInput.CompareAndSwap(false, true) {
+		return false
+	}
+
+	a.mu.Lock()
+	copyHook := a.copyTextHook
+	pasteHook := a.pasteToWindowHook
+	injectHook := a.injectTextToWindowHook
+	lockHook := a.queryDeviceLockHook
+	disableDev := a.disableDeviceActions
+	target, hasTarget := a.pickActiveInputTargetLocked()
+	serial := a.selectedSerial
+	if hasTarget && strings.TrimSpace(target.Serial) != "" {
+		serial = target.Serial
+	}
+	flyoutSeq := a.flyoutSeq
+	a.mu.Unlock()
+
+	if copyHook != nil {
+		if err := copyHook(text); err != nil {
+			a.submittingInput.Store(false)
+			a.setFooter("error", "写入剪贴板失败："+err.Error())
+			return false
+		}
+	} else if mygo.App.IsReady() {
+		if err := mygo.Clipboard.Write(transfer.TextData(text)); err != nil {
+			a.submittingInput.Store(false)
+			a.setFooter("error", "写入剪贴板失败："+err.Error())
+			return false
+		}
+		_ = mygo.Clipboard.Flush()
+	} else {
+		a.submittingInput.Store(false)
+		a.setFooter("error", "剪贴板不可用")
+		return false
+	}
+
+	if !hasTarget {
+		a.inputNotice.Set("")
+		if onClear != nil {
+			onClear()
+		}
+		a.CloseFloatingFlyout()
+		a.submittingInput.Store(false)
+		a.setFooter("info", "已复制到剪贴板（打开投屏窗口后按 Alt+V 粘贴）")
+		return true
+	}
+
+	finishOnUI := func(locked, known bool) bool {
+		asciiOnly := scrcpy.IsASCIIInjectableText(text)
+		label := sessionDisplayLabel(target)
+		if known && locked && !asciiOnly {
+			a.inputDeviceLocked.Set(true)
+			a.inputSubmitting.Set(false)
+			a.inputNotice.Set("手机已锁屏，系统禁止粘贴中文（已复制）；解锁手机后按 Enter 重试")
+			a.footerKind.Set("info")
+			a.footerTip.Set("手机已锁屏，已复制中文；请解锁手机后重试")
+			a.submittingInput.Store(false)
+			return false
+		}
+
+		useKeyInject := known && locked && asciiOnly
+		if known {
+			a.inputDeviceLocked.Set(locked)
+		}
+		a.inputNotice.Set("")
+		a.inputSubmitting.Set(false)
+		if onClear != nil {
+			onClear()
+		}
+
+		if pasteHook != nil || injectHook != nil {
+			a.CloseFloatingFlyout()
+			a.submittingInput.Store(false)
+			if useKeyInject {
+				if injectHook != nil && injectHook(target.HWND, target.PID) {
+					a.setFooter("success", "已按键输入到 "+label+"（锁屏兼容）")
+				} else {
+					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+Shift+V 输入")
+				}
+			} else {
+				if pasteHook != nil && pasteHook(target.HWND, target.PID) {
+					a.setFooter("success", "已粘贴到 "+label)
+				} else {
+					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+V 粘贴")
+				}
+			}
+			return true
+		}
+
+		// Transfer foreground permission to the scrcpy window before closing our flyout.
+		scrcpy.FocusWindow(target.HWND, target.PID)
+		a.CloseFloatingFlyout()
+
+		hwnd, pid := target.HWND, target.PID
+		go func() {
+			defer a.submittingInput.Store(false)
+			if useKeyInject {
+				if scrcpy.FocusAndInjectTextToWindow(hwnd, pid) {
+					a.setFooter("success", "已按键输入到 "+label+"（锁屏兼容）")
+				} else {
+					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+Shift+V 输入")
+				}
+				return
+			}
+			if scrcpy.FocusAndPasteToWindow(hwnd, pid) {
+				a.setFooter("success", "已粘贴到 "+label)
+			} else {
+				a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+V 粘贴")
+			}
+		}()
+		return true
+	}
+
+	if lockHook != nil {
+		locked, known := lockHook(context.Background(), serial)
+		return finishOnUI(locked, known)
+	}
+	if disableDev || pasteHook != nil || injectHook != nil || !mygo.App.IsReady() {
+		return finishOnUI(false, false)
+	}
+
+	a.inputSubmitting.Set(true)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		locked, known := scrcpy.QueryDeviceLockState(ctx, a.paths, serial)
+		cancel()
+		a.post(func() {
+			a.mu.Lock()
+			stillOpen := a.flyoutSeq == flyoutSeq
+			a.mu.Unlock()
+			if !stillOpen {
+				a.inputSubmitting.Set(false)
+				a.submittingInput.Store(false)
+				return
+			}
+			_ = finishOnUI(locked, known)
+		})
+	}()
+	return true
+}
+
+func (a *App) writePNGToClipboard(pngBytes []byte, clipHook func([]byte) error) error {
+	if !scrcpy.IsValidPNG(pngBytes) {
+		return errors.New("截屏数据无效，请重试")
+	}
+	if clipHook != nil {
+		if err := clipHook(pngBytes); err != nil {
+			return errors.New("写入剪贴板失败")
+		}
+		return nil
+	}
+	if err := mygo.Clipboard.WriteImage(pngBytes); err != nil {
+		return errors.New("写入剪贴板失败")
+	}
+	return nil
+}
+
+// CaptureScreenshotToClipboardAsync captures the preferred running scrcpy window if active,
+// falling back to ADB full-screen screencap, and writes the PNG image to the OS clipboard.
+func (a *App) CaptureScreenshotToClipboardAsync() {
+	a.mu.Lock()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	captureHook := a.screenshotCaptureHook
+	winCapHook := a.windowCaptureHook
+	clipHook := a.clipboardWriteImageHook
+	sessions := append([]RunningSession(nil), a.sessions...)
+	a.mu.Unlock()
+	if !connected && len(sessions) == 0 {
+		a.setFooter("error", "请先连接手机后再截屏")
+		return
+	}
+	if !a.capturingScreenshot.CompareAndSwap(false, true) {
+		return
+	}
+	a.post(func() { a.capturingShotSig.Set(true) })
+
+	if disable && captureHook == nil && winCapHook == nil {
+		a.capturingScreenshot.Store(false)
+		a.post(func() { a.capturingShotSig.Set(false) })
+		if len(sessions) > 0 {
+			a.setFooter("success", fmt.Sprintf("已截取「%s」画面并复制到剪贴板", sessionDisplayLabel(sessions[len(sessions)-1])))
+		} else {
+			a.setFooter("success", "已截屏并复制到剪贴板")
+		}
+		return
+	}
+
+	a.setFooter("info", "正在截取画面...")
+	go func() {
+		defer func() {
+			a.capturingScreenshot.Store(false)
+			a.post(func() { a.capturingShotSig.Set(false) })
+		}()
+
+		var targetSess *RunningSession
+		if len(sessions) > 0 && (winCapHook != nil || !disable) {
+			if winCapHook != nil {
+				cp := sessions[len(sessions)-1]
+				targetSess = &cp
+			} else {
+				targets := make([]scrcpy.WindowTarget, len(sessions))
+				for i, s := range sessions {
+					targets[i] = scrcpy.WindowTarget{HWND: s.HWND, PID: s.PID}
+				}
+				if idx := scrcpy.PickPreferredWindowTarget(targets); idx >= 0 && idx < len(sessions) {
+					cp := sessions[idx]
+					targetSess = &cp
+				}
+			}
+		}
+
+		if targetSess != nil {
+			var (
+				pngBytes []byte
+				err      error
+			)
+			if winCapHook != nil {
+				pngBytes, err = winCapHook(targetSess.HWND, targetSess.PID)
+			} else {
+				pngBytes, err = scrcpy.CaptureWindowClientPNG(targetSess.HWND, targetSess.PID)
+			}
+			if err == nil && scrcpy.IsValidPNG(pngBytes) {
+				if clipErr := a.writePNGToClipboard(pngBytes, clipHook); clipErr != nil {
+					a.setFooter("error", clipErr.Error())
+					return
+				}
+				a.setFooter("success", fmt.Sprintf("已截取「%s」画面并复制到剪贴板", sessionDisplayLabel(*targetSess)))
+				return
+			}
+		}
+
+		if !connected && captureHook == nil {
+			a.setFooter("error", "未找到可截取的活动窗口或已连接的手机")
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+		defer cancel()
+
+		var (
+			pngBytes []byte
+			err      error
+		)
+		if captureHook != nil {
+			pngBytes, err = captureHook(ctx, serial)
+		} else {
+			pngBytes, err = scrcpy.CaptureScreenshotPNG(ctx, a.paths, serial)
+		}
+		if err != nil {
+			a.setFooter("error", err.Error())
+			return
+		}
+		if clipErr := a.writePNGToClipboard(pngBytes, clipHook); clipErr != nil {
+			a.setFooter("error", clipErr.Error())
+			return
+		}
+		a.setFooter("success", "已截屏并复制到剪贴板")
+	}()
+}
+
+// CaptureSessionScreenshotAsync captures the specified running scrcpy window as PNG to the OS clipboard.
+func (a *App) CaptureSessionScreenshotAsync(sessionID int64) {
+	a.mu.Lock()
+	var found *RunningSession
+	for _, s := range a.sessions {
+		if s.ID == sessionID {
+			cp := s
+			found = &cp
+			break
+		}
+	}
+	disable := a.disableDeviceActions
+	winCapHook := a.windowCaptureHook
+	clipHook := a.clipboardWriteImageHook
+	a.mu.Unlock()
+
+	if found == nil {
+		a.setFooter("info", "对应投屏窗口已关闭")
+		return
+	}
+	if !a.capturingScreenshot.CompareAndSwap(false, true) {
+		return
+	}
+	a.post(func() { a.capturingShotSig.Set(true) })
+
+	sessLabel := sessionDisplayLabel(*found)
+	if disable && winCapHook == nil {
+		a.capturingScreenshot.Store(false)
+		a.post(func() { a.capturingShotSig.Set(false) })
+		a.setFooter("success", fmt.Sprintf("已截取「%s」画面并复制到剪贴板", sessLabel))
+		return
+	}
+
+	a.setFooter("info", fmt.Sprintf("正在截取「%s」画面...", sessLabel))
+	go func() {
+		defer func() {
+			a.capturingScreenshot.Store(false)
+			a.post(func() { a.capturingShotSig.Set(false) })
+		}()
+		var (
+			pngBytes []byte
+			err      error
+		)
+		if winCapHook != nil {
+			pngBytes, err = winCapHook(found.HWND, found.PID)
+		} else {
+			pngBytes, err = scrcpy.CaptureWindowClientPNG(found.HWND, found.PID)
+		}
+		if err != nil {
+			a.setFooter("error", err.Error())
+			return
+		}
+		if clipErr := a.writePNGToClipboard(pngBytes, clipHook); clipErr != nil {
+			a.setFooter("error", clipErr.Error())
+			return
+		}
+		a.setFooter("success", fmt.Sprintf("已截取「%s」画面并复制到剪贴板", sessLabel))
+	}()
+}
+
+// TileRunningSessions arranges two or more active scrcpy windows horizontally side-by-side.
+func (a *App) TileRunningSessions() {
+	a.mu.Lock()
+	targets := make([]scrcpy.WindowTarget, 0, len(a.sessions))
+	hook := a.tileWindowsHook
+	for _, s := range a.sessions {
+		if s.mockLive && hook == nil {
+			continue
+		}
+		targets = append(targets, scrcpy.WindowTarget{HWND: s.HWND, PID: s.PID})
+	}
+	count := len(a.sessions)
+	disableLaunch := a.disableNativeLaunch
+	a.mu.Unlock()
+
+	if count < 2 {
+		a.setFooter("info", "至少需要 2 个运行中窗口才能并排")
+		return
+	}
+	if hook != nil {
+		if hook(targets) {
+			a.setFooter("success", fmt.Sprintf("已并排排列 %d 个窗口", count))
+		} else {
+			a.setFooter("error", "未找到可并排的活动窗口")
+		}
+		return
+	}
+	if disableLaunch {
+		a.setFooter("success", fmt.Sprintf("已并排排列 %d 个窗口", count))
+		return
+	}
+
+	go func() {
+		if scrcpy.TileWindowsSideBySide(targets) {
+			a.setFooter("success", fmt.Sprintf("已并排排列 %d 个窗口", count))
+		} else {
+			a.setFooter("error", "未找到可并排的活动窗口")
+		}
+	}()
 }
 
 // ConnectWirelessAsync connects to an IP:port wireless ADB endpoint and refreshes device state.
@@ -973,40 +3245,773 @@ func (a *App) EnableTCPIPAsync() {
 	}()
 }
 
-func (a *App) launchWithArgs(args []string, label string) {
+func (a *App) syncSessionsOnMain() {
+	a.mu.Lock()
+	snap := append([]RunningSession(nil), a.sessions...)
+	a.mu.Unlock()
+	a.post(func() {
+		a.runningSessions.Set(snap)
+	})
+	a.SyncFloatingBarVisibility()
+	a.syncKeepUnlocked()
+}
+
+func (a *App) findRunningSessionLocked(serial, pkg string) (RunningSession, bool) {
+	cleanPkg := strings.TrimSpace(pkg)
+	if cleanPkg == "" {
+		return RunningSession{}, false
+	}
+	for _, s := range a.sessions {
+		if s.IsMirror || !strings.EqualFold(s.Package, cleanPkg) {
+			continue
+		}
+		if serial == "" || s.Serial == "" || s.Serial == serial {
+			return s, true
+		}
+	}
+	return RunningSession{}, false
+}
+
+func (a *App) hasOtherRunningPackageLocked(serial, pkg string, excludeID int64) bool {
+	cleanPkg := strings.TrimSpace(pkg)
+	if cleanPkg == "" {
+		return false
+	}
+	for _, s := range a.sessions {
+		if s.ID == excludeID || s.IsMirror || !strings.EqualFold(s.Package, cleanPkg) {
+			continue
+		}
+		if serial == "" || s.Serial == "" || s.Serial == serial {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) isPackageRunningReactive(pkg string) bool {
+	cleanPkg := strings.TrimSpace(pkg)
+	if cleanPkg == "" {
+		return false
+	}
+	for _, s := range a.runningSessions.Get() {
+		if !s.IsMirror && strings.EqualFold(s.Package, cleanPkg) {
+			return true
+		}
+	}
+	return false
+}
+
+// FocusSession brings the scrcpy window for session id to the foreground.
+func (a *App) FocusSession(id int64) bool {
+	a.mu.Lock()
+	var found *RunningSession
+	for i := range a.sessions {
+		if a.sessions[i].ID == id {
+			cp := a.sessions[i]
+			found = &cp
+			break
+		}
+	}
+	a.mu.Unlock()
+	if found == nil {
+		return false
+	}
+	if found.mockLive {
+		a.setFooter("info", "已切换至 "+found.Label)
+		return true
+	}
+	if !scrcpy.FocusWindow(found.HWND, found.PID) {
+		return false
+	}
+	a.setFooter("info", "已切换至 "+found.Label)
+	return true
+}
+
+// CloseSession closes the scrcpy window for session id and optionally force-stops its Android package.
+func (a *App) CloseSession(id int64, forceStopApp bool) {
+	a.mu.Lock()
+	idx := -1
+	for i := range a.sessions {
+		if a.sessions[i].ID == id {
+			idx = i
+			if forceStopApp && !a.sessions[i].IsMirror && a.sessions[i].Package != "" {
+				a.sessions[i].StopOnClose = true
+			}
+			break
+		}
+	}
+	if idx < 0 {
+		a.mu.Unlock()
+		return
+	}
+	sess := a.sessions[idx]
+	if sess.mockLive {
+		a.sessions = slices.Delete(a.sessions, idx, idx+1)
+		otherRunning := a.hasOtherRunningPackageLocked(sess.Serial, sess.Package, 0)
+		a.mu.Unlock()
+		a.syncSessionsOnMain()
+		a.reconcileAudioRelayForSerial(sess.Serial)
+		if sess.StopOnClose && !sess.IsMirror && sess.Package != "" && !otherRunning {
+			a.ForceStopPackageAsync(sess.Serial, sess.Package, sess.Label)
+		} else {
+			if !sess.IsMirror && sess.Package != "" && !otherRunning {
+				a.recordClosedBackgroundApp(sess.Package)
+			}
+			a.setFooter("info", "已关闭 "+sess.Label)
+		}
+		return
+	}
+	a.mu.Unlock()
+
+	a.setFooter("info", "正在关闭 "+sess.Label)
+	if !scrcpy.CloseWindowGracefully(sess.HWND, sess.PID) {
+		if sess.killFn != nil {
+			_ = sess.killFn()
+		}
+		return
+	}
+	time.AfterFunc(1500*time.Millisecond, func() {
+		a.mu.Lock()
+		var killFn func() error
+		for _, s := range a.sessions {
+			if s.ID == id {
+				killFn = s.killFn
+				break
+			}
+		}
+		a.mu.Unlock()
+		if killFn != nil {
+			_ = killFn()
+		}
+	})
+}
+
+// CloseAllSessions closes every tracked scrcpy window and optionally force-stops their Android packages.
+func (a *App) CloseAllSessions(forceStopApps bool) {
+	a.mu.Lock()
+	ids := make([]int64, len(a.sessions))
+	for i := range a.sessions {
+		// Prevent spawning a transitional audio relay while tearing down all windows.
+		a.sessions[i].WantsAudio = false
+		ids[i] = a.sessions[i].ID
+	}
+	a.mu.Unlock()
+	for _, id := range ids {
+		a.CloseSession(id, forceStopApps)
+	}
+	a.StopAllAudioRelays()
+	a.mu.Lock()
+	a.keepUnlockedOverride = 0
+	a.mu.Unlock()
+	a.StopKeepUnlocked(false)
+}
+
+// ForceStopPackageAsync stops an Android app's background process via `am force-stop`.
+func (a *App) ForceStopPackageAsync(serial, pkg, label string) {
+	cleanPkg := strings.TrimSpace(pkg)
+	if !scrcpy.IsValidPackageName(cleanPkg) {
+		a.setFooter("error", "无法停止后台：应用包名无效")
+		return
+	}
+	a.removeBackgroundAppLocal(cleanPkg)
+
+	cleanLabel := strings.TrimSpace(label)
+	if cleanLabel == "" {
+		cleanLabel = cleanPkg
+	}
+
+	a.mu.Lock()
+	if strings.TrimSpace(serial) == "" {
+		serial = a.selectedSerial
+	}
+	disable := a.disableDeviceActions
+	hook := a.forceStopHook
+	a.mu.Unlock()
+
+	if hook != nil {
+		hook(serial, cleanPkg)
+	}
+	if disable {
+		a.setFooter("info", "已停止手机后台："+cleanLabel)
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := scrcpy.ForceStopApp(ctx, a.paths, serial, cleanPkg); err != nil {
+			a.setFooter("error", "停止后台失败："+cleanLabel)
+			return
+		}
+		a.setFooter("info", "已停止手机后台："+cleanLabel)
+		a.RefreshBackgroundAppsAsync()
+	}()
+}
+
+// ForceStopAllBackgroundApps stops every listed Android package's background process via `am force-stop`.
+func (a *App) ForceStopAllBackgroundApps(pkgs []string) {
+	var cleanPkgs []string
+	seen := make(map[string]struct{}, len(pkgs))
+	for _, raw := range pkgs {
+		p := strings.TrimSpace(raw)
+		if !scrcpy.IsValidPackageName(p) {
+			continue
+		}
+		k := strings.ToLower(p)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		cleanPkgs = append(cleanPkgs, p)
+	}
+	if len(cleanPkgs) == 0 {
+		return
+	}
+
+	for _, p := range cleanPkgs {
+		a.removeBackgroundAppLocal(p)
+	}
+
+	a.mu.Lock()
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	hook := a.forceStopHook
+	a.mu.Unlock()
+
+	if hook != nil {
+		for _, p := range cleanPkgs {
+			hook(serial, p)
+		}
+	}
+	if disable {
+		a.setFooter("info", fmt.Sprintf("已停止 %d 个手机后台应用", len(cleanPkgs)))
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		stopped := 0
+		for _, p := range cleanPkgs {
+			if err := scrcpy.ForceStopApp(ctx, a.paths, serial, p); err == nil {
+				stopped++
+			}
+		}
+		if stopped > 0 {
+			a.setFooter("info", fmt.Sprintf("已停止 %d 个手机后台应用", stopped))
+		} else {
+			a.setFooter("error", "停止手机后台应用失败")
+		}
+		a.RefreshBackgroundAppsAsync()
+	}()
+}
+
+func (a *App) recordClosedBackgroundApp(pkg string) {
+	clean := strings.TrimSpace(pkg)
+	if !scrcpy.IsValidPackageName(clean) {
+		return
+	}
+	a.mu.Lock()
+	next := make([]string, 0, min(len(a.recentClosedApps)+1, 20))
+	next = append(next, clean)
+	for _, existing := range a.recentClosedApps {
+		if strings.EqualFold(existing, clean) {
+			continue
+		}
+		next = append(next, existing)
+		if len(next) >= 20 {
+			break
+		}
+	}
+	a.recentClosedApps = next
+	snap := slices.Clone(next)
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.recentClosedBg.Set(snap)
+	})
+}
+
+func (a *App) removeBackgroundAppLocal(pkg string) {
+	clean := strings.TrimSpace(pkg)
+	if clean == "" {
+		return
+	}
+	a.mu.Lock()
+	kept := make([]string, 0, len(a.recentClosedApps))
+	for _, existing := range a.recentClosedApps {
+		if !strings.EqualFold(existing, clean) {
+			kept = append(kept, existing)
+		}
+	}
+	a.recentClosedApps = kept
+	recentSnap := slices.Clone(kept)
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.recentClosedBg.Set(recentSnap)
+		cur := a.backgroundApps.Peek()
+		if len(cur) > 0 {
+			filtered := make([]scrcpy.DeviceBackgroundApp, 0, len(cur))
+			for _, it := range cur {
+				if !strings.EqualFold(it.Package, clean) {
+					filtered = append(filtered, it)
+				}
+			}
+			a.backgroundApps.Set(filtered)
+		}
+	})
+}
+
+func (a *App) clearBackgroundApps() {
+	a.mu.Lock()
+	a.recentClosedApps = nil
+	a.mu.Unlock()
+	a.post(func() {
+		a.backgroundApps.Set(nil)
+		a.recentClosedBg.Set(nil)
+		a.loadingBgApps.Set(false)
+	})
+}
+
+// RefreshBackgroundAppsAsync queries recent tasks and active background processes over read-only ADB.
+func (a *App) RefreshBackgroundAppsAsync() {
+	a.mu.Lock()
+	disable := a.disableDeviceActions
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	a.mu.Unlock()
+	if disable || !connected || serial == "" {
+		return
+	}
+	if !a.fetchingBgApps.CompareAndSwap(false, true) {
+		return
+	}
+	a.post(func() { a.loadingBgApps.Set(true) })
+	go func() {
+		defer a.fetchingBgApps.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		items, err := scrcpy.QueryBackgroundApps(ctx, a.paths, serial)
+		a.post(func() {
+			a.loadingBgApps.Set(false)
+		})
+		if err != nil || a.SelectedSerial() != serial {
+			return
+		}
+
+		liveOrRecent := make(map[string]bool, len(items))
+		hasLiveInfo := false
+		for _, it := range items {
+			if k := strings.ToLower(strings.TrimSpace(it.Package)); k != "" {
+				liveOrRecent[k] = true
+			}
+			if it.ActiveProc {
+				hasLiveInfo = true
+			}
+		}
+
+		a.mu.Lock()
+		if hasLiveInfo {
+			kept := make([]string, 0, len(a.recentClosedApps))
+			for _, pkg := range a.recentClosedApps {
+				if liveOrRecent[strings.ToLower(strings.TrimSpace(pkg))] {
+					kept = append(kept, pkg)
+				}
+			}
+			a.recentClosedApps = kept
+		}
+		recentSnap := slices.Clone(a.recentClosedApps)
+		a.mu.Unlock()
+
+		a.post(func() {
+			a.backgroundApps.Set(slices.Clone(items))
+			a.recentClosedBg.Set(recentSnap)
+		})
+	}()
+}
+
+// RestartAppCold closes any running window for app at index (without post-exit race) and relaunches it cold (+pkg).
+func (a *App) RestartAppCold(index int) {
+	a.mu.Lock()
+	if index < 0 || index >= len(a.cfg.Apps) {
+		a.mu.Unlock()
+		return
+	}
+	pkg := strings.TrimSpace(a.cfg.Apps[index].Package)
+	serial := a.selectedSerial
+	var existingID int64
+	var isMock bool
+	for i := range a.sessions {
+		s := &a.sessions[i]
+		if !s.IsMirror && strings.EqualFold(s.Package, pkg) && (serial == "" || s.Serial == "" || s.Serial == serial) {
+			s.StopOnClose = false
+			existingID = s.ID
+			isMock = s.mockLive
+			break
+		}
+	}
+	a.mu.Unlock()
+
+	if existingID == 0 {
+		a.LaunchAppFresh(index, false, false, true)
+		return
+	}
+	a.CloseSession(existingID, false)
+	if isMock {
+		a.LaunchAppFresh(index, false, false, true)
+		return
+	}
+	go func() {
+		deadline := time.Now().Add(900 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			a.mu.Lock()
+			stillRunning := false
+			for _, s := range a.sessions {
+				if s.ID == existingID {
+					stillRunning = true
+					break
+				}
+			}
+			a.mu.Unlock()
+			if !stillRunning {
+				break
+			}
+			time.Sleep(45 * time.Millisecond)
+		}
+		a.LaunchAppFresh(index, false, false, true)
+	}()
+}
+
+func normalizeAudioSerialKey(serial string) string {
+	clean := strings.TrimSpace(serial)
+	if clean == "" {
+		return "__default__"
+	}
+	return clean
+}
+
+func sameAudioDevice(a, b string) bool {
+	ca := strings.TrimSpace(a)
+	cb := strings.TrimSpace(b)
+	return ca == "" || cb == "" || ca == cb
+}
+
+func (a *App) hasActiveAudioOwnerLocked(serial string) bool {
+	for _, s := range a.sessions {
+		if s.HasAudio && sameAudioDevice(s.Serial, serial) {
+			return true
+		}
+	}
+	for _, r := range a.audioRelays {
+		if r != nil && sameAudioDevice(r.Serial, serial) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) reconcileAudioRelayForSerial(serial string) {
+	a.mu.Lock()
+	anyWantsAudio := false
+	for _, s := range a.sessions {
+		if s.WantsAudio && sameAudioDevice(s.Serial, serial) {
+			anyWantsAudio = true
+			break
+		}
+	}
+	ownerExists := a.hasActiveAudioOwnerLocked(serial)
+	var existingKey string
+	var existingRelay *audioRelaySession
+	for k, r := range a.audioRelays {
+		if r != nil && sameAudioDevice(r.Serial, serial) {
+			existingKey = k
+			existingRelay = r
+			break
+		}
+	}
+
+	if anyWantsAudio && !ownerExists && !a.quitting.Load() {
+		key := normalizeAudioSerialKey(serial)
+		disableLaunch := a.disableNativeLaunch
+		trackMock := a.trackMockSessions
+		hook := a.audioRelayHook
+		relay := &audioRelaySession{
+			Serial:   serial,
+			mockLive: disableLaunch,
+		}
+		if a.audioRelays == nil {
+			a.audioRelays = make(map[string]*audioRelaySession)
+		}
+		a.audioRelays[key] = relay
+		a.mu.Unlock()
+
+		args := scrcpy.BuildAudioRelayArgs(serial)
+		if disableLaunch {
+			if trackMock && hook != nil {
+				hook("start", serial, slices.Clone(args))
+			}
+			return
+		}
+
+		proc, startErr := scrcpy.LaunchScrcpyManaged(a.paths, args, "设备音频通道", scrcpy.WindowAdjustOptions{Borderless: true}, scrcpy.ProcessCallbacks{
+			OnExit: func(int, string) {
+				a.mu.Lock()
+				if a.audioRelays[key] == relay {
+					delete(a.audioRelays, key)
+				}
+				a.mu.Unlock()
+			},
+		})
+		if startErr != nil {
+			a.mu.Lock()
+			if a.audioRelays[key] == relay {
+				delete(a.audioRelays, key)
+			}
+			a.mu.Unlock()
+			return
+		}
+		if proc != nil {
+			a.mu.Lock()
+			stillWanted := a.audioRelays[key] == relay
+			if stillWanted {
+				relay.PID = proc.PID
+				relay.killFn = proc.Kill
+			}
+			a.mu.Unlock()
+			if !stillWanted {
+				_ = proc.Kill()
+				return
+			}
+		}
+		if hook != nil {
+			hook("start", serial, slices.Clone(args))
+		}
+		return
+	}
+
+	if !anyWantsAudio && existingRelay != nil {
+		delete(a.audioRelays, existingKey)
+		killFn := existingRelay.killFn
+		hook := a.audioRelayHook
+		relaySerial := existingRelay.Serial
+		a.mu.Unlock()
+		if killFn != nil {
+			_ = killFn()
+		}
+		if hook != nil {
+			hook("stop", relaySerial, nil)
+		}
+		return
+	}
+
+	a.mu.Unlock()
+}
+
+// StopAllAudioRelays terminates all headless audio-only scrcpy processes started as relays.
+func (a *App) StopAllAudioRelays() {
+	a.mu.Lock()
+	var relays []*audioRelaySession
+	for k, r := range a.audioRelays {
+		if r != nil {
+			relays = append(relays, r)
+		}
+		delete(a.audioRelays, k)
+	}
+	hook := a.audioRelayHook
+	a.mu.Unlock()
+
+	for _, r := range relays {
+		if r.killFn != nil {
+			_ = r.killFn()
+		}
+		if hook != nil {
+			hook("stop", r.Serial, nil)
+		}
+	}
+}
+
+func (a *App) launchManaged(args []string, label, pkg, serial string, stopOnClose, isMirror, hasAudio, wantsAudio bool, winOpts scrcpy.WindowAdjustOptions) {
 	a.mu.Lock()
 	afterLaunch := a.cfg.Defaults.AfterLaunch
 	closeToTray := a.cfg.Defaults.CloseToTray
 	win := a.win
 	tray := a.tray
 	disableLaunch := a.disableNativeLaunch
+	trackMock := a.trackMockSessions
+	argsHook := a.launchArgsHook
+	var existingTargets []scrcpy.WindowTarget
+	if !disableLaunch && winOpts.TargetWidth > 0 && winOpts.TargetHeight > 0 {
+		for _, s := range a.sessions {
+			if !s.mockLive {
+				existingTargets = append(existingTargets, scrcpy.WindowTarget{HWND: s.HWND, PID: s.PID})
+			}
+		}
+	}
 	a.mu.Unlock()
 
+	if argsHook != nil {
+		argsHook(slices.Clone(args))
+	}
+
+	if len(existingTargets) > 0 {
+		winOpts.ExistingWindows = scrcpy.QueryVisibleWindowRects(existingTargets)
+	}
+
 	a.setFooter("info", "已启动 "+label)
+	if !isMirror && strings.TrimSpace(pkg) != "" {
+		a.removeBackgroundAppLocal(pkg)
+	}
 	if disableLaunch {
+		if trackMock {
+			a.mu.Lock()
+			a.nextSessionID++
+			a.sessions = append(a.sessions, RunningSession{
+				ID:          a.nextSessionID,
+				Package:     strings.TrimSpace(pkg),
+				Label:       label,
+				Serial:      serial,
+				StopOnClose: stopOnClose,
+				IsMirror:    isMirror,
+				HasAudio:    hasAudio,
+				WantsAudio:  wantsAudio,
+				StartedAt:   time.Now(),
+				mockLive:    true,
+			})
+			a.mu.Unlock()
+			a.syncSessionsOnMain()
+		}
 		return
 	}
+
+	a.mu.Lock()
+	a.nextSessionID++
+	sessID := a.nextSessionID
+	a.sessions = append(a.sessions, RunningSession{
+		ID:          sessID,
+		Package:     strings.TrimSpace(pkg),
+		Label:       label,
+		Serial:      serial,
+		StopOnClose: stopOnClose,
+		IsMirror:    isMirror,
+		HasAudio:    hasAudio,
+		WantsAudio:  wantsAudio,
+		StartedAt:   time.Now(),
+	})
+	a.mu.Unlock()
+	a.syncSessionsOnMain()
 
 	exitAfterLaunch := afterLaunch == "exit"
 	var failed atomic.Bool
 
-	scrcpy.LaunchScrcpy(a.paths, args, label, func(errMsg string) {
-		failed.Store(true)
-		if tray != nil {
-			tray.SetVisible(true)
-		}
-		a.ShowAndFocus()
-		a.setFooter("error", label+" 启动失败")
-		a.RefreshDeviceAsync(true)
-		_, _ = mygo.Dialog.Message(mygo.MessageOptions{
-			Parent:  win,
-			Type:    mygo.MessageWarning,
-			Title:   "scrcpy 启动失败 - " + label,
-			Message: label + " 启动失败",
-			Detail:  errMsg,
-			Buttons: []string{"确定"},
-		})
+	proc, startErr := scrcpy.LaunchScrcpyManaged(a.paths, args, label, winOpts, scrcpy.ProcessCallbacks{
+		OnWindowReady: func(hwnd uintptr) {
+			a.mu.Lock()
+			for i := range a.sessions {
+				if a.sessions[i].ID == sessID {
+					a.sessions[i].HWND = hwnd
+					break
+				}
+			}
+			a.mu.Unlock()
+			a.syncSessionsOnMain()
+		},
+		OnTitleBarStyle: func(hwnd uintptr, style scrcpy.TitleBarStyle) {
+			if hwnd == 0 || !style.Valid {
+				return
+			}
+			a.mu.Lock()
+			if a.sessionTitleBarDark == nil {
+				a.sessionTitleBarDark = make(map[uintptr]bool)
+			}
+			a.sessionTitleBarDark[hwnd] = style.DarkMode
+			shouldSync := a.lastActiveDockHWND == hwnd || a.lastActiveDockHWND == 0
+			a.mu.Unlock()
+			if shouldSync {
+				a.SyncFloatingBarVisibility()
+			}
+		},
+		OnExit: func(exitCode int, _ string) {
+			a.mu.Lock()
+			var exited *RunningSession
+			for i := range a.sessions {
+				if a.sessions[i].ID == sessID {
+					cp := a.sessions[i]
+					exited = &cp
+					a.sessions = slices.Delete(a.sessions, i, i+1)
+					break
+				}
+			}
+			if exited != nil && exited.HWND != 0 {
+				delete(a.sessionTitleBarDark, exited.HWND)
+				if a.lastActiveDockHWND == exited.HWND {
+					a.lastActiveDockHWND = 0
+				}
+				if a.dockMovingHWND == exited.HWND {
+					a.dockMovingHWND = 0
+				}
+			}
+			otherRunning := false
+			if exited != nil {
+				otherRunning = a.hasOtherRunningPackageLocked(exited.Serial, exited.Package, 0)
+			}
+			a.mu.Unlock()
+			a.syncSessionsOnMain()
+			if exited != nil {
+				a.reconcileAudioRelayForSerial(exited.Serial)
+				if !exited.IsMirror && exited.Package != "" && !otherRunning {
+					if exited.StopOnClose && exitCode != 1 {
+						a.ForceStopPackageAsync(exited.Serial, exited.Package, exited.Label)
+					} else if exitCode != 1 {
+						a.recordClosedBackgroundApp(exited.Package)
+					}
+				}
+			}
+		},
+		OnError: func(errMsg string) {
+			failed.Store(true)
+			if tray != nil {
+				tray.SetVisible(true)
+			}
+			a.ShowAndFocus()
+			a.setFooter("error", label+" 启动失败")
+			a.RefreshDeviceAsync(true)
+			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+				Parent:  win,
+				Type:    mygo.MessageWarning,
+				Title:   "scrcpy 启动失败 - " + label,
+				Message: label + " 启动失败",
+				Detail:  errMsg,
+				Buttons: []string{"确定"},
+			})
+		},
 	})
+	if startErr != nil {
+		a.mu.Lock()
+		for i := range a.sessions {
+			if a.sessions[i].ID == sessID {
+				a.sessions = slices.Delete(a.sessions, i, i+1)
+				break
+			}
+		}
+		a.mu.Unlock()
+		a.syncSessionsOnMain()
+		a.reconcileAudioRelayForSerial(serial)
+		return
+	}
+
+	if proc != nil {
+		a.mu.Lock()
+		for i := range a.sessions {
+			if a.sessions[i].ID == sessID {
+				a.sessions[i].PID = proc.PID
+				a.sessions[i].killFn = proc.Kill
+				break
+			}
+		}
+		a.mu.Unlock()
+		a.syncSessionsOnMain()
+	}
 
 	if exitAfterLaunch {
 		if win != nil {
@@ -1056,14 +4061,19 @@ func (a *App) AddApp(name, pkg string) error {
 		return err
 	}
 
+	copiedFromCache := scrcpy.CopyCachedIconToUserIcons(a.paths, cleanPkg)
 	a.syncCardsOnMain()
-	a.setFooter("success", "已添加 "+cleanName+"，正在同步图标...")
-	go a.fetchMissingIconsAsync([]string{cleanPkg}, true)
+	if copiedFromCache {
+		a.setFooter("success", "已添加 "+cleanName)
+	} else {
+		a.setFooter("success", "已添加 "+cleanName+"，正在同步图标...")
+		go a.fetchMissingIconsAsync([]string{cleanPkg}, true)
+	}
 	return nil
 }
 
 // UpdateApp updates the app entry at index and persists data/apps.json.
-func (a *App) UpdateApp(index int, name, pkg, display string, noAudio bool, extraArgs string) error {
+func (a *App) UpdateApp(index int, name, pkg, display string, noAudio bool, stopOnClose, extraArgs string) error {
 	cleanPkg := strings.TrimSpace(pkg)
 	if cleanPkg == "" {
 		return errors.New("应用包名不能为空。")
@@ -1076,6 +4086,10 @@ func (a *App) UpdateApp(index int, name, pkg, display string, noAudio bool, extr
 	if cleanDisp == "跟随全局默认" {
 		cleanDisp = ""
 	}
+	cleanStop := strings.ToLower(strings.TrimSpace(stopOnClose))
+	if cleanStop != "always" && cleanStop != "never" {
+		cleanStop = ""
+	}
 
 	a.mu.Lock()
 	if index < 0 || index >= len(a.cfg.Apps) {
@@ -1087,6 +4101,7 @@ func (a *App) UpdateApp(index int, name, pkg, display string, noAudio bool, extr
 	entry.Package = cleanPkg
 	entry.Display = cleanDisp
 	entry.NoAudio = noAudio
+	entry.StopOnClose = cleanStop
 	entry.ExtraArgs = strings.TrimSpace(extraArgs)
 
 	err := config.Save(a.paths, a.cfg)
@@ -1142,6 +4157,43 @@ func (a *App) MoveApp(index, delta int) error {
 	return nil
 }
 
+// MoveAppTo moves the app entry at fromIndex to toIndex and persists data/apps.json.
+func (a *App) MoveAppTo(fromIndex, toIndex int) error {
+	a.mu.Lock()
+	n := len(a.cfg.Apps)
+	if fromIndex < 0 || fromIndex >= n || toIndex < 0 || toIndex >= n || fromIndex == toIndex {
+		a.mu.Unlock()
+		return nil
+	}
+	entry := a.cfg.Apps[fromIndex]
+	a.cfg.Apps = slices.Delete(a.cfg.Apps, fromIndex, fromIndex+1)
+	a.cfg.Apps = slices.Insert(a.cfg.Apps, toIndex, entry)
+	err := config.Save(a.paths, a.cfg)
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	a.syncCardsOnMain()
+	return nil
+}
+
+func (a *App) cardByKey(key string) (AppCard, bool) {
+	for _, card := range a.cards.Peek() {
+		if card.Key == key {
+			return card, true
+		}
+	}
+	return AppCard{}, false
+}
+
+func (a *App) cardIndexByKey(key string) int {
+	if card, ok := a.cardByKey(key); ok {
+		return card.Index
+	}
+	return -1
+}
+
 // FetchAppIconAsync clears any custom icon override for index and fetches from phone via ADB.
 func (a *App) FetchAppIconAsync(index int) {
 	a.mu.Lock()
@@ -1194,33 +4246,6 @@ func (a *App) PickAppIconAsync(index int) {
 		}
 		a.assignCustomIcon(index, appEntry, selected[0])
 	}()
-}
-
-// HandleCardFileDrop validates dropped OS file paths and assigns the first supported image as card icon.
-func (a *App) HandleCardFileDrop(index int, files []string) {
-	if len(files) == 0 {
-		return
-	}
-	var imgPath string
-	for _, f := range files {
-		if scrcpy.IsSupportedImageExt(f) {
-			imgPath = f
-			break
-		}
-	}
-	if imgPath == "" {
-		return
-	}
-
-	a.mu.Lock()
-	if index < 0 || index >= len(a.cfg.Apps) {
-		a.mu.Unlock()
-		return
-	}
-	appEntry := a.cfg.Apps[index]
-	a.mu.Unlock()
-
-	a.assignCustomIcon(index, appEntry, imgPath)
 }
 
 func (a *App) assignCustomIcon(index int, appEntry config.AppEntry, sourceFile string) {
@@ -1340,21 +4365,691 @@ func (a *App) SaveSettings(defaults config.DefaultsConfig) error {
 	themeSource := ToThemeSource(a.cfg.Defaults.Theme)
 	turnOff := a.cfg.Defaults.TurnScreenOff
 	themeMode := a.cfg.Defaults.Theme
+	floatingMode := a.cfg.Defaults.FloatingBarMode
+	globalHotkey := a.cfg.Defaults.GlobalHotkey
+	keepUnlockedMins := a.cfg.Defaults.KeepUnlockedMinutes
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	forward := a.cfg.Defaults.ForwardNotifications
+	unread := a.unreadRegularCount
+	disableActions := a.disableDeviceActions
 	err := config.Save(a.paths, a.cfg)
+	var stopKeepCancel context.CancelFunc
+	if err == nil {
+		a.keepUnlockedOverride = 0
+		if a.keepUnlockedCancel != nil {
+			if keepUnlockedMins <= 0 {
+				stopKeepCancel = a.stopKeepUnlockedLocked()
+			} else if len(a.sessions) > 0 && a.keepUnlockedMins != keepUnlockedMins {
+				targetSerial := a.activeKeepUnlockedSerialLocked()
+				a.startKeepUnlockedLocked(targetSerial, keepUnlockedMins, true, false)
+			}
+		}
+	}
 	a.mu.Unlock()
 	if err != nil {
 		return err
+	}
+	if stopKeepCancel != nil {
+		stopKeepCancel()
 	}
 
 	a.post(func() {
 		a.turnScreenOff.Set(turnOff)
 		a.themeMode.Set(themeMode)
+		a.floatingBarMode.Set(floatingMode)
+		a.globalHotkey.Set(globalHotkey)
+		a.keepUnlockedDefaultMin.Set(keepUnlockedMins)
+		if stopKeepCancel != nil {
+			a.keepUnlockedActive.Set(false)
+			a.keepUnlockedRemainMin.Set(0)
+		}
 	})
 	if mygo.App.IsReady() {
 		mygo.Theme.SetSource(themeSource)
 	}
+	a.SyncFloatingBarVisibility()
+	a.syncKeepUnlocked()
+	if hkErr := a.ApplyGlobalHotkey(globalHotkey); hkErr != nil {
+		a.setFooter("error", hkErr.Error())
+		return nil
+	}
+	a.ensureNotificationWatcher(connected, serial)
+	if connected && forward {
+		a.updateUnreadBadges(unread)
+		if !disableActions {
+			go a.syncNotificationsBaselineAsync(serial)
+		}
+	} else {
+		a.updateUnreadBadges(0)
+	}
 	a.setFooter("success", "全局设置已保存")
 	return nil
+}
+
+func (a *App) applyNotificationsSnapshot(serial string, items []scrcpy.DeviceNotification, allowForward bool) {
+	itemsCopy := slices.Clone(items)
+
+	a.mu.Lock()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	if a.dismissedNotifs == nil {
+		a.dismissedNotifs = make(map[string]string)
+	}
+	present := make(map[string]bool, len(itemsCopy))
+	visibleItems := make([]scrcpy.DeviceNotification, 0, len(itemsCopy))
+	for _, n := range itemsCopy {
+		k := notifIdentityKey(n)
+		fp := notifFingerprint(n)
+		present[k] = true
+		if dismissedFP, dismissed := a.dismissedNotifs[k]; dismissed {
+			if dismissedFP == fp {
+				continue
+			}
+			delete(a.dismissedNotifs, k)
+		}
+		visibleItems = append(visibleItems, n)
+	}
+	if connected || len(itemsCopy) > 0 {
+		for k := range a.dismissedNotifs {
+			if !present[k] {
+				delete(a.dismissedNotifs, k)
+			}
+		}
+	}
+
+	a.lastVisibleNotifs = slices.Clone(visibleItems)
+	newlyArrived, regularCount := a.notifState.Apply(serial, visibleItems)
+	a.unreadRegularCount = regularCount
+	a.lastNotifSyncAt = time.Now()
+	forwardEnabled := a.cfg.Defaults.ForwardNotifications
+	silent := a.cfg.Defaults.SilentNotifications || a.lastDND
+	appsCopy := slices.Clone(a.cfg.Apps)
+	catalogCopy := slices.Clone(a.catalogItems)
+	disableActions := a.disableDeviceActions
+	var missingNotifPkgs []string
+	if connected && !disableActions && strings.TrimSpace(serial) != "" {
+		seenMissing := make(map[string]struct{}, len(visibleItems))
+		for _, n := range visibleItems {
+			if n.IsSystem {
+				continue
+			}
+			pkg := strings.TrimSpace(n.Package)
+			if !scrcpy.IsValidPackageName(pkg) {
+				continue
+			}
+			key := strings.ToLower(pkg)
+			if _, ok := seenMissing[key]; ok {
+				continue
+			}
+			seenMissing[key] = struct{}{}
+			if a.catalogIconAttempted[key] {
+				continue
+			}
+			if scrcpy.ResolveAnyIconPath(a.paths, config.AppEntry{Package: pkg}) == "" {
+				missingNotifPkgs = append(missingNotifPkgs, pkg)
+			}
+		}
+	}
+	a.mu.Unlock()
+
+	snap := slices.Clone(visibleItems)
+	a.post(func() {
+		a.notifications.Set(snap)
+	})
+
+	badgeCount := 0
+	if connected && forwardEnabled {
+		badgeCount = regularCount
+	}
+	a.updateUnreadBadges(badgeCount)
+
+	if len(missingNotifPkgs) > 0 {
+		go a.fetchNotificationIconsAsync(serial, missingNotifPkgs)
+	}
+
+	if allowForward && connected && forwardEnabled && len(newlyArrived) > 0 {
+		if spec, ok := BuildDesktopToastSpecWithCatalog(newlyArrived, appsCopy, catalogCopy, a.paths, silent); ok {
+			a.showDesktopNotification(spec)
+		}
+	}
+}
+
+func (a *App) hideNotificationLocally(n scrcpy.DeviceNotification) (badgeCount int) {
+	targetKey := notifIdentityKey(n)
+	targetFP := notifFingerprint(n)
+	fallback := a.notifications.Peek()
+
+	a.mu.Lock()
+	if a.dismissedNotifs == nil {
+		a.dismissedNotifs = make(map[string]string)
+	}
+	a.dismissedNotifs[targetKey] = targetFP
+
+	base := a.lastVisibleNotifs
+	if len(base) == 0 && len(fallback) > 0 {
+		base = fallback
+	}
+	remaining := make([]scrcpy.DeviceNotification, 0, len(base))
+	regularCount := 0
+	for _, it := range base {
+		if notifIdentityKey(it) == targetKey {
+			continue
+		}
+		remaining = append(remaining, it)
+		if !it.IsOngoing {
+			regularCount++
+		}
+	}
+	a.lastVisibleNotifs = slices.Clone(remaining)
+	a.unreadRegularCount = regularCount
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	forwardEnabled := a.cfg.Defaults.ForwardNotifications
+	a.mu.Unlock()
+
+	snap := slices.Clone(remaining)
+	a.post(func() {
+		a.notifications.Set(snap)
+	})
+	if connected && forwardEnabled {
+		badgeCount = regularCount
+	}
+	a.updateUnreadBadges(badgeCount)
+	return badgeCount
+}
+
+// DismissNotificationAsync removes a notification locally and attempts to cancel (or snooze) it on the connected phone via ADB.
+func (a *App) DismissNotificationAsync(n scrcpy.DeviceNotification) {
+	a.hideNotificationLocally(n)
+	if n.IsOngoing || strings.TrimSpace(n.Key) == "" {
+		a.setFooter("info", "已在桌面隐藏通知")
+		return
+	}
+
+	a.mu.Lock()
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	hook := a.dismissNotifHook
+	a.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(serial, n.Key); err != nil {
+			a.setFooter("info", "已在桌面隐藏（手机侧清除不可用）")
+		} else {
+			a.setFooter("info", "已清除手机通知")
+		}
+		if disable {
+			return
+		}
+	}
+	if disable {
+		a.setFooter("info", "已清除手机通知")
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		usedSnooze, err := scrcpy.DismissNotifications(ctx, a.paths, serial, []string{n.Key})
+		if err != nil {
+			a.setFooter("info", "已在桌面隐藏（手机侧清除不可用）")
+			return
+		}
+		if usedSnooze {
+			a.setFooter("info", "已暂隐手机通知（系统限制直接清除）")
+			return
+		}
+		a.setFooter("info", "已清除手机通知")
+	}()
+}
+
+// ClearAllNotificationsAsync clears all visible non-ongoing notifications locally and cancels (or snoozes) them on the phone.
+func (a *App) ClearAllNotificationsAsync() {
+	fallback := a.notifications.Peek()
+
+	a.mu.Lock()
+	if a.dismissedNotifs == nil {
+		a.dismissedNotifs = make(map[string]string)
+	}
+	base := a.lastVisibleNotifs
+	if len(base) == 0 && len(fallback) > 0 {
+		base = fallback
+	}
+	remaining := make([]scrcpy.DeviceNotification, 0, len(base))
+	var keys []string
+	cleared := 0
+	for _, it := range base {
+		if it.IsOngoing {
+			remaining = append(remaining, it)
+			continue
+		}
+		a.dismissedNotifs[notifIdentityKey(it)] = notifFingerprint(it)
+		cleared++
+		if k := strings.TrimSpace(it.Key); k != "" {
+			keys = append(keys, k)
+		}
+	}
+	a.lastVisibleNotifs = slices.Clone(remaining)
+	a.unreadRegularCount = 0
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	hook := a.dismissNotifHook
+	a.mu.Unlock()
+
+	snap := slices.Clone(remaining)
+	a.post(func() {
+		a.notifications.Set(snap)
+	})
+	a.updateUnreadBadges(0)
+
+	if cleared == 0 {
+		return
+	}
+	if len(keys) == 0 {
+		a.setFooter("info", "已清空桌面通知列表")
+		return
+	}
+
+	if hook != nil {
+		var hookErr error
+		for _, k := range keys {
+			if err := hook(serial, k); err != nil && hookErr == nil {
+				hookErr = err
+			}
+		}
+		if hookErr != nil {
+			a.setFooter("info", "已在桌面清空（部分通知手机侧清除不可用）")
+		} else {
+			a.setFooter("info", "已清除全部手机通知")
+		}
+		if disable {
+			return
+		}
+	}
+	if disable {
+		a.setFooter("info", "已清除全部手机通知")
+		return
+	}
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		usedSnooze, err := scrcpy.DismissNotifications(ctx, a.paths, serial, keys)
+		if err != nil {
+			a.setFooter("info", "已在桌面清空（手机侧清除不可用）")
+			return
+		}
+		if usedSnooze {
+			a.setFooter("info", "已暂隐全部手机通知（系统限制直接清除）")
+			return
+		}
+		a.setFooter("info", "已清除全部手机通知")
+	}()
+}
+
+// InvokeNotificationActionAsync triggers a notification's own declared Notification.Action on the connected phone,
+// falling back to expanding main-screen notifications when RemoteInput or OEM policies prevent direct invocation.
+func (a *App) InvokeNotificationActionAsync(n scrcpy.DeviceNotification, act scrcpy.NotificationAction, onOpenMain func()) {
+	title := strings.TrimSpace(act.Title)
+	if title == "" {
+		title = "快捷操作"
+	}
+	if strings.TrimSpace(n.Key) == "" || !act.HasPendingIntent {
+		a.setFooter("info", fmt.Sprintf("「%s」需要在手机主屏操作，正在展开通知栏", title))
+		if onOpenMain != nil {
+			a.post(onOpenMain)
+		}
+		a.LaunchNotifications()
+		return
+	}
+
+	a.mu.Lock()
+	serial := a.selectedSerial
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	disable := a.disableDeviceActions
+	hook := a.invokeNotifActionHook
+	a.mu.Unlock()
+
+	if !connected && hook == nil {
+		a.setFooter("error", "请先连接手机后再执行通知操作")
+		return
+	}
+
+	handleResult := func(res scrcpy.ActionInvokeResult, err error) {
+		switch {
+		case err == nil && res == scrcpy.ActionInvoked:
+			a.setFooter("success", "已执行："+title)
+			if !disable && hook == nil {
+				go func() {
+					time.Sleep(350 * time.Millisecond)
+					a.RefreshNotificationsAsync()
+				}()
+			}
+		case res == scrcpy.ActionNeedsRemoteInput:
+			a.setFooter("info", fmt.Sprintf("「%s」需要输入内容，正在展开主屏通知栏", title))
+			if onOpenMain != nil {
+				a.post(onOpenMain)
+			}
+			a.LaunchNotifications()
+		default:
+			a.setFooter("info", fmt.Sprintf("系统限制后台触发「%s」，正在展开主屏通知栏", title))
+			if onOpenMain != nil {
+				a.post(onOpenMain)
+			}
+			a.LaunchNotifications()
+		}
+	}
+
+	if hook != nil {
+		res, err := hook(serial, n.Key, act.Index)
+		handleResult(res, err)
+		return
+	}
+	if disable {
+		handleResult(scrcpy.ActionInvoked, nil)
+		return
+	}
+
+	a.setFooter("info", "正在执行「"+title+"」...")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := scrcpy.InvokeNotificationAction(ctx, a.paths, serial, n.Key, act.Index)
+		handleResult(res, err)
+	}()
+}
+
+// CopyNotificationText copies notification title and body text to the system clipboard.
+func (a *App) CopyNotificationText(title, body string) {
+	t := strings.TrimSpace(title)
+	b := strings.TrimSpace(body)
+	var text string
+	switch {
+	case t != "" && b != "" && t != b:
+		text = t + "\n" + b
+	case b != "":
+		text = b
+	default:
+		text = t
+	}
+	if text == "" {
+		return
+	}
+
+	a.mu.Lock()
+	hook := a.copyTextHook
+	a.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(text); err != nil {
+			a.setFooter("error", "复制通知内容失败："+err.Error())
+			return
+		}
+		a.setFooter("success", "已复制通知内容")
+		return
+	}
+	if mygo.App.IsReady() {
+		mygo.Clipboard.WriteText(text)
+		a.setFooter("success", "已复制通知内容")
+		return
+	}
+	a.setFooter("error", "复制失败：剪贴板不可用")
+}
+
+func (a *App) resetNotificationTracking() {
+	a.mu.Lock()
+	a.notifState.Reset("")
+	a.lastVisibleNotifs = nil
+	a.dismissedNotifs = make(map[string]string)
+	a.unreadRegularCount = 0
+	a.lastDesktopToast = nil
+	a.lastNotifSyncAt = time.Time{}
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.notifications.Set(nil)
+	})
+	a.updateUnreadBadges(0)
+}
+
+func (a *App) updateUnreadBadges(count int) {
+	if count < 0 {
+		count = 0
+	}
+	a.mu.Lock()
+	a.unreadRegularCount = count
+	tray := a.tray
+	basePNG := a.trayIconPNG
+	badgedPNG := a.trayBadgedPNG
+	prevShown := a.trayBadgeShown
+	hook := a.badgeCountHook
+	a.mu.Unlock()
+
+	if hook != nil {
+		hook(count)
+	}
+	if mygo.App.IsReady() {
+		mygo.App.SetBadgeCount(count)
+	}
+
+	wantBadge := count > 0 && len(badgedPNG) > 0
+	if tray != nil && wantBadge != prevShown {
+		if wantBadge {
+			if err := tray.SetIcon(badgedPNG, false); err == nil {
+				a.mu.Lock()
+				a.trayBadgeShown = true
+				a.mu.Unlock()
+			}
+		} else if len(basePNG) > 0 {
+			if err := tray.SetIcon(basePNG, false); err == nil {
+				a.mu.Lock()
+				a.trayBadgeShown = false
+				a.mu.Unlock()
+			}
+		}
+	}
+	a.updateTrayTooltip()
+}
+
+func (a *App) showDesktopNotification(spec DesktopToastSpec) {
+	specCopy := spec
+	a.mu.Lock()
+	a.lastDesktopToast = &specCopy
+	hook := a.desktopNotifyHook
+	disableActions := a.disableDeviceActions
+	fallbackPNG := a.trayIconPNG
+	a.mu.Unlock()
+
+	if hook != nil {
+		hook(spec)
+		return
+	}
+	if disableActions || !mygo.App.IsReady() {
+		return
+	}
+
+	imgBytes := scrcpy.LoadIconAsPNG(spec.IconPath)
+	if len(imgBytes) == 0 {
+		imgBytes = fallbackPNG
+	}
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		ID:     desktopNotifID,
+		Title:  spec.Title,
+		Body:   spec.Body,
+		Silent: spec.Silent,
+		Image:  imgBytes,
+	})
+	_ = n.Show()
+}
+
+// HandleDesktopNotificationClick routes clicks on desktop toast notifications to the target app
+// (focusing an existing window or opening a new adapted virtual display) or to the notification panel.
+func (a *App) HandleDesktopNotificationClick(id string) {
+	if id != desktopNotifID {
+		return
+	}
+	a.mu.Lock()
+	spec := a.lastDesktopToast
+	a.mu.Unlock()
+
+	if spec == nil || spec.OpenPanel || spec.Target == nil {
+		a.ShowAndFocus()
+		a.OpenControlCenter(1)
+		return
+	}
+	a.LaunchNotificationApp(*spec.Target)
+}
+
+func (a *App) syncNotificationsBaselineAsync(serial string) {
+	if strings.TrimSpace(serial) == "" {
+		return
+	}
+	if !a.fetchingNotifs.CompareAndSwap(false, true) {
+		return
+	}
+	defer a.fetchingNotifs.Store(false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	items, err := scrcpy.QueryNotifications(ctx, a.paths, serial)
+	if err == nil && a.SelectedSerial() == serial {
+		a.applyNotificationsSnapshot(serial, items, false)
+	}
+}
+
+func (a *App) syncNotificationsFromEvent(ctx context.Context, serial string) bool {
+	if ctx.Err() != nil || strings.TrimSpace(serial) == "" {
+		return true
+	}
+	if !a.fetchingNotifs.CompareAndSwap(false, true) {
+		return false
+	}
+	defer a.fetchingNotifs.Store(false)
+
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	items, err := scrcpy.QueryNotifications(qCtx, a.paths, serial)
+	if err == nil && a.SelectedSerial() == serial {
+		a.applyNotificationsSnapshot(serial, items, true)
+	}
+	return true
+}
+
+func (a *App) ensureNotificationWatcher(connected bool, serial string) {
+	a.mu.Lock()
+	forwardEnabled := a.cfg.Defaults.ForwardNotifications
+	disableActions := a.disableDeviceActions
+	a.mu.Unlock()
+
+	want := connected && strings.TrimSpace(serial) != "" && forwardEnabled && !disableActions
+
+	a.notifWatchMu.Lock()
+	defer a.notifWatchMu.Unlock()
+
+	if !want {
+		if a.notifWatchCancel != nil {
+			a.notifWatchCancel()
+			a.notifWatchCancel = nil
+			a.notifWatchSerial = ""
+		}
+		return
+	}
+
+	if a.notifWatchCancel != nil && a.notifWatchSerial == serial {
+		return
+	}
+	if a.notifWatchCancel != nil {
+		a.notifWatchCancel()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a.notifWatchCancel = cancel
+	a.notifWatchSerial = serial
+	go a.runNotificationWatcher(ctx, serial)
+}
+
+func (a *App) runNotificationWatcher(ctx context.Context, serial string) {
+	eventCh := make(chan struct{}, 1)
+
+	// Stream Android notification events in a reconnect loop with backoff.
+	go func() {
+		backoff := 3 * time.Second
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			started := time.Now()
+			_ = scrcpy.WatchNotificationEvents(ctx, a.paths, serial, func() {
+				select {
+				case eventCh <- struct{}{}:
+				default:
+				}
+			})
+			if ctx.Err() != nil {
+				return
+			}
+			if time.Since(started) > 5*time.Second {
+				a.RefreshDeviceAsync(false)
+			}
+			if time.Since(started) > 10*time.Second {
+				backoff = 3 * time.Second
+			} else if backoff < 15*time.Second {
+				backoff += 3 * time.Second
+			}
+			t := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+	}()
+
+	var debounce *time.Timer
+	var debounceC <-chan time.Time
+	reconcile := time.NewTicker(30 * time.Second)
+	defer reconcile.Stop()
+
+	armDebounce := func(d time.Duration) {
+		if debounce == nil {
+			debounce = time.NewTimer(d)
+			debounceC = debounce.C
+		} else {
+			if !debounce.Stop() {
+				select {
+				case <-debounce.C:
+				default:
+				}
+			}
+			debounce.Reset(d)
+			debounceC = debounce.C
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			if debounce != nil {
+				debounce.Stop()
+			}
+			return
+		case <-eventCh:
+			armDebounce(450 * time.Millisecond)
+		case <-debounceC:
+			debounceC = nil
+			if !a.syncNotificationsFromEvent(ctx, serial) {
+				armDebounce(300 * time.Millisecond)
+			}
+		case <-reconcile.C:
+			a.mu.Lock()
+			lastSync := a.lastNotifSyncAt
+			connected := a.lastDevice.State == scrcpy.StateConnected && a.selectedSerial == serial
+			a.mu.Unlock()
+			if connected && (lastSync.IsZero() || time.Since(lastSync) >= 25*time.Second) {
+				_ = a.syncNotificationsFromEvent(ctx, serial)
+			}
+		}
+	}
 }
 
 // BuildRuntimeRows merges installed runtime versions and fetched GitHub releases sorted newest-first.

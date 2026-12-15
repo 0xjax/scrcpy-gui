@@ -72,12 +72,13 @@ func Run() int {
 		failures++
 	}
 	fmt.Println("Loaded apps count:", len(cfg.Apps))
-	fmt.Printf("Defaults: closeToTray=%v, afterLaunch=%s, theme=%s\n",
-		cfg.Defaults.CloseToTray, cfg.Defaults.AfterLaunch, cfg.Defaults.Theme)
+	fmt.Printf("Defaults: closeToTray=%v, afterLaunch=%s, theme=%s, titleBarTheme=%s\n",
+		cfg.Defaults.CloseToTray, cfg.Defaults.AfterLaunch, cfg.Defaults.Theme, cfg.Defaults.TitleBarTheme)
 
 	validAction := cfg.Defaults.AfterLaunch == "keep" || cfg.Defaults.AfterLaunch == "minimize" || cfg.Defaults.AfterLaunch == "exit"
 	validTheme := cfg.Defaults.Theme == "system" || cfg.Defaults.Theme == "light" || cfg.Defaults.Theme == "dark"
-	if cfg.Apps == nil || !validAction || !validTheme {
+	validTitleBarTheme := cfg.Defaults.TitleBarTheme == "auto" || cfg.Defaults.TitleBarTheme == "dark" || cfg.Defaults.TitleBarTheme == "light" || cfg.Defaults.TitleBarTheme == "follow" || cfg.Defaults.TitleBarTheme == "system"
+	if cfg.Apps == nil || !validAction || !validTheme || !validTitleBarTheme {
 		failures++
 	}
 
@@ -94,7 +95,7 @@ func Run() int {
 	wantPortrait := "--new-display=" + scrcpy.ClampDisplayForFlex("600x1000/160")
 	if !gotBounds ||
 		!strings.Contains(normalArgs, "--keep-active") ||
-		!strings.Contains(fsArgs, "--new-display=1920x1200/160") ||
+		!strings.Contains(fsArgs, "--new-display="+config.DefaultDisplay) ||
 		!strings.Contains(portraitArgs, wantPortrait) {
 		failures++
 	}
@@ -115,6 +116,22 @@ func Run() int {
 	screenOffVerRes := scrcpy.RunCommandCapture(context.Background(), scrcpyExe, append(screenOffArgs, "--version"), scrcpyDir, 5*time.Second)
 	if screenOffVerRes.ExitCode != 0 {
 		fmt.Printf("ScreenOff flags version probe failed: exit=%d out=%s\n", screenOffVerRes.ExitCode, strings.TrimSpace(screenOffVerRes.Output))
+		failures++
+	}
+
+	uhidDefaults := sampleDefaults
+	uhidDefaults.KeyboardMode = "uhid"
+	uhidDefaults.DisplayIMEPolicy = "local"
+	uhidAppArgs := scrcpy.BuildAppArgsWithOptions(uhidDefaults, config.AppEntry{Name: "Test", Package: "com.example.test"}, scrcpy.LaunchOptions{
+		Serial: "DEMO0001",
+	})
+	uhidMirrorArgs := scrcpy.BuildMirrorArgsWithOptions(uhidDefaults, scrcpy.LaunchOptions{
+		Serial: "DEMO0001",
+	})
+	uhidAppVerRes := scrcpy.RunCommandCapture(context.Background(), scrcpyExe, append(uhidAppArgs, "--version"), scrcpyDir, 5*time.Second)
+	uhidMirrorVerRes := scrcpy.RunCommandCapture(context.Background(), scrcpyExe, append(uhidMirrorArgs, "--version"), scrcpyDir, 5*time.Second)
+	if uhidAppVerRes.ExitCode != 0 || uhidMirrorVerRes.ExitCode != 0 {
+		fmt.Printf("UHID/IME flags version probe failed: appExit=%d mirrorExit=%d\n", uhidAppVerRes.ExitCode, uhidMirrorVerRes.ExitCode)
 		failures++
 	}
 

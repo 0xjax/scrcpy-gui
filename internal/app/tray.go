@@ -23,10 +23,14 @@ func ToThemeSource(theme string) mygo.ThemeSource {
 	}
 }
 
-// AttachWindow wires window close-to-tray interception and focus-triggered ADB refresh.
+// AttachWindow wires window close-to-tray interception, focus tracking, and focus-triggered ADB refresh.
 func (a *App) AttachWindow(win *mygo.Window) {
+	vis := win.IsVisible()
+	foc := win.IsFocused()
 	a.mu.Lock()
 	a.win = win
+	a.mainWinVisible = vis
+	a.mainWinFocused = foc
 	a.mu.Unlock()
 
 	win.OnClose(func(e *mygo.CloseEvent) {
@@ -38,11 +42,29 @@ func (a *App) AttachWindow(win *mygo.Window) {
 		if !a.quitting.Load() && closeToTray && hasTray {
 			e.PreventDefault()
 			win.Hide()
+			a.SetMainWindowFocusState(false, false)
+			return
 		}
+		a.quitting.Store(true)
+		a.StopAllAudioRelays()
+		a.DestroyFloatingBar()
 	})
 
 	win.OnFocus(func() {
+		a.SetMainWindowFocusState(true, true)
 		a.RefreshDeviceAsync(false)
+	})
+	win.OnBlur(func() {
+		a.SetMainWindowFocusState(win.IsVisible(), false)
+	})
+	win.OnShow(func() {
+		a.SetMainWindowFocusState(true, win.IsFocused())
+	})
+	win.OnHide(func() {
+		a.SetMainWindowFocusState(false, false)
+	})
+	win.OnMinimize(func() {
+		a.SetMainWindowFocusState(false, false)
 	})
 }
 
@@ -82,16 +104,25 @@ func (a *App) updateTrayTooltip() {
 	tray := a.tray
 	st := a.lastDevice
 	qs := a.lastQuickState
+	unread := a.unreadRegularCount
+	forward := a.cfg.Defaults.ForwardNotifications
 	a.mu.Unlock()
 	if tray == nil {
 		return
 	}
 	tip := "ScrcpyApps"
 	if st.State == scrcpy.StateConnected {
+		var parts []string
+		if forward && unread > 0 {
+			parts = append(parts, fmt.Sprintf("%d 条新通知", unread))
+		}
 		if qs.BatteryKnown {
-			tip = fmt.Sprintf("ScrcpyApps — %s (%d%%)", st.Text, qs.BatteryLevel)
+			parts = append(parts, fmt.Sprintf("%s (%d%%)", st.Text, qs.BatteryLevel))
 		} else if strings.TrimSpace(st.Text) != "" {
-			tip = "ScrcpyApps — " + st.Text
+			parts = append(parts, st.Text)
+		}
+		if len(parts) > 0 {
+			tip = "ScrcpyApps — " + strings.Join(parts, " · ")
 		}
 	}
 	tray.SetToolTip(tip)
@@ -141,19 +172,46 @@ func (a *App) DestroyTray() {
 	}
 }
 
-type trayAppEntry struct {
-	index    int
-	label    string
-	pngBytes []byte
+func (a *App) buildTrayMenu() *mygo.Menu {
+	return mygo.NewMenu(a.buildTrayMenuItems())
 }
 
-func (a *App) buildTrayMenu() *mygo.Menu {
+func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 	items := []*mygo.MenuItem{
 		{
 			Label: "打开主窗口",
-			Icon:  micoWindow,
+			Icon:  micoExternalLink,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				a.ShowAndFocus()
+			},
+		},
+		{
+			Label: "快速打开应用...",
+			Icon:  micoWindow,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.OpenTrayQuickAppsFlyout(true)
+			},
+		},
+		{
+			Label: "快捷中文输入...",
+			Icon:  micoKeyboard,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.OpenTrayTextInputFlyout(true)
+			},
+		},
+		{
+			Label: "设备控制中心",
+			Icon:  micoSliders,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.OpenTrayControlCenterFlyout(0, true)
+			},
+		},
+		{
+			Label: "手机文件速取...",
+			Icon:  micoFolder,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.ShowAndFocus()
+				a.OpenPhoneFilesDialog()
 			},
 		},
 		mygo.Separator(),
@@ -163,40 +221,39 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 	dev := a.lastDevice
 	dndOn := a.lastDND
 	qs := a.lastQuickState
-	apps := make([]trayAppEntry, 0, len(a.cfg.Apps))
-	for i, entry := range a.cfg.Apps {
-		label := strings.TrimSpace(entry.Name)
-		if label == "" {
-			label = entry.Package
-		}
-		iconPath := scrcpy.ResolveIconPath(a.paths, entry)
-		apps = append(apps, trayAppEntry{
-			index:    i,
-			label:    label,
-			pngBytes: scrcpy.LoadIconAsPNG(iconPath),
-		})
-	}
+	floatMode := normalizeFloatingBarMode(a.cfg.Defaults.FloatingBarMode)
+	sessions := append([]RunningSession(nil), a.sessions...)
 	a.mu.Unlock()
 	connected := dev.State == scrcpy.StateConnected
 
-	if len(apps) > 0 {
-		for _, item := range apps {
-			idx := item.index
-			var menuIcon *mygo.MenuIcon
-			if len(item.pngBytes) > 0 {
-				if ico, err := mygo.NewMenuIcon(item.pngBytes, false); err == nil {
-					menuIcon = ico
-				}
+	if len(sessions) > 0 {
+		taskSub := make([]*mygo.MenuItem, 0, len(sessions)+2)
+		for _, rs := range sessions {
+			sessID := rs.ID
+			sessLabel := rs.Label
+			if sessLabel == "" {
+				sessLabel = rs.Package
 			}
-			items = append(items, &mygo.MenuItem{
-				Label: item.label,
-				Icon:  menuIcon,
+			taskSub = append(taskSub, &mygo.MenuItem{
+				Label: sessLabel,
+				Icon:  micoWindow,
 				Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.LaunchApp(idx, false)
+					a.FocusSession(sessID)
 				},
 			})
 		}
-		items = append(items, mygo.Separator())
+		taskSub = append(taskSub, mygo.Separator(), &mygo.MenuItem{
+			Label: "全部关闭",
+			Icon:  micoClose,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.CloseAllSessions(false)
+			},
+		})
+		items = append(items, &mygo.MenuItem{
+			Label:   fmt.Sprintf("运行中窗口 (%d)", len(sessions)),
+			Icon:    micoLayers,
+			Submenu: taskSub,
+		}, mygo.Separator())
 	}
 
 	items = append(items,
@@ -268,10 +325,12 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 				},
 				mygo.Separator(),
 				{
-					Label:    "音量 +",
+					Label:    "静音 / 取消静音",
+					Type:     mygo.MenuItemCheckbox,
+					Checked:  qs.VolumeMuted,
 					Disabled: !connected,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
-						a.AdjustVolumeAsync(1)
+						a.ToggleMuteAsync()
 					},
 				},
 				{
@@ -282,10 +341,10 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 					},
 				},
 				{
-					Label:    "静音 / 取消静音",
+					Label:    "音量 +",
 					Disabled: !connected,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
-						a.ToggleMuteAsync()
+						a.AdjustVolumeAsync(1)
 					},
 				},
 				{
@@ -301,6 +360,14 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 					Disabled: !connected,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.SleepDeviceAsync()
+					},
+				},
+				{
+					Label:    "截屏到剪贴板",
+					Icon:     micoCamera,
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.CaptureScreenshotToClipboardAsync()
 					},
 				},
 				mygo.Separator(),
@@ -321,6 +388,44 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 				},
 			},
 		},
+		&mygo.MenuItem{
+			Label: "投屏控制条",
+			Icon:  micoLayers,
+			Submenu: []*mygo.MenuItem{
+				{
+					Label:   "嵌入投屏标题栏（推荐）",
+					Type:    mygo.MenuItemCheckbox,
+					Checked: floatMode == floatingBarModeTitlebar,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						_ = a.SetFloatingBarMode(floatingBarModeTitlebar)
+					},
+				},
+				{
+					Label:   "桌面自由悬浮",
+					Type:    mygo.MenuItemCheckbox,
+					Checked: floatMode == floatingBarModeFloating,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						_ = a.SetFloatingBarMode(floatingBarModeFloating)
+					},
+				},
+				{
+					Label:   "关闭",
+					Type:    mygo.MenuItemCheckbox,
+					Checked: floatMode == floatingBarModeOff,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						_ = a.SetFloatingBarMode(floatingBarModeOff)
+					},
+				},
+				mygo.Separator(),
+				{
+					Label:    "重置悬浮条位置",
+					Disabled: floatMode != floatingBarModeFloating,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ResetFloatingBarPosition()
+					},
+				},
+			},
+		},
 		mygo.Separator(),
 		&mygo.MenuItem{
 			Label: "退出",
@@ -330,5 +435,5 @@ func (a *App) buildTrayMenu() *mygo.Menu {
 			},
 		},
 	)
-	return mygo.NewMenu(items)
+	return items
 }

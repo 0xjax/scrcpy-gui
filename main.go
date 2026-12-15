@@ -45,11 +45,16 @@ func main() {
 	mygo.App.OnSecondInstance(func([]string, string) {
 		a.ShowAndFocus()
 	})
+	mygo.App.OnNotificationClick(a.HandleDesktopNotificationClick)
 
 	mygo.App.OnBeforeQuit(a.HandleBeforeQuit)
 	mygo.App.OnQuitCanceled(a.HandleQuitCanceled)
 	mygo.App.OnWindowAllClosed(a.HandleWindowAllClosed)
 	mygo.App.OnQuit(func() {
+		a.UnregisterGlobalShortcuts()
+		a.StopAllAudioRelays()
+		a.StopKeepUnlocked(false)
+		a.DestroyFloatingBar()
 		a.StopDeviceMonitor()
 		a.DestroyTray()
 	})
@@ -57,19 +62,23 @@ func main() {
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:          "ScrcpyApps",
-			Width:          760,
-			Height:         560,
-			MinWidth:       560,
-			MinHeight:      440,
+			Width:          900,
+			Height:         680,
+			MinWidth:       680,
+			MinHeight:      540,
 			TitleBarStyle:  mygo.TitleBarHidden,
 			TitleBarHeight: 44,
 			Vibrancy:       mygo.VibrancyMica,
-			StateKey:       "main",
+			StateKey:       "main-v2",
 			Content:        ui.View(a.View),
 		})
 
 		a.AttachWindow(win)
 		a.InitTray(appIconPNG)
+		a.SyncFloatingBarVisibility()
+		if err := a.ApplyGlobalHotkey(cfg.Defaults.GlobalHotkey); err != nil {
+			log.Println("global hotkey warning:", err)
+		}
 		a.StartDeviceMonitor()
 		a.RefreshDeviceAsync(true)
 	})

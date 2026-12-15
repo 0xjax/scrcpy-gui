@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -23,12 +22,160 @@ type notifDisplayItem struct {
 	Label      string
 	TitleLine  string
 	BodyLine   string
+	FullBody   string
+	Expandable bool
 	TimeText   string
 }
 
 type notifCounts struct {
 	Regular int
 	Ongoing int
+}
+
+type bgAppDisplayItem struct {
+	Key        string
+	Package    string
+	AppName    string
+	Subtitle   string
+	Bitmap     *ui.Bitmap
+	BadgeText  string
+	BadgeColor s.Color
+}
+
+func bgAppDisplayEqual(x, y []bgAppDisplayItem) bool {
+	if len(x) != len(y) {
+		return false
+	}
+	for i := range x {
+		a, b := x[i], y[i]
+		if a.Key != b.Key ||
+			a.Package != b.Package ||
+			a.AppName != b.AppName ||
+			a.Subtitle != b.Subtitle ||
+			a.Bitmap != b.Bitmap ||
+			a.BadgeText != b.BadgeText ||
+			a.BadgeColor != b.BadgeColor {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) buildBackgroundAppDisplays(
+	raw []scrcpy.DeviceBackgroundApp,
+	recentClosed []string,
+	running []RunningSession,
+	cards []AppCard,
+	catalog []scrcpy.DeviceAppItem,
+	loadIcons bool,
+) []bgAppDisplayItem {
+	runningSet := make(map[string]bool, len(running))
+	for _, rs := range running {
+		if rs.IsMirror {
+			continue
+		}
+		if k := strings.ToLower(strings.TrimSpace(rs.Package)); k != "" {
+			runningSet[k] = true
+		}
+	}
+
+	cardByPkg := make(map[string]AppCard, len(cards))
+	for _, card := range cards {
+		if k := strings.ToLower(strings.TrimSpace(card.Entry.Package)); k != "" {
+			if _, exists := cardByPkg[k]; !exists {
+				cardByPkg[k] = card
+			}
+		}
+	}
+
+	catalogNameByPkg := make(map[string]string, len(catalog))
+	for _, it := range catalog {
+		k := strings.ToLower(strings.TrimSpace(it.Package))
+		name := strings.TrimSpace(it.Name)
+		if k != "" && name != "" {
+			if _, exists := catalogNameByPkg[k]; !exists {
+				catalogNameByPkg[k] = name
+			}
+		}
+	}
+
+	recentSet := make(map[string]bool, len(recentClosed))
+	for _, pkg := range recentClosed {
+		if k := strings.ToLower(strings.TrimSpace(pkg)); k != "" {
+			recentSet[k] = true
+		}
+	}
+
+	seen := make(map[string]bool, len(recentClosed)+len(raw))
+	var out []bgAppDisplayItem
+
+	appendPkg := func(pkg, subtitle string) {
+		cleanPkg := strings.TrimSpace(pkg)
+		if !scrcpy.IsValidPackageName(cleanPkg) {
+			return
+		}
+		pkgKey := strings.ToLower(cleanPkg)
+		if runningSet[pkgKey] || seen[pkgKey] {
+			return
+		}
+		seen[pkgKey] = true
+
+		appName := catalogNameByPkg[pkgKey]
+		if appName == "" {
+			appName = fallbackAppName(cleanPkg, "")
+		}
+		var bmp *ui.Bitmap
+		if loadIcons {
+			bmp = a.loadAnyBitmapForPackage(cleanPkg)
+		}
+		badgeText := scrcpy.GetBadgeText(appName)
+		badgeColor := s.Hex(scrcpy.GetBadgeColor(cleanPkg))
+		if card, ok := cardByPkg[pkgKey]; ok {
+			if loadIcons && card.Bitmap != nil {
+				bmp = card.Bitmap
+			}
+			if strings.TrimSpace(card.Entry.Name) != "" {
+				appName = strings.TrimSpace(card.Entry.Name)
+			}
+			if card.BadgeText != "" {
+				badgeText = card.BadgeText
+			}
+			badgeColor = card.BadgeColor
+		}
+
+		out = append(out, bgAppDisplayItem{
+			Key:        pkgKey,
+			Package:    cleanPkg,
+			AppName:    appName,
+			Subtitle:   subtitle,
+			Bitmap:     bmp,
+			BadgeText:  badgeText,
+			BadgeColor: badgeColor,
+		})
+	}
+
+	for _, pkg := range recentClosed {
+		appendPkg(pkg, "已关窗 · 后台保活")
+	}
+	for _, it := range raw {
+		pkgKey := strings.ToLower(strings.TrimSpace(it.Package))
+		if pkgKey == "" || runningSet[pkgKey] || seen[pkgKey] {
+			continue
+		}
+		if !it.FromRecent && len(catalogNameByPkg) > 0 {
+			_, inCard := cardByPkg[pkgKey]
+			_, inCatalog := catalogNameByPkg[pkgKey]
+			if !inCard && !inCatalog && !recentSet[pkgKey] {
+				continue
+			}
+		}
+		sub := it.Package
+		if recentSet[pkgKey] {
+			sub = "已关窗 · 后台保活"
+		}
+		appendPkg(it.Package, sub)
+	}
+	return out
 }
 
 func notifDisplayEqual(x, y []notifDisplayItem) bool {
@@ -44,8 +191,10 @@ func notifDisplayEqual(x, y []notifDisplayItem) bool {
 			a.Label != b.Label ||
 			a.TitleLine != b.TitleLine ||
 			a.BodyLine != b.BodyLine ||
+			a.FullBody != b.FullBody ||
+			a.Expandable != b.Expandable ||
 			a.TimeText != b.TimeText ||
-			a.Notif != b.Notif {
+			!scrcpy.DeviceNotificationEqual(a.Notif, b.Notif) {
 			return false
 		}
 	}
@@ -78,6 +227,13 @@ func (a *App) View() {
 	a.mu.Lock()
 	a.uiCtx = c
 	a.mu.Unlock()
+	ui.OnCleanup(func() {
+		a.mu.Lock()
+		if a.uiCtx == c {
+			a.uiCtx = nil
+		}
+		a.mu.Unlock()
+	})
 
 	c.SetThemes(appLightTheme, appDarkTheme)
 
@@ -90,40 +246,7 @@ func (a *App) View() {
 		return s.Background(chromeFallbackBg)
 	}))
 
-	ui.ToastViewportBase(func(v ui.Element) {
-		v.Style(
-			s.AlignSelf(s.Center),
-			s.Margin(s.AutoMargin, 0, 38, 0),
-			s.Gap(8),
-			s.Align(s.Center),
-		)
-	}, func(t ui.ToastParts) {
-		t.Root.Style(
-			s.Direction(s.Horizontal),
-			s.Align(s.Center),
-			s.Gap(8),
-			s.Padding(7, 14),
-			s.Radius(999),
-			s.MaxWidth(460),
-			s.Background(toastBg),
-			s.BorderWidth(1),
-			s.BorderColor(toastBorder),
-			s.TextColor(toastText),
-			s.Shadow(toastShadow),
-			ui.Animate(toastTransition),
-			s.Enter(s.Opacity(0), s.Y(8)),
-			s.Exit(s.Opacity(0), s.Y(4)),
-		)
-		switch t.Type {
-		case "error":
-			ui.Icon(icoAlertTriangle).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Danger), s.NoShrink(true))
-		case "success":
-			ui.Icon(icoCheck).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Success), s.NoShrink(true))
-		default:
-			ui.Icon(icoInfo).Style(s.Width(14), s.Height(14), s.TextColor(accentSoftText), s.NoShrink(true))
-		}
-		ui.Text(t.Title).Style(s.FontSize(12), s.FontWeight(s.Medium), s.SingleLine(true))
-	})
+	configureToastViewport(38)
 
 	filteredCards := ui.NewMemoFunc(func() []AppCard {
 		all := a.cards.Get()
@@ -153,11 +276,19 @@ func (a *App) View() {
 	ui.Shortcut(ui.Cmd, ui.KeyComma, func() { a.showSettings.Set(true) })
 	ui.Shortcut(ui.Cmd, ui.KeyI, func() {
 		if a.showDevicePopover.Peek() && a.controlCenterTab.Peek() == 1 {
-			a.showDevicePopover.Set(false)
+			a.DismissMainPopover()
 			return
 		}
 		a.OpenControlCenter(1)
 	})
+	ui.Shortcut(ui.Cmd, ui.KeyT, func() {
+		if a.showDevicePopover.Peek() && a.controlCenterTab.Peek() == 2 {
+			a.DismissMainPopover()
+			return
+		}
+		a.OpenControlCenter(2)
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyD, func() { a.OpenPhoneFilesDialog() })
 	ui.Shortcut(0, ui.KeyF5, func() { a.RefreshDeviceAsync(true) })
 	ui.Shortcut(ui.Cmd, ui.KeyR, func() { a.RefreshDeviceAsync(true) })
 
@@ -172,22 +303,53 @@ func (a *App) View() {
 		})
 	}
 
+	fileDropOver := ui.NewSignal(false)
+
 	ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 	).Children(func() {
 		a.renderTitleBar(bar)
 
-		ui.Column().Style(workspaceCardStyle, s.Dynamic(func() s.Attr {
-			if vibrant.Get() {
-				return s.Background(workspaceBgVibrant)
-			}
-			return s.Background(workspaceBgOpaque)
-		})).Children(func() {
-			a.renderActionBar(filteredCards)
-			a.renderContextBanner()
-			a.renderBody(filteredCards)
-		})
+		ui.Column().
+			Style(
+				workspaceCardStyle,
+				s.Dynamic(func() s.Attr {
+					if vibrant.Get() {
+						return s.Background(workspaceBgVibrant)
+					}
+					return s.Background(workspaceBgOpaque)
+				}),
+				s.When(fileDropOver, workspaceDropOverStyle),
+			).
+			OnFileDragOver(fileDropOver.Set).
+			OnFileDrop(func(files []string) {
+				fileDropOver.Set(false)
+				a.PushFilesToPhoneAsync(files, "/sdcard/Download")
+			}).
+			Children(func() {
+				a.renderActionBar(filteredCards)
+				a.renderContextBanner()
+				a.renderBody(filteredCards)
+
+				ui.Show(fileDropOver, func() {
+					ui.Row().Style(
+						s.Position(s.Absolute),
+						s.Bottom(16),
+						s.AlignSelf(s.Center),
+						s.Align(s.Center),
+						s.Gap(6),
+						s.Padding(7, 14),
+						s.Radius(999),
+						s.Background(s.Palette.Accent),
+						s.TextColor(s.Palette.AccentText),
+						s.Shadow(toastShadow),
+					).Children(func() {
+						ui.Icon(icoUpload).Style(s.Width(13), s.Height(13))
+						ui.Text("松开发送到手机 /sdcard/Download").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.NoWrap(true))
+					})
+				})
+			})
 
 		a.renderFooter()
 	})
@@ -197,6 +359,162 @@ func (a *App) View() {
 	a.renderSettingsDialog()
 	a.renderRuntimeDialog()
 	a.renderWirelessDialog()
+	a.renderPhoneFilesDialog()
+}
+
+func configureToastViewport(bottomMargin float32) {
+	ui.ToastViewportBase(func(v ui.Element) {
+		v.Style(
+			s.AlignSelf(s.Center),
+			s.Margin(s.AutoMargin, 0, bottomMargin, 0),
+			s.Gap(8),
+			s.Align(s.Center),
+		)
+	}, func(t ui.ToastParts) {
+		t.Root.Style(
+			s.Direction(s.Horizontal),
+			s.Align(s.Center),
+			s.Gap(8),
+			s.Padding(7, 14),
+			s.Radius(999),
+			s.MaxWidth(460),
+			s.Background(toastBg),
+			s.BorderWidth(1),
+			s.BorderColor(toastBorder),
+			s.TextColor(toastText),
+			s.Shadow(toastShadow),
+			ui.Animate(toastTransition),
+			s.Enter(s.Opacity(0), s.Y(8)),
+			s.Exit(s.Opacity(0), s.Y(4)),
+		)
+		switch t.Type {
+		case "error":
+			ui.Icon(icoAlertTriangle).Style(s.Width(14), s.Height(14), s.TextColor(toastDangerIcon), s.NoShrink(true))
+		case "success":
+			ui.Icon(icoCheck).Style(s.Width(14), s.Height(14), s.TextColor(toastSuccessIcon), s.NoShrink(true))
+		default:
+			ui.Icon(icoInfo).Style(s.Width(14), s.Height(14), s.TextColor(toastInfoIcon), s.NoShrink(true))
+		}
+		ui.Text(t.Title).Style(s.FontSize(12), s.FontWeight(s.Medium), s.SingleLine(true))
+	})
+}
+
+func (a *App) renderDevicePillBadges(textMaxWidth float32, showTooltips bool, hideText func() bool) {
+	ui.Box().Style(s.Width(12), s.Height(12), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+		ui.Show(a.refreshingDevice, func() {
+			ui.Spinner().Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.Accent))
+		}, func() {
+			ui.Box().Style(
+				s.Width(7),
+				s.Height(7),
+				s.NoShrink(true),
+				s.Radius(999),
+				s.Background(func() s.Color {
+					switch a.device.Get().State {
+					case scrcpy.StateConnected:
+						return s.Palette.Success
+					case scrcpy.StateUnauthorized:
+						return s.Palette.Warning
+					default:
+						return s.Palette.TextMuted
+					}
+				}),
+			)
+		})
+	})
+
+	renderDeviceName := func() {
+		ui.Icon(func() *ui.SVG {
+			dev := a.device.Get()
+			if dev.State != scrcpy.StateConnected {
+				if len(dev.MDNSServices) > 0 {
+					return icoWifi
+				}
+				return icoSmartphone
+			}
+			for _, d := range dev.Devices {
+				if d.Serial == dev.SelectedSerial {
+					if d.IsWireless {
+						return icoWifi
+					}
+					return icoUsb
+				}
+			}
+			return icoSmartphone
+		}).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+
+		textAttrs := []s.Attr{s.FontSize(12), s.FontWeight(s.Medium), s.SingleLine(true), s.MinWidth(0)}
+		if textMaxWidth > 0 {
+			textAttrs = append(textAttrs, s.MaxWidth(textMaxWidth))
+		}
+		ui.Text(func() string {
+			t := a.device.Get().Text
+			if t == "" {
+				return "正在检测设备..."
+			}
+			return t
+		}).Style(textAttrs...)
+	}
+	if hideText != nil {
+		ui.Show(func() bool { return !hideText() }, renderDeviceName)
+	} else {
+		renderDeviceName()
+	}
+
+	ui.Show(func() bool {
+		return a.device.Get().State == scrcpy.StateConnected && a.quickState.Get().BatteryKnown
+	}, func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(2), s.NoShrink(true)).Children(func() {
+			ui.Icon(func() *ui.SVG {
+				if a.quickState.Get().BatteryCharging {
+					return icoBatteryCharging
+				}
+				return icoBattery
+			}).Style(s.Width(12), s.Height(12), s.TextColor(func() s.Color {
+				qs := a.quickState.Get()
+				if qs.BatteryCharging {
+					return s.Palette.Success
+				}
+				if qs.BatteryLevel <= 20 {
+					return s.Palette.Warning
+				}
+				return s.Palette.TextMuted
+			}))
+			ui.Text(func() string {
+				return fmt.Sprintf("%d%%", a.quickState.Get().BatteryLevel)
+			}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(func() s.Color {
+				qs := a.quickState.Get()
+				if qs.BatteryCharging {
+					return s.Palette.Success
+				}
+				if qs.BatteryLevel <= 20 {
+					return s.Palette.Warning
+				}
+				return s.Palette.TextMuted
+			}), s.NoWrap(true))
+		})
+	})
+
+	ui.Show(a.dndEnabled, func() {
+		badge := ui.Row()
+		if showTooltips {
+			badge.Tooltip("手机已开启勿扰模式（新通知将静音推送）")
+		}
+		badge.
+			Style(
+				s.Align(s.Center),
+				s.Gap(3),
+				s.Padding(1, 5),
+				s.Radius(999),
+				s.Background(bannerWarnBg),
+				s.TextColor(bannerWarnText),
+				s.NoShrink(true),
+			).
+			Children(func() {
+				ui.Icon(icoDND).Style(s.Width(10), s.Height(10))
+				ui.Text("勿扰").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.NoWrap(true))
+			})
+	})
 }
 
 func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
@@ -217,118 +535,45 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 
 			ui.Box().Style(s.Width(1), s.Height(14), s.Background(s.Palette.Border), s.Margin(0, 2), s.NoShrink(true))
 
+			ui.Watch(a.showDevicePopover.Get, func(cur, prev bool) {
+				if prev && !cur {
+					a.RecordMainPopoverClosed(a.controlCenterTab.Peek())
+				}
+			})
+
 			devicePill := ui.ButtonBase().
 				Label("设备连接与快捷控制").
-				Tooltip("点击打开设备控制中心：多设备切换、电量、通知、非主屏直控与无线连接").
+				Tooltip("点击打开设备控制中心：多设备切换、电量、通知、快捷控制与运行中任务").
 				Style(devicePillStyle).
 				OnClick(func() {
-					if a.showDevicePopover.Peek() {
-						a.showDevicePopover.Set(false)
-						return
-					}
-					a.OpenControlCenter(0)
+					a.ToggleMainControlCenter(0, false)
 				}).
 				Children(func() {
-					ui.Show(a.refreshingDevice, func() {
-						ui.Spinner().Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.Accent))
-					}, func() {
-						ui.Box().Style(
-							s.Width(7),
-							s.Height(7),
-							s.NoShrink(true),
-							s.Radius(999),
-							s.Background(func() s.Color {
-								switch a.device.Get().State {
-								case scrcpy.StateConnected:
-									return s.Palette.Success
-								case scrcpy.StateUnauthorized:
-									return s.Palette.Warning
-								default:
-									return s.Palette.TextMuted
-								}
-							}),
-						)
-					})
-
-					ui.Icon(func() *ui.SVG {
-						dev := a.device.Get()
-						if dev.State != scrcpy.StateConnected {
-							if len(dev.MDNSServices) > 0 {
-								return icoWifi
-							}
-							return icoSmartphone
-						}
-						for _, d := range dev.Devices {
-							if d.Serial == dev.SelectedSerial {
-								if d.IsWireless {
-									return icoWifi
-								}
-								return icoUsb
-							}
-						}
-						return icoSmartphone
-					}).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-
-					ui.Text(func() string {
-						t := a.device.Get().Text
-						if t == "" {
-							return "正在检测设备..."
-						}
-						return t
-					}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.SingleLine(true), s.MinWidth(0))
-
-					ui.Show(func() bool {
-						return a.device.Get().State == scrcpy.StateConnected && a.quickState.Get().BatteryKnown
-					}, func() {
-						ui.Row().Style(s.Align(s.Center), s.Gap(2), s.NoShrink(true)).Children(func() {
-							ui.Icon(func() *ui.SVG {
-								if a.quickState.Get().BatteryCharging {
-									return icoBatteryCharging
-								}
-								return icoBattery
-							}).Style(s.Width(12), s.Height(12), s.TextColor(func() s.Color {
-								qs := a.quickState.Get()
-								if qs.BatteryCharging {
-									return s.Palette.Success
-								}
-								if qs.BatteryLevel <= 20 {
-									return s.Palette.Warning
-								}
-								return s.Palette.TextMuted
-							}))
-							ui.Text(func() string {
-								return fmt.Sprintf("%d%%", a.quickState.Get().BatteryLevel)
-							}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(func() s.Color {
-								qs := a.quickState.Get()
-								if qs.BatteryCharging {
-									return s.Palette.Success
-								}
-								if qs.BatteryLevel <= 20 {
-									return s.Palette.Warning
-								}
-								return s.Palette.TextMuted
-							}), s.NoWrap(true))
-						})
-					})
-
-					ui.Show(a.dndEnabled, func() {
-						ui.Box().Style(
-							s.Padding(2, 5),
-							s.Radius(999),
-							s.Background(bannerWarnBg),
-							s.TextColor(bannerWarnText),
-							s.NoShrink(true),
-						).Children(func() {
-							ui.Icon(icoBellOff).Style(s.Width(10), s.Height(10))
-						})
-					})
-
+					a.renderDevicePillBadges(0, true, nil)
 					ui.Icon(icoChevronDown).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 				})
 
 			ui.Popover(devicePill, a.showDevicePopover, a.renderDevicePopover, ui.Placement{Side: ui.SideBottom, Align: s.Start, Offset: 6})
 
 			ui.Spacer()
+
+			runningCount := ui.NewMemo(func() int {
+				return len(a.runningSessions.Get())
+			})
+
+			bgAppCount := ui.NewMemo(func() int {
+				if a.device.Get().State != scrcpy.StateConnected && len(a.recentClosedBg.Get()) == 0 {
+					return 0
+				}
+				return len(a.buildBackgroundAppDisplays(
+					a.backgroundApps.Get(),
+					a.recentClosedBg.Get(),
+					a.runningSessions.Get(),
+					a.cards.Get(),
+					a.appCatalog.Get(),
+					false,
+				))
+			})
 
 			regularNotifCount := ui.NewMemo(func() int {
 				if a.device.Get().State != scrcpy.StateConnected {
@@ -345,15 +590,77 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 
 			ui.Row().Style(s.Gap(3), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 				ui.ButtonBase().
-					Label("手机通知").
-					Tooltip("手机通知（非主屏轻桥接，Ctrl+I）").
-					Style(chromeIconBtnStyle).
-					OnClick(func() {
-						if a.showDevicePopover.Peek() && a.controlCenterTab.Peek() == 1 {
-							a.showDevicePopover.Set(false)
-							return
+					Label("任务与后台").
+					Tooltip(func() string {
+						rc := runningCount.Get()
+						bc := bgAppCount.Get()
+						switch {
+						case rc > 0 && bc > 0:
+							return fmt.Sprintf("运行中 %d 个窗口 · 手机后台 %d 个应用 (Ctrl+T)", rc, bc)
+						case rc > 0:
+							return fmt.Sprintf("运行中 %d 个投屏窗口 (Ctrl+T)", rc)
+						case bc > 0:
+							return fmt.Sprintf("手机后台运行 %d 个应用 (Ctrl+T)", bc)
+						default:
+							return "管理投屏窗口与手机后台任务 (Ctrl+T)"
 						}
-						a.OpenControlCenter(1)
+					}).
+					Style(s.Dynamic(func() s.Attr {
+						if runningCount.Get() > 0 {
+							return runningBadgePillStyle
+						}
+						return chromeIconBtnStyle
+					})).
+					OnPointer(func(ev ui.PointerEvent) {
+						if ev.Kind == ui.PointerPress && ev.Button == 0 {
+							a.OnMainControlCenterTriggerPress(2)
+						} else if ev.Kind == ui.PointerCancel {
+							a.CancelMainControlCenterTriggerPress(2)
+						}
+					}).
+					OnClick(func() {
+						a.ToggleMainControlCenter(2, true)
+					}).
+					Children(func() {
+						ui.Show(func() bool { return runningCount.Get() > 0 }, func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+								ui.Box().Style(s.Width(6), s.Height(6), s.Radius(999), s.Background(s.Palette.Success), s.NoShrink(true))
+								ui.Icon(icoLayers).Style(s.Width(13), s.Height(13))
+								ui.Text(func() string {
+									return fmt.Sprintf("%d", runningCount.Get())
+								}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.NoWrap(true))
+							})
+						}, func() {
+							ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+								ui.Icon(icoLayers).Style(s.Width(15), s.Height(15))
+								ui.Show(func() bool { return bgAppCount.Get() > 0 }, func() {
+									ui.Box().Style(
+										s.Position(s.Absolute),
+										s.Top(5),
+										s.Right(5),
+										s.Width(6),
+										s.Height(6),
+										s.Radius(999),
+										s.Background(s.Palette.TextMuted),
+									)
+								})
+							})
+						})
+					})
+
+				ui.ButtonBase().
+					Label("手机通知").
+					Tooltip("手机通知（实时桌面流转，Ctrl+I）").
+					Style(chromeIconBtnStyle).
+					OnPointer(func(ev ui.PointerEvent) {
+						if ev.Kind == ui.PointerPress && ev.Button == 0 {
+							a.OnMainControlCenterTriggerPress(1)
+						} else if ev.Kind == ui.PointerCancel {
+							a.CancelMainControlCenterTriggerPress(1)
+						}
+					}).
+					OnClick(func() {
+						a.ToggleMainControlCenter(1, true)
 					}).
 					Children(func() {
 						ui.Icon(icoBell).Style(s.Width(15), s.Height(15))
@@ -368,6 +675,15 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 								s.Background(s.Palette.Accent),
 							)
 						})
+					})
+
+				ui.ButtonBase().
+					Label("手机文件").
+					Tooltip("手机高频文件速取与发送 (Ctrl+D)").
+					Style(chromeIconBtnStyle).
+					OnClick(func() { a.OpenPhoneFilesDialog() }).
+					Children(func() {
+						ui.Icon(icoFolder).Style(s.Width(15), s.Height(15))
 					})
 
 				ui.ButtonBase().
@@ -398,16 +714,6 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 					})
 
 				ui.ButtonBase().
-					Label("刷新设备").
-					Tooltip("刷新设备与无线扫描 (F5)").
-					Style(chromeIconBtnStyle).
-					Disabled(a.refreshingDevice).
-					OnClick(func() { a.RefreshDeviceAsync(true) }).
-					Children(func() {
-						ui.Icon(icoRefresh).Style(s.Width(15), s.Height(15))
-					})
-
-				ui.ButtonBase().
 					Label("无线连接").
 					Tooltip("无线连接与配对...").
 					Style(chromeIconBtnStyle).
@@ -434,10 +740,146 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 	panel.Style(devicePopoverStyle, s.Dynamic(func() s.Attr {
 		h := c.Size().Get().Height
 		if h <= 0 {
-			return s.Attr{}
+			return s.Height(520)
 		}
-		return s.MaxHeight(max(240, h-60))
+		return s.Of(
+			s.Height(min(max(h-68, 320), 560)),
+			s.MaxHeight(max(260, h-60)),
+		)
 	}))
+	a.renderControlCenterContent(func() { a.DismissMainPopover() })
+}
+
+var discreteLevelSteps = []int{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}
+
+func isDiscreteLevelFilled(curPct, level, minNonZero int) bool {
+	if curPct <= 0 {
+		return false
+	}
+	if level == 10 && minNonZero > 0 && curPct >= minNonZero {
+		return true
+	}
+	return curPct >= level-4
+}
+
+func renderNativeVolumeStepperRow(
+	volStepsMemo *ui.Memo[int],
+	curLevel func() int,
+	disabled func() bool,
+	onStep func(int),
+	onSetLevel func(int),
+) {
+	ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(4)).Children(func() {
+		ui.ButtonBase().
+			Label("降低媒体音量").
+			Tooltip("降低媒体音量").
+			Disabled(func() bool { return disabled() || curLevel() <= 0 }).
+			Style(discreteStepBtnStyle).
+			OnClick(func() { onStep(-1) }).
+			Children(func() {
+				ui.Icon(icoMinus).Style(s.Width(11), s.Height(11))
+			})
+
+		ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+			ui.DynamicOn(volStepsMemo.Get, func(steps int) {
+				gap := float32(2)
+				if steps > 20 {
+					gap = 1
+				}
+				ui.Box().Label("媒体音量").Style(s.Width(s.Fill), s.Columns(s.Repeat(steps, s.Fr(1))), s.Gap(gap)).Children(func() {
+					for i := 1; i <= steps; i++ {
+						lvl := i
+						segLabel := fmt.Sprintf("媒体音量 %d/%d", lvl, steps)
+						segTip := fmt.Sprintf("媒体音量 %d/%d (%d%%)", lvl, steps, scrcpy.VolumePctForLevel(lvl, 0, steps))
+						ui.ButtonBase().
+							Label(segLabel).
+							Tooltip(segTip).
+							Disabled(disabled).
+							Style(discreteSegmentHitStyle).
+							OnClick(func() { onSetLevel(lvl) }).
+							Children(func() {
+								ui.Box().Style(s.Dynamic(func() s.Attr {
+									if curLevel() >= lvl {
+										return discreteBarFilledStyle
+									}
+									return discreteBarEmptyStyle
+								}))
+							})
+					}
+				})
+			})
+		})
+
+		ui.ButtonBase().
+			Label("提高媒体音量").
+			Tooltip("提高媒体音量").
+			Disabled(func() bool { return disabled() || curLevel() >= volStepsMemo.Get() }).
+			Style(discreteStepBtnStyle).
+			OnClick(func() { onStep(1) }).
+			Children(func() {
+				ui.Icon(icoPlus).Style(s.Width(11), s.Height(11))
+			})
+	})
+}
+
+func renderDiscreteStepperRow(
+	namePrefix, decLabel, incLabel string,
+	minPct, minNonZero int,
+	currentPct func() int,
+	disabled func() bool,
+	onStep func(int),
+	onSet func(int),
+) {
+	ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(4)).Children(func() {
+		ui.ButtonBase().
+			Label(decLabel).
+			Tooltip(decLabel).
+			Disabled(func() bool { return disabled() || currentPct() <= minPct }).
+			Style(discreteStepBtnStyle).
+			OnClick(func() { onStep(-1) }).
+			Children(func() {
+				ui.Icon(icoMinus).Style(s.Width(11), s.Height(11))
+			})
+
+		ui.Box().Label(namePrefix).Style(s.Grow(1), s.MinWidth(0), s.Columns(s.Repeat(10, s.Fr(1))), s.Gap(2)).Children(func() {
+			for _, lvl := range discreteLevelSteps {
+				level := lvl
+				segLabel := fmt.Sprintf("%s %d%%", namePrefix, level)
+				ui.ButtonBase().
+					Label(segLabel).
+					Tooltip(segLabel).
+					Disabled(disabled).
+					Style(discreteSegmentHitStyle).
+					OnClick(func() { onSet(level) }).
+					Children(func() {
+						ui.Box().Style(s.Dynamic(func() s.Attr {
+							if isDiscreteLevelFilled(currentPct(), level, minNonZero) {
+								return discreteBarFilledStyle
+							}
+							return discreteBarEmptyStyle
+						}))
+					})
+			}
+		})
+
+		ui.ButtonBase().
+			Label(incLabel).
+			Tooltip(incLabel).
+			Disabled(func() bool { return disabled() || currentPct() >= 100 }).
+			Style(discreteStepBtnStyle).
+			OnClick(func() { onStep(1) }).
+			Children(func() {
+				ui.Icon(icoPlus).Style(s.Width(11), s.Height(11))
+			})
+	})
+}
+
+func (a *App) renderControlCenterContent(onDismiss func()) {
+	dismiss := func() {
+		if onDismiss != nil {
+			onDismiss()
+		}
+	}
 
 	devicesMemo := ui.NewMemoFunc(func() []scrcpy.ConnectedDevice {
 		return a.device.Get().Devices
@@ -450,10 +892,13 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 	ui.Watch(func() int {
 		return a.controlCenterTab.Get()
 	}, func(tab, _ int) {
-		if tab == 1 {
-			a.RefreshNotificationsAsync()
-		} else {
+		switch tab {
+		case 0:
 			a.RefreshQuickStateAsync()
+		case 1:
+			a.RefreshNotificationsAsync()
+		case 2:
+			a.RefreshBackgroundAppsAsync()
 		}
 	})
 
@@ -504,29 +949,20 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 			Disabled(a.refreshingDevice).
 			OnClick(func() {
 				a.RefreshDeviceAsync(true)
-				if a.controlCenterTab.Peek() == 1 {
+				switch a.controlCenterTab.Peek() {
+				case 1:
 					a.RefreshNotificationsAsync()
+				case 2:
+					a.RefreshBackgroundAppsAsync()
 				}
 			}).
 			Children(func() {
 				ui.Icon(icoRefresh).Style(s.Width(11), s.Height(11))
 				ui.Text("刷新").Style(s.FontSize(11.5))
 			})
-
-		ui.ButtonBase().
-			Label("无线配对").
-			Style(s.Of(presetChipStyle, s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4))).
-			OnClick(func() {
-				a.showDevicePopover.Set(false)
-				a.showWireless.Set(true)
-			}).
-			Children(func() {
-				ui.Icon(icoWifi).Style(s.Width(11), s.Height(11))
-				ui.Text("无线").Style(s.FontSize(11.5))
-			})
 	})
 
-	ui.Segmented(a.controlCenterTab, "快捷控制", "通知").FillEqually().Label("控制中心分组")
+	ui.Segmented(a.controlCenterTab, "快捷控制", "通知", "任务").FillEqually().Label("控制中心分组")
 
 	notifCountsMemo := ui.NewMemo(func() notifCounts {
 		var cnt notifCounts
@@ -544,6 +980,8 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 		raw := a.notifications.Get()
 		showOngoing := a.showOngoingNotifs.Get()
 		cards := a.cards.Get()
+		catalog := a.appCatalog.Get()
+		_ = a.iconCacheRev.Get()
 
 		cardByPkg := make(map[string]AppCard, len(cards))
 		for _, card := range cards {
@@ -553,21 +991,42 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 			}
 		}
 
+		catalogNameByPkg := make(map[string]string, len(catalog))
+		for _, it := range catalog {
+			k := strings.ToLower(strings.TrimSpace(it.Package))
+			name := strings.TrimSpace(it.Name)
+			if k != "" && name != "" {
+				if _, exists := catalogNameByPkg[k]; !exists {
+					catalogNameByPkg[k] = name
+				}
+			}
+		}
+
 		now := time.Now()
 		var out []notifDisplayItem
 		for _, n := range raw {
 			if n.IsOngoing && !showOngoing {
 				continue
 			}
-			appName := fallbackAppName(n.Package, n.ChannelName)
+			pkg := strings.TrimSpace(n.Package)
+			pkgKey := strings.ToLower(pkg)
+			appName := catalogNameByPkg[pkgKey]
+			if appName == "" {
+				appName = fallbackAppName(pkg, n.ChannelName)
+			}
 			if n.IsSystem {
 				appName = "系统通知"
 			}
 			var bmp *ui.Bitmap
+			if !n.IsSystem && pkg != "" {
+				bmp = a.loadAnyBitmapForPackage(pkg)
+			}
 			badgeText := scrcpy.GetBadgeText(appName)
 			badgeColor := s.Hex(scrcpy.GetBadgeColor(n.Package))
-			if card, ok := cardByPkg[strings.ToLower(strings.TrimSpace(n.Package))]; ok {
-				bmp = card.Bitmap
+			if card, ok := cardByPkg[pkgKey]; ok {
+				if card.Bitmap != nil {
+					bmp = card.Bitmap
+				}
 				if strings.TrimSpace(card.Entry.Name) != "" {
 					appName = strings.TrimSpace(card.Entry.Name)
 				}
@@ -581,10 +1040,23 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 			if titleLine == "" {
 				titleLine = appName
 			}
+			subText := strings.TrimSpace(n.SubText)
 			bodyLine := strings.TrimSpace(n.Text)
 			if bodyLine == "" {
-				bodyLine = strings.TrimSpace(n.SubText)
+				bodyLine = subText
 			}
+			fullBody := strings.TrimSpace(n.FullText)
+			if fullBody == "" {
+				fullBody = bodyLine
+			}
+			if subText != "" && !strings.Contains(fullBody, subText) {
+				if fullBody == "" {
+					fullBody = subText
+				} else {
+					fullBody += "\n" + subText
+				}
+			}
+			expandable := len([]rune(fullBody)) > 48 || strings.Contains(fullBody, "\n") || (subText != "" && bodyLine != fullBody)
 			key := n.Key
 			if key == "" {
 				key = fmt.Sprintf("%s|%s|%d", n.Package, titleLine, n.WhenMs)
@@ -603,11 +1075,32 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 				Label:      label,
 				TitleLine:  titleLine,
 				BodyLine:   bodyLine,
+				FullBody:   fullBody,
+				Expandable: expandable,
 				TimeText:   formatRelativeTime(n.WhenMs, now),
 			})
 		}
 		return out
 	}, notifDisplayEqual)
+
+	bgAppsMemo := ui.NewMemoFunc(func() []bgAppDisplayItem {
+		return a.buildBackgroundAppDisplays(
+			a.backgroundApps.Get(),
+			a.recentClosedBg.Get(),
+			a.runningSessions.Get(),
+			a.cards.Get(),
+			a.appCatalog.Get(),
+			true,
+		)
+	}, bgAppDisplayEqual)
+
+	volStepsMemo := ui.NewMemo(func() int {
+		qs := a.quickState.Get()
+		if qs.VolumeKnown && qs.VolumeMax > qs.VolumeMin {
+			return scrcpy.VolumeNativeSteps(qs.VolumeMin, qs.VolumeMax)
+		}
+		return 15
+	})
 
 	ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 		ui.TabPanels(a.controlCenterTab,
@@ -650,7 +1143,7 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 									).
 									OnClick(func() {
 										a.SelectDevice(serial)
-										a.showDevicePopover.Set(false)
+										dismiss()
 									}).
 									Children(func() {
 										ui.Icon(devIcon).Style(s.Width(13), s.Height(13), s.NoShrink(true))
@@ -675,7 +1168,7 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 									ui.Text(addr).Style(s.FontSize(12), s.FontWeight(s.Medium), s.Grow(1), s.SingleLine(true))
 									ui.PrimaryButton("重连").Style(smallBtnStyle).OnClick(func() {
-										a.showDevicePopover.Set(false)
+										dismiss()
 										a.ConnectWirelessAsync(addr)
 									})
 								})
@@ -685,7 +1178,7 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 
 					// 2x2 Direct Non-Main-Screen Toggles (popover remains open)
 					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(7)).Children(func() {
-						renderQuickTile(icoBellOff, "勿扰模式", "",
+						renderQuickTile(icoDND, "勿扰模式", "",
 							func() string {
 								if a.dndEnabled.Get() {
 									return "已开启 · 点击关闭"
@@ -734,34 +1227,32 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 						)
 					})
 
-					// Brightness slider + Auto chip (non-main-screen)
-					ui.Row().Style(
-						s.Width(s.Fill),
-						s.Align(s.Center),
-						s.Gap(8),
-						s.Padding(7, 10),
-						s.Radius(10),
-						s.Background(surfaceSubtle),
-						s.BorderWidth(1),
-						s.BorderColor(s.Palette.Border),
-					).Children(func() {
-						ui.Icon(icoSun).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+					// Single-row symmetrical 10-step Brightness bar + Auto chip (non-main-screen)
+					curBright := func() int {
+						pct := a.quickState.Get().BrightnessPct
+						if pct < 0 {
+							return 50
+						}
+						return pct
+					}
+					ui.Row().Style(discreteControlCardStyle).Children(func() {
+						ui.Icon(icoSun).Tooltip("屏幕亮度").Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 
-						ui.Slider(a.brightnessSlider, 5, 100).
-							Label("屏幕亮度").
-							Disabled(func() bool { return !isConnected() }).
-							Style(s.Grow(1), s.MinWidth(0)).
-							OnChange(func() {
-								a.ScheduleSetBrightness(int(math.Round(a.brightnessSlider.Peek())))
-							})
+						renderDiscreteStepperRow(
+							"屏幕亮度",
+							"降低屏幕亮度",
+							"提高屏幕亮度",
+							5,
+							5,
+							curBright,
+							func() bool { return !isConnected() },
+							a.StepBrightness,
+							a.ScheduleSetBrightness,
+						)
 
 						ui.Text(func() string {
-							pct := a.quickState.Get().BrightnessPct
-							if pct < 0 {
-								pct = int(math.Round(a.brightnessSlider.Get()))
-							}
-							return fmt.Sprintf("%d%%", pct)
-						}).Style(s.Width(32), s.TextAlign(s.End), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+							return fmt.Sprintf("%d%%", curBright())
+						}).Style(s.Width(36), s.TextAlign(s.End), s.SingleLine(true), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 
 						ui.ButtonBase().
 							Label("自动亮度").
@@ -779,16 +1270,124 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 							})
 					})
 
-					// Persistent Volume, Media & Sleep strip
-					ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center)).Children(func() {
-						renderMediaBtn(icoVolumeDown, "音量 -", "音量 - (Alt+↓)", isConnected, func() { a.AdjustVolumeAsync(-1) })
-						renderMediaBtn(icoVolumeMute, "静音 / 取消静音", "静音 / 取消静音", isConnected, func() { a.ToggleMuteAsync() })
-						renderMediaBtn(icoVolumeUp, "音量 +", "音量 + (Alt+↑)", isConnected, func() { a.AdjustVolumeAsync(1) })
+					// Single-row symmetrical native-step Media Volume bar + Mute chip (non-main-screen)
+					curVolLevel := func() int {
+						qs := a.quickState.Get()
+						if qs.VolumeMuted || !qs.VolumeKnown {
+							return 0
+						}
+						return scrcpy.VolumeLevelForIndex(qs.VolumeIndex, qs.VolumeMin, qs.VolumeMax)
+					}
+					ui.Row().Style(discreteControlCardStyle).Children(func() {
+						ui.Icon(func() *ui.SVG {
+							qs := a.quickState.Get()
+							lvl := curVolLevel()
+							steps := volStepsMemo.Get()
+							if qs.VolumeMuted || (qs.VolumeKnown && lvl == 0) {
+								return icoVolumeMute
+							}
+							if qs.VolumeKnown && lvl*2 < steps {
+								return icoVolumeDown
+							}
+							return icoVolumeUp
+						}).Tooltip("媒体音量").Style(s.Width(14), s.Height(14), s.TextColor(func() s.Color {
+							qs := a.quickState.Get()
+							if qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0) {
+								return bannerWarnText
+							}
+							return s.Palette.TextMuted
+						}), s.NoShrink(true))
 
-						ui.Box().Style(s.Width(1), s.Height(18), s.Background(s.Palette.Border), s.NoShrink(true))
+						renderNativeVolumeStepperRow(
+							volStepsMemo,
+							curVolLevel,
+							func() bool { return !isConnected() },
+							a.StepVolume,
+							a.ScheduleSetVolumeLevel,
+						)
 
-						renderMediaBtn(icoPlayPause, "播放 / 暂停", "媒体播放 / 暂停", isConnected, func() { a.MediaPlayPauseAsync() })
-						renderMediaBtn(icoPower, "立即锁屏休眠", "立即锁屏休眠", isConnected, func() { a.SleepDeviceAsync() })
+						ui.Text(func() string {
+							qs := a.quickState.Get()
+							steps := volStepsMemo.Get()
+							if qs.VolumeMuted {
+								return fmt.Sprintf("0/%d", steps)
+							}
+							if qs.VolumeKnown {
+								return fmt.Sprintf("%d/%d", curVolLevel(), steps)
+							}
+							return "--"
+						}).Style(
+							s.Width(36),
+							s.TextAlign(s.End),
+							s.SingleLine(true),
+							s.FontSize(11.5),
+							s.TextColor(func() s.Color {
+								qs := a.quickState.Get()
+								if qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0) {
+									return bannerWarnText
+								}
+								return s.Palette.TextMuted
+							}),
+							s.NoShrink(true),
+						)
+
+						ui.ButtonBase().
+							Label("静音 / 取消静音").
+							Tooltip(func() string {
+								qs := a.quickState.Get()
+								if qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0) {
+									return "点击取消静音"
+								}
+								return "点击静音"
+							}).
+							Disabled(func() bool { return !isConnected() }).
+							Style(s.Dynamic(func() s.Attr {
+								qs := a.quickState.Get()
+								if qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0) {
+									return presetChipWarnActiveStyle
+								}
+								return presetChipStyle
+							})).
+							OnClick(func() { a.ToggleMuteAsync() }).
+							Children(func() {
+								ui.Text("静音")
+							})
+					})
+
+					// Media Play/Pause, Screenshot & Sleep strip
+					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(3, s.Fr(1))), s.Gap(6)).Children(func() {
+						ui.ButtonBase().
+							Label("播放 / 暂停").
+							Tooltip("媒体播放 / 暂停").
+							Disabled(func() bool { return !isConnected() }).
+							Style(popoverSubBtnStyle).
+							OnClick(func() { a.MediaPlayPauseAsync() }).
+							Children(func() {
+								ui.Icon(icoPlayPause).Style(s.Width(13), s.Height(13))
+								ui.Text("播放/暂停").Style(s.FontSize(11.5), s.SingleLine(true))
+							})
+
+						ui.ButtonBase().
+							Label("截屏复制到剪贴板").
+							Tooltip("截取手机屏幕并直接复制到电脑剪贴板 (Ctrl+V 粘贴)").
+							Disabled(func() bool { return !isConnected() || a.capturingShotSig.Get() }).
+							Style(popoverSubBtnStyle).
+							OnClick(func() { a.CaptureScreenshotToClipboardAsync() }).
+							Children(func() {
+								ui.Icon(icoCamera).Style(s.Width(13), s.Height(13))
+								ui.Text("截屏复制").Style(s.FontSize(11.5), s.SingleLine(true))
+							})
+
+						ui.ButtonBase().
+							Label("立即锁屏休眠").
+							Tooltip("立即锁屏休眠").
+							Disabled(func() bool { return !isConnected() }).
+							Style(popoverSubBtnStyle).
+							OnClick(func() { a.SleepDeviceAsync() }).
+							Children(func() {
+								ui.Icon(icoPower).Style(s.Width(13), s.Height(13))
+								ui.Text("锁屏休眠").Style(s.FontSize(11.5), s.SingleLine(true))
+							})
 					})
 
 					// Main-screen mirror fallback strip (3 columns)
@@ -798,7 +1397,7 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 							Tooltip("息屏启动手机主屏 (-S)").
 							Style(popoverSubBtnStyle).
 							OnClick(func() {
-								a.showDevicePopover.Set(false)
+								dismiss()
 								a.LaunchMainDisplayWithOptions(true)
 							}).
 							Children(func() {
@@ -812,7 +1411,7 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 							Disabled(func() bool { return !isConnected() }).
 							Style(popoverSubBtnStyle).
 							OnClick(func() {
-								a.showDevicePopover.Set(false)
+								dismiss()
 								a.LaunchNotifications()
 							}).
 							Children(func() {
@@ -826,7 +1425,7 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 							Disabled(func() bool { return !isConnected() }).
 							Style(popoverSubBtnStyle).
 							OnClick(func() {
-								a.showDevicePopover.Set(false)
+								dismiss()
 								a.LaunchQuickSettings()
 							}).
 							Children(func() {
@@ -835,7 +1434,65 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 							})
 					})
 
-					ui.Text("投屏快捷键：Alt+O 息屏 · Alt+Shift+O 亮屏 · Alt+N 通知").
+					// Temporary Keep-Unlocked While Screen Off strip
+					ui.Row().Style(discreteControlCardStyle, s.Padding(5, 10)).Children(func() {
+						ui.Icon(icoUnlock).Style(s.Width(13), s.Height(13), s.TextColor(func() s.Color {
+							if a.keepUnlockedActive.Get() {
+								return accentSoftText
+							}
+							return s.Palette.TextMuted
+						}), s.NoShrink(true))
+
+						ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
+							ui.Text("息屏防锁屏").Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoShrink(true))
+							ui.Text(func() string {
+								if a.keepUnlockedActive.Get() {
+									rem := a.keepUnlockedRemainMin.Get()
+									if rem <= 0 {
+										rem = 1
+									}
+									return fmt.Sprintf("剩 %d 分钟 · 关窗恢复", rem)
+								}
+								return "未开启 · 息屏不锁屏"
+							}).Style(s.FontSize(11), s.TextColor(func() s.Color {
+								if a.keepUnlockedActive.Get() {
+									return accentSoftText
+								}
+								return s.Palette.TextMuted
+							}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+						})
+
+						ui.ButtonBase().
+							Label("切换息屏防锁屏").
+							Tooltip(func() string {
+								if a.keepUnlockedActive.Get() {
+									return "关闭息屏防锁屏，恢复手机自动锁屏"
+								}
+								return "开启后可防止手机息屏后自动锁屏（解锁一次即可持续粘贴中文，关窗自动恢复）"
+							}).
+							Disabled(func() bool { return !isConnected() }).
+							Style(s.Dynamic(func() s.Attr {
+								if a.keepUnlockedActive.Get() {
+									return presetChipActiveStyle
+								}
+								return presetChipStyle
+							})).
+							OnClick(func() { a.ToggleKeepUnlockedTempAsync() }).
+							Children(func() {
+								ui.Text(func() string {
+									if a.keepUnlockedActive.Get() {
+										return "关闭"
+									}
+									mins := a.keepUnlockedDefaultMin.Get()
+									if mins <= 0 {
+										mins = 30
+									}
+									return fmt.Sprintf("开启 %d分", mins)
+								})
+							})
+					})
+
+					ui.Text("投屏快捷键：Alt+V 粘贴 · Alt+O 息屏 · Alt+N 通知").
 						Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill), s.TextAlign(s.Center))
 				})
 			},
@@ -871,13 +1528,24 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 								})
 						})
 
+						ui.Show(func() bool { return notifCountsMemo.Get().Regular > 0 }, func() {
+							ui.ButtonBase().
+								Label("全部清除").
+								Tooltip("清除当前所有非常驻手机通知").
+								Style(presetChipStyle).
+								OnClick(func() { a.ClearAllNotificationsAsync() }).
+								Children(func() {
+									ui.Text("全部清除")
+								})
+						})
+
 						ui.ButtonBase().
 							Label("主屏展开通知").
 							Tooltip("打开主屏并展开完整系统通知栏").
 							Disabled(func() bool { return !isConnected() }).
 							Style(s.Of(presetChipStyle, s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4))).
 							OnClick(func() {
-								a.showDevicePopover.Set(false)
+								dismiss()
 								a.LaunchNotifications()
 							}).
 							Children(func() {
@@ -918,69 +1586,392 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 								ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 									ui.For(notifViewMemo, func(it notifDisplayItem) string { return it.Key }, func(it notifDisplayItem) {
 										notif := it.Notif
-										ui.ButtonBase().
-											Label(it.Label).
-											Tooltip(func() string {
-												if notif.IsSystem {
-													return "系统通知，点击打开主屏通知栏"
-												}
-												return "点击以虚拟屏打开 " + it.AppName
-											}).
-											Style(notifRowStyle).
-											OnClick(func() {
-												a.showDevicePopover.Set(false)
-												a.LaunchNotificationApp(notif)
-											}).
-											Children(func() {
-												if it.Bitmap != nil {
-													ui.Box().Style(s.Width(32), s.Height(32), s.Radius(8), s.Overflow(s.Clip), s.NoShrink(true)).Children(func() {
-														ui.Image(it.Bitmap).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
-													})
-												} else {
-													ui.Box().Style(
-														s.Width(32),
-														s.Height(32),
-														s.Radius(8),
-														s.Align(s.Center),
-														s.Justify(s.Center),
-														s.Background(it.BadgeColor),
-														s.NoShrink(true),
-													).Children(func() {
-														ui.Text(it.BadgeText).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Hex("#ffffff")))
-													})
-												}
+										expanded := ui.NewSignal(false)
 
-												ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5)).Children(func() {
-														ui.Text(it.AppName).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
-														if notif.IsOngoing {
-															ui.Text("常驻").Style(pillBaseStyle, s.Background(sysBg), s.TextColor(sysTxt))
+										ui.Column().Style(notifCardStyle).Children(func() {
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(4)).Children(func() {
+												ui.ButtonBase().
+													Label(it.Label).
+													Tooltip(func() string {
+														if notif.IsSystem {
+															return "系统通知，点击打开主屏通知栏"
 														}
-														ui.Spacer()
-														if it.TimeText != "" {
-															ui.Text(it.TimeText).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+														return "点击以虚拟屏打开 " + it.AppName
+													}).
+													Style(notifMainClickStyle).
+													OnClick(func() {
+														dismiss()
+														a.LaunchNotificationApp(notif)
+													}).
+													Children(func() {
+														if it.Bitmap != nil {
+															ui.Box().Style(s.Width(32), s.Height(32), s.Radius(8), s.Overflow(s.Clip), s.NoShrink(true)).Children(func() {
+																ui.Image(it.Bitmap).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
+															})
+														} else {
+															ui.Box().Style(
+																s.Width(32),
+																s.Height(32),
+																s.Radius(8),
+																s.Align(s.Center),
+																s.Justify(s.Center),
+																s.Background(it.BadgeColor),
+																s.NoShrink(true),
+															).Children(func() {
+																ui.Text(it.BadgeText).Style(s.FontSize(12), s.FontWeight(s.Bold), s.TextColor(s.Hex("#ffffff")))
+															})
 														}
+
+														ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+															ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5)).Children(func() {
+																ui.Text(it.AppName).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+																if notif.IsOngoing {
+																	ui.Text("常驻").Style(pillBaseStyle, s.Background(sysBg), s.TextColor(sysTxt))
+																}
+																ui.Spacer()
+																if it.TimeText != "" {
+																	ui.Text(it.TimeText).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+																}
+															})
+															ui.Text(it.TitleLine).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+															ui.Show(expanded, func() {
+																if it.FullBody != "" {
+																	ui.Text(it.FullBody).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+																}
+															}, func() {
+																if it.BodyLine != "" {
+																	ui.Text(it.BodyLine).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(2))
+																}
+															})
+														})
 													})
-													ui.Text(it.TitleLine).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
-													if it.BodyLine != "" {
-														ui.Text(it.BodyLine).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.MaxLines(2))
+
+												ui.Row().Style(s.Align(s.Center), s.Gap(2), s.NoShrink(true), s.Padding(2, 0, 0, 0)).Children(func() {
+													if it.Expandable {
+														ui.ButtonBase().
+															Label("展开或收起 " + it.TitleLine).
+															Tooltip("展开/收起完整通知与快捷操作").
+															Style(notifMiniActionBtnStyle).
+															OnClick(func() { expanded.Set(!expanded.Peek()) }).
+															Children(func() {
+																ui.Icon(func() *ui.SVG {
+																	if expanded.Get() {
+																		return icoChevronUp
+																	}
+																	return icoChevronDown
+																}).Style(s.Width(12), s.Height(12))
+															})
+													}
+													if !notif.IsOngoing {
+														ui.ButtonBase().
+															Label("清除通知 " + it.TitleLine).
+															Tooltip("清除这条手机通知").
+															Style(notifMiniActionBtnStyle).
+															OnClick(func() { a.DismissNotificationAsync(notif) }).
+															Children(func() {
+																ui.Icon(icoX).Style(s.Width(12), s.Height(12))
+															})
 													}
 												})
-
-												if notif.IsSystem {
-													ui.Icon(icoMonitor).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true), s.Margin(2, 0, 0, 0))
-												} else {
-													ui.Icon(icoExternalLink).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true), s.Margin(2, 0, 0, 0))
-												}
 											})
+
+											if len(notif.Actions) > 0 {
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(5), s.Padding(0, 4, 0, 44)).Children(func() {
+													for _, rawAct := range notif.Actions {
+														act := rawAct
+														ui.ButtonBase().
+															Label(act.Title).
+															Tooltip("执行通知操作：" + act.Title).
+															Style(presetChipStyle).
+															OnClick(func() {
+																a.InvokeNotificationActionAsync(notif, act, dismiss)
+															}).
+															Children(func() {
+																ui.Text(act.Title).Style(s.FontSize(11), s.SingleLine(true))
+															})
+													}
+												})
+											}
+
+											ui.Show(expanded, func() {
+												ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(6), s.Padding(2, 4, 2, 44)).Children(func() {
+													ui.ButtonBase().
+														Label("打开应用 " + it.TitleLine).
+														Style(s.Of(presetChipStyle, s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4))).
+														OnClick(func() {
+															dismiss()
+															a.LaunchNotificationApp(notif)
+														}).
+														Children(func() {
+															if notif.IsSystem {
+																ui.Icon(icoMonitor).Style(s.Width(11), s.Height(11))
+																ui.Text("打开通知栏")
+															} else {
+																ui.Icon(icoExternalLink).Style(s.Width(11), s.Height(11))
+																ui.Text("打开应用")
+															}
+														})
+													ui.ButtonBase().
+														Label("复制内容").
+														Style(s.Of(presetChipStyle, s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4))).
+														OnClick(func() { a.CopyNotificationText(it.TitleLine, it.FullBody) }).
+														Children(func() {
+															ui.Icon(icoCopy).Style(s.Width(11), s.Height(11))
+															ui.Text("复制内容")
+														})
+													if !notif.IsOngoing {
+														ui.ButtonBase().
+															Label("清除").
+															Style(presetChipStyle).
+															OnClick(func() { a.DismissNotificationAsync(notif) }).
+															Children(func() {
+																ui.Text("清除")
+															})
+													}
+												})
+											})
+										})
 									})
 								})
 							})
 						})
 					})
 
-					ui.Text("点击应用通知以虚拟屏直达 · 需快捷回复请点「主屏展开」").
+					ui.Text("点击打开应用 · × 清除通知 · 快捷回复请点「主屏展开」").
 						Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill), s.TextAlign(s.Center))
+				})
+			},
+			// Tab 2: 运行中窗口与手机后台任务管理
+			func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Text(func() string {
+							rc := len(a.runningSessions.Get())
+							bc := len(bgAppsMemo.Get())
+							switch {
+							case rc == 0 && bc == 0:
+								return "当前无运行中窗口"
+							case rc > 0 && bc > 0:
+								return fmt.Sprintf("运行中 %d 个窗口 · 手机后台 %d 个", rc, bc)
+							case rc > 0:
+								return fmt.Sprintf("运行中 %d 个投屏窗口", rc)
+							default:
+								return fmt.Sprintf("手机后台运行 %d 个应用", bc)
+							}
+						}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true))
+
+						ui.ButtonBase().
+							Label("并排窗口").
+							Tooltip("将运行中的投屏窗口水平并排铺开").
+							Disabled(func() bool { return len(a.runningSessions.Get()) < 2 }).
+							Style(s.Of(presetChipStyle, s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(4))).
+							OnClick(func() { a.TileRunningSessions() }).
+							Children(func() {
+								ui.Icon(icoColumns).Style(s.Width(11), s.Height(11))
+								ui.Text("并排")
+							})
+
+						ui.ButtonBase().
+							Label("全部关闭").
+							Tooltip("关闭所有已打开的投屏窗口").
+							Disabled(func() bool { return len(a.runningSessions.Get()) == 0 }).
+							Style(presetChipStyle).
+							OnClick(func() { a.CloseAllSessions(false) }).
+							Children(func() {
+								ui.Text("全部关闭")
+							})
+					})
+
+					ui.Show(func() bool {
+						return len(a.runningSessions.Get()) == 0 && len(bgAppsMemo.Get()) == 0 && !a.loadingBgApps.Get()
+					}, func() {
+						ui.Column().Style(sectionBoxStyle, s.Align(s.Center), s.Padding(18, 12), s.Gap(6)).Children(func() {
+							ui.Icon(icoLayers).Style(s.Width(18), s.Height(18), s.TextColor(s.Palette.TextMuted))
+							ui.Text("暂无运行中的投屏窗口").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+							ui.Text("打开应用或主屏后，可在此切换窗口、关闭或管理手机后台").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+						})
+					})
+
+					ui.Show(func() bool { return len(a.runningSessions.Get()) > 0 }, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+							ui.For(a.runningSessions, func(rs RunningSession) string { return fmt.Sprintf("%d", rs.ID) }, func(rs RunningSession) {
+								sessID := rs.ID
+								label := rs.Label
+								if label == "" {
+									label = rs.Package
+								}
+								sub := rs.Package
+								if rs.IsMirror {
+									sub = "手机主屏镜像"
+								} else if rs.StopOnClose {
+									sub += " · 关闭时停后台"
+								}
+								rowBmp := ui.NewMemo(func() *ui.Bitmap {
+									if rs.IsMirror || rs.Package == "" {
+										return nil
+									}
+									_ = a.iconCacheRev.Get()
+									return a.loadAnyBitmapForPackage(rs.Package)
+								})
+								ui.Row().Style(taskRowStyle).Children(func() {
+									ui.ButtonBase().
+										Label("切换至 " + label).
+										Tooltip("点击切换到窗口前台").
+										Style(taskRowBtnStyle).
+										OnClick(func() {
+											dismiss()
+											a.FocusSession(sessID)
+										}).
+										Children(func() {
+											ui.Show(func() bool { return rowBmp.Get() != nil }, func() {
+												ui.Box().Style(s.Width(24), s.Height(24), s.Radius(6), s.Overflow(s.Clip), s.NoShrink(true)).Children(func() {
+													ui.Image(func() ui.ImageSource { return rowBmp.Get() }).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
+												})
+											}, func() {
+												ui.Box().Style(s.Width(7), s.Height(7), s.Radius(999), s.Background(s.Palette.Success), s.NoShrink(true))
+											})
+											ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+												ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+												if sub != "" || rs.WantsAudio {
+													ui.Text(func() string {
+														text := sub
+														if len(a.runningSessions.Get()) > 1 {
+															audioTag := ""
+															if rs.HasAudio {
+																audioTag = "音频通道"
+															} else if rs.WantsAudio {
+																audioTag = "复用音频"
+															}
+															if audioTag != "" {
+																if text != "" {
+																	text += " · " + audioTag
+																} else {
+																	text = audioTag
+																}
+															}
+														}
+														return text
+													}).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+												}
+											})
+										})
+
+									ui.ButtonBase().
+										Label("截取窗口 " + label).
+										Tooltip("截取该应用窗口画面并复制到剪贴板").
+										Disabled(func() bool { return a.capturingShotSig.Get() }).
+										Style(taskIconBtnStyle).
+										OnClick(func() { a.CaptureSessionScreenshotAsync(sessID) }).
+										Children(func() {
+											ui.Icon(icoCamera).Style(s.Width(13), s.Height(13))
+										})
+
+									ui.ButtonBase().
+										Label("关闭 " + label).
+										Tooltip("关闭窗口").
+										Style(taskIconBtnStyle).
+										OnClick(func() { a.CloseSession(sessID, false) }).
+										Children(func() {
+											ui.Icon(icoX).Style(s.Width(13), s.Height(13))
+										})
+
+									if !rs.IsMirror && rs.Package != "" {
+										ui.ButtonBase().
+											Label("关闭并停止后台 " + label).
+											Tooltip("关闭窗口并停止手机后台 (am force-stop)").
+											Style(taskIconBtnStyle).
+											OnClick(func() { a.CloseSession(sessID, true) }).
+											Children(func() {
+												ui.Icon(icoPower).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Danger))
+											})
+									}
+								})
+							})
+						})
+					})
+
+					ui.Show(func() bool { return a.loadingBgApps.Get() || len(bgAppsMemo.Get()) > 0 }, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Margin(2, 0, 0, 0)).Children(func() {
+								ui.Text(func() string {
+									return fmt.Sprintf("手机后台运行 (%d)", len(bgAppsMemo.Get()))
+								}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true))
+
+								ui.ButtonBase().
+									Label("清理后台").
+									Tooltip("停止列表中的手机后台应用 (am force-stop)").
+									Disabled(func() bool { return len(bgAppsMemo.Get()) == 0 }).
+									Style(presetChipStyle).
+									OnClick(func() {
+										items := bgAppsMemo.Peek()
+										pkgs := make([]string, len(items))
+										for i, it := range items {
+											pkgs[i] = it.Package
+										}
+										a.ForceStopAllBackgroundApps(pkgs)
+									}).
+									Children(func() {
+										ui.Text("清理后台")
+									})
+							})
+
+							ui.Show(func() bool { return a.loadingBgApps.Get() && len(bgAppsMemo.Get()) == 0 }, func() {
+								ui.Row().Style(sectionBoxStyle, s.Justify(s.Center), s.Align(s.Center), s.Padding(14, 12), s.Gap(8)).Children(func() {
+									ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent))
+									ui.Text("正在检测手机后台应用...").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+								})
+							})
+
+							ui.For(bgAppsMemo, func(it bgAppDisplayItem) string { return it.Key }, func(it bgAppDisplayItem) {
+								pkg := it.Package
+								appName := it.AppName
+								ui.Row().Style(taskRowStyle).Children(func() {
+									ui.ButtonBase().
+										Label("打开后台应用 " + appName).
+										Tooltip("点击以虚拟屏打开 " + appName).
+										Style(taskRowBtnStyle).
+										OnClick(func() {
+											dismiss()
+											a.LaunchPackageApp(pkg, appName)
+										}).
+										Children(func() {
+											if it.Bitmap != nil {
+												ui.Box().Style(s.Width(28), s.Height(28), s.Radius(7), s.Overflow(s.Clip), s.NoShrink(true)).Children(func() {
+													ui.Image(it.Bitmap).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
+												})
+											} else {
+												ui.Box().Style(
+													s.Width(28),
+													s.Height(28),
+													s.Radius(7),
+													s.Align(s.Center),
+													s.Justify(s.Center),
+													s.Background(it.BadgeColor),
+													s.NoShrink(true),
+												).Children(func() {
+													ui.Text(it.BadgeText).Style(s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(s.Hex("#ffffff")))
+												})
+											}
+											ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+												ui.Text(appName).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+												if it.Subtitle != "" {
+													ui.Text(it.Subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+												}
+											})
+										})
+
+									ui.ButtonBase().
+										Label("停止后台 " + appName).
+										Tooltip("停止手机后台 (am force-stop)").
+										Style(taskIconBtnStyle).
+										OnClick(func() { a.ForceStopPackageAsync("", pkg, appName) }).
+										Children(func() {
+											ui.Icon(icoPower).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Danger))
+										})
+								})
+							})
+						})
+					})
 				})
 			},
 		)
@@ -1017,23 +2008,17 @@ func renderQuickTile(icon *ui.SVG, title, staticSub string, dynamicSub func() st
 	})
 }
 
-func renderMediaBtn(icon *ui.SVG, label, tooltip string, isConnected func() bool, onClick func()) {
-	ui.ButtonBase().
-		Label(label).
-		Tooltip(tooltip).
-		Disabled(func() bool { return !isConnected() }).
-		Style(mediaBtnStyle).
-		OnClick(onClick).
-		Children(func() {
-			ui.Icon(icon).Style(s.Width(15), s.Height(15))
-		})
-}
-
 func (a *App) renderActionBar(filteredCards *ui.Memo[[]AppCard]) {
 	ui.Row().Style(actionBarStyle).Children(func() {
 		ui.SearchField(a.searchQuery).
 			Placeholder("搜索应用...").
-			Tooltip("搜索已添加应用 (Ctrl+K)").
+			OnSubmit(func() {
+				list := filteredCards.Peek()
+				if len(list) > 0 {
+					a.LaunchApp(list[0].Index, false)
+				}
+			}).
+			Tooltip("搜索已添加应用 (Ctrl+K)，回车直接启动首项").
 			Label("搜索已添加应用").
 			Ref(&a.searchInput).
 			Style(s.Grow(1), s.MinWidth(120), s.MaxWidth(240))
@@ -1236,52 +2221,166 @@ func (a *App) renderBody(filteredCards *ui.Memo[[]AppCard]) {
 	})
 }
 
+type cardDragPayload struct {
+	Key string
+}
+
 func (a *App) renderCard(card AppCard) {
 	displayName := strings.TrimSpace(card.Entry.Name)
 	if displayName == "" {
 		displayName = card.Entry.Package
 	}
+	cardKey := card.Key
+	pkg := strings.TrimSpace(card.Entry.Package)
 	hasCustomDisplay := strings.TrimSpace(card.Entry.Display) != ""
-	dragOver := ui.NewSignal(false)
+	dragging := ui.NewSignal(false)
+	reorderOver := ui.NewSignal(false)
+	dropSide := ui.NewSignal(0)
+	var cardEl ui.Element
+
+	resolveCard := func() AppCard {
+		if latest, ok := a.cardByKey(cardKey); ok {
+			return latest
+		}
+		return card
+	}
 
 	ui.ButtonBase().
+		Ref(&cardEl).
 		Group().
 		Label(displayName).
 		Tooltip(displayName+"\n"+card.Entry.Package).
-		Style(cardStyle, s.When(dragOver, cardDragOverStyle)).
-		OnClick(func() { a.LaunchApp(card.Index, false) }).
-		OnFileDragOver(dragOver.Set).
-		OnFileDrop(func(files []string) { a.HandleCardFileDrop(card.Index, files) }).
-		ContextMenu(func(m *ui.Menu) { a.buildCardMenu(m, card) }).
-		Children(func() {
-			if card.Entry.NoAudio || hasCustomDisplay {
-				ui.Row().Style(
-					s.Position(s.Absolute),
-					s.Top(7),
-					s.Left(8),
-					s.Gap(3),
-					s.Align(s.Center),
-				).Children(func() {
-					if card.Entry.NoAudio {
-						ui.Box().Style(s.Padding(2, 5), s.Radius(5), s.Background(muteBg), s.TextColor(muteText)).Children(func() {
-							ui.Icon(icoVolumeMute).Style(s.Width(10), s.Height(10))
-						})
-					}
-					if hasCustomDisplay {
-						if card.IsPortrait {
-							ui.Text("竖").Style(pillBaseStyle, s.Background(portraitBg), s.TextColor(portraitTxt))
-						} else {
-							ui.Text("自").Style(pillBaseStyle, s.Background(customBg), s.TextColor(customTxt))
-						}
-					}
-				})
+		Style(
+			cardStyle,
+			s.When(dragging, cardDraggingStyle),
+			s.When(reorderOver, cardReorderOverStyle),
+		).
+		OnClick(func() {
+			if idx := a.cardIndexByKey(cardKey); idx >= 0 {
+				a.LaunchApp(idx, false)
 			}
+		}).
+		DragFrom(func() any {
+			if strings.TrimSpace(a.searchQuery.Peek()) != "" {
+				return nil
+			}
+			return cardDragPayload{Key: cardKey}
+		}).
+		OnDragging(dragging.Set).
+		OnDragOver(func(p cardDragPayload, over bool) {
+			if p.Key == cardKey {
+				reorderOver.Set(false)
+				dropSide.Set(0)
+				return
+			}
+			reorderOver.Set(over)
+			if !over {
+				dropSide.Set(0)
+			}
+		}).
+		OnDragMove(func(p cardDragPayload, at ui.Point) {
+			if p.Key == cardKey {
+				return
+			}
+			b := cardEl.Bounds()
+			if at.X < b.X+b.W/2 {
+				dropSide.Set(-1)
+			} else {
+				dropSide.Set(1)
+			}
+		}).
+		OnDrop(func(p cardDragPayload, at ui.Point) {
+			reorderOver.Set(false)
+			dropSide.Set(0)
+			srcIdx := a.cardIndexByKey(p.Key)
+			dstIdx := a.cardIndexByKey(cardKey)
+			total := len(a.cards.Peek())
+			if srcIdx < 0 || dstIdx < 0 || srcIdx == dstIdx || total <= 1 {
+				return
+			}
+			b := cardEl.Bounds()
+			mid := b.X + b.W/2
+			target := dstIdx
+			if srcIdx < dstIdx {
+				if at.X < mid {
+					target = dstIdx - 1
+				} else {
+					target = dstIdx
+				}
+			} else {
+				if at.X > mid {
+					target = dstIdx + 1
+				} else {
+					target = dstIdx
+				}
+			}
+			target = max(0, min(target, total-1))
+			_ = a.MoveAppTo(srcIdx, target)
+		}).
+		ContextMenu(func(m *ui.Menu) { a.buildCardMenu(m, resolveCard()) }).
+		Children(func() {
+			ui.Show(func() bool { return reorderOver.Get() && dropSide.Get() < 0 }, func() {
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Left(4),
+					s.Top(16),
+					s.Bottom(16),
+					s.Width(3),
+					s.Radius(2),
+					s.Background(s.Palette.Accent),
+				)
+			})
+			ui.Show(func() bool { return reorderOver.Get() && dropSide.Get() > 0 }, func() {
+				ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Right(4),
+					s.Top(16),
+					s.Bottom(16),
+					s.Width(3),
+					s.Radius(2),
+					s.Background(s.Palette.Accent),
+				)
+			})
+
+			ui.Row().Style(
+				s.Position(s.Absolute),
+				s.Top(7),
+				s.Left(8),
+				s.Gap(3),
+				s.Align(s.Center),
+			).Children(func() {
+				ui.Show(func() bool { return a.isPackageRunningReactive(pkg) }, func() {
+					ui.Row().Style(
+						s.Align(s.Center),
+						s.Gap(3),
+						s.Padding(2, 5),
+						s.Radius(5),
+						s.Background(activeBg),
+						s.TextColor(activeTxt),
+					).Children(func() {
+						ui.Box().Style(s.Width(5), s.Height(5), s.Radius(999), s.Background(s.Palette.Success), s.NoShrink(true))
+						ui.Text("运行").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.NoWrap(true))
+					})
+				})
+				if card.Entry.NoAudio {
+					ui.Box().Style(s.Padding(2, 5), s.Radius(5), s.Background(muteBg), s.TextColor(muteText)).Children(func() {
+						ui.Icon(icoVolumeMute).Style(s.Width(10), s.Height(10))
+					})
+				}
+				if hasCustomDisplay {
+					if card.IsPortrait {
+						ui.Text("竖").Style(pillBaseStyle, s.Background(portraitBg), s.TextColor(portraitTxt))
+					} else {
+						ui.Text("自").Style(pillBaseStyle, s.Background(customBg), s.TextColor(customTxt))
+					}
+				}
+			})
 
 			ui.ButtonBase().
 				Label(displayName + " 更多操作").
 				Tooltip("更多操作").
 				Style(cardMenuBtnStyle).
-				Menu(func(m *ui.Menu) { a.buildCardMenu(m, card) }).
+				Menu(func(m *ui.Menu) { a.buildCardMenu(m, resolveCard()) }).
 				Children(func() {
 					ui.Icon(icoMore).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted))
 				})
@@ -1311,25 +2410,47 @@ func (a *App) renderCard(card AppCard) {
 				s.FontSize(12.5),
 				s.FontWeight(s.Medium),
 			)
-
-			ui.Show(dragOver, func() {
-				ui.Box().Style(
-					s.Position(s.Absolute),
-					s.Bottom(6),
-					s.Padding(2, 8),
-					s.Radius(999),
-					s.Background(s.Palette.Accent),
-					s.TextColor(s.Palette.AccentText),
-				).Children(func() {
-					ui.Text("松开更换图标").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.NoWrap(true))
-				})
-			})
 		})
 }
 
 func (a *App) buildCardMenu(m *ui.Menu, card AppCard) {
 	total := len(a.cards.Peek())
 	idx := card.Index
+	pkg := strings.TrimSpace(card.Entry.Package)
+	label := strings.TrimSpace(card.Entry.Name)
+	if label == "" {
+		label = pkg
+	}
+
+	var activeSess *RunningSession
+	if pkg != "" {
+		for _, rs := range a.runningSessions.Peek() {
+			if !rs.IsMirror && strings.EqualFold(rs.Package, pkg) {
+				cp := rs
+				activeSess = &cp
+				break
+			}
+		}
+	}
+	if activeSess != nil {
+		sessID := activeSess.ID
+		m.Item("切换至窗口").Icon(micoWindow).OnClick(func() {
+			a.FocusSession(sessID)
+		})
+		m.Item("截取窗口画面到剪贴板").Icon(micoCamera).OnClick(func() {
+			a.CaptureSessionScreenshotAsync(sessID)
+		})
+		m.Item("关闭窗口").Icon(micoClose).OnClick(func() {
+			a.CloseSession(sessID, false)
+		})
+		m.Item("关闭并停止手机后台").Icon(micoPower).OnClick(func() {
+			a.CloseSession(sessID, true)
+		})
+		m.Item("冷启动重启 (+)").Icon(micoReset).OnClick(func() {
+			a.RestartAppCold(idx)
+		})
+		m.Separator()
+	}
 
 	m.Item("启动").Icon(micoPlay).OnClick(func() {
 		a.LaunchApp(idx, false)
@@ -1340,6 +2461,14 @@ func (a *App) buildCardMenu(m *ui.Menu, card AppCard) {
 	m.Item("息屏启动 (-S)").Icon(micoMoon).OnClick(func() {
 		a.LaunchAppWithOptions(idx, false, true)
 	})
+	m.Item("冷启动 (清后台重启)").Icon(micoReset).OnClick(func() {
+		a.RestartAppCold(idx)
+	})
+	if scrcpy.IsValidPackageName(pkg) {
+		m.Item("停止手机后台").Icon(micoPower).OnClick(func() {
+			a.ForceStopPackageAsync("", pkg, label)
+		})
+	}
 	m.Separator()
 	m.Item("编辑名称与参数...").Icon(micoEdit).OnClick(func() {
 		copyCard := card
@@ -1353,6 +2482,9 @@ func (a *App) buildCardMenu(m *ui.Menu, card AppCard) {
 	})
 	m.Item("恢复默认徽章").Icon(micoReset).Disabled(!card.HasIcon).OnClick(func() {
 		a.ResetAppIcon(idx)
+	})
+	m.Item("移至首位").Icon(micoLeft).Disabled(idx <= 0).OnClick(func() {
+		_ = a.MoveAppTo(idx, 0)
 	})
 	m.Item("前移").Icon(micoLeft).Disabled(idx <= 0).OnClick(func() {
 		_ = a.MoveApp(idx, -1)
