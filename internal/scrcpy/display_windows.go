@@ -4,6 +4,7 @@ package scrcpy
 
 import (
 	"math"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -13,6 +14,7 @@ const (
 	logPixelsX             = 88
 	monitorDefaultPrimary  = 1
 	mdtEffectiveDPI        = 0
+	wsOverlappedWindow     = 0x00CF0000
 	dpiContextPerMonitorV2 = ^uintptr(3) // (DPI_AWARENESS_CONTEXT)-4
 )
 
@@ -27,6 +29,8 @@ var (
 	procSetThreadDpiAwarenessCtx = user32.NewProc("SetThreadDpiAwarenessContext")
 	procMonitorFromPoint         = user32.NewProc("MonitorFromPoint")
 	procGetDpiForMonitor         = shcore.NewProc("GetDpiForMonitor")
+	procAdjustWindowRectExForDpi = user32.NewProc("AdjustWindowRectExForDpi")
+	procAdjustWindowRectEx       = user32.NewProc("AdjustWindowRectEx")
 )
 
 type win32Rect struct {
@@ -36,8 +40,48 @@ type win32Rect struct {
 	Bottom int32
 }
 
+func queryStandardWindowChrome(dpi int, scale float64) (sideChrome, topChrome, bottomChrome int) {
+	// On Windows 10/11, visible side and bottom frames are ~1 px; the remaining AdjustWindowRectEx
+	// insets are invisible DWM resize borders outside DWMWA_EXTENDED_FRAME_BOUNDS.
+	sideChrome = 2
+	bottomChrome = 2
+	topChrome = int(math.Ceil(32.0 * scale))
+
+	adj := win32Rect{Left: 0, Top: 0, Right: 1000, Bottom: 1000}
+	adjusted := false
+	if dpi > 0 && procAdjustWindowRectExForDpi.Find() == nil {
+		r, _, _ := procAdjustWindowRectExForDpi.Call(
+			uintptr(unsafe.Pointer(&adj)),
+			wsOverlappedWindow,
+			0,
+			0,
+			uintptr(dpi),
+		)
+		adjusted = r != 0
+	} else if procAdjustWindowRectEx.Find() == nil {
+		r, _, _ := procAdjustWindowRectEx.Call(
+			uintptr(unsafe.Pointer(&adj)),
+			wsOverlappedWindow,
+			0,
+			0,
+		)
+		adjusted = r != 0
+	}
+	if adjusted && adj.Top < 0 {
+		topChrome = int(-adj.Top)
+	}
+	if topChrome < 16 {
+		topChrome = 16
+	}
+	return sideChrome, topChrome, bottomChrome
+}
+
 // TryGetSafeFlexBounds computes the maximum usable unscaled virtual display pixels inside Windows work area.
 func TryGetSafeFlexBounds() (maxW, maxH int, scale float64, ok bool) {
+	// Pin goroutine to OS thread while temporarily switching thread DPI awareness context.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	// Ensure thread is temporarily PerMonitorV2 so even unmanifested callers (e.g. `go test`)
 	// observe true physical work-area pixels and monitor DPI rather than virtualized 96 DPI.
 	var prevCtx uintptr
@@ -92,9 +136,9 @@ func TryGetSafeFlexBounds() (maxW, maxH int, scale float64, ok bool) {
 	if dpi > 0 {
 		scale = float64(dpi) / 96.0
 	}
-	marginPx := int(math.Ceil(104.0 * scale))
-	maxW = int(rect.Right-rect.Left) - marginPx
-	maxH = int(rect.Bottom-rect.Top) - marginPx
+	sideChrome, topChrome, bottomChrome := queryStandardWindowChrome(dpi, scale)
+	maxW = int(rect.Right-rect.Left) - sideChrome*2
+	maxH = int(rect.Bottom-rect.Top) - topChrome - bottomChrome
 	if maxW < 320 || maxH < 320 {
 		return maxW, maxH, scale, false
 	}

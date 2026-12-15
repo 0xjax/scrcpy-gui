@@ -114,6 +114,10 @@ func isSafeTag(tag string) bool {
 func (p *Paths) RootDir() string           { return p.rootDir }
 func (p *Paths) DataDir() string           { return p.dataDir }
 func (p *Paths) IconsDir() string          { return filepath.Join(p.dataDir, "icons") }
+func (p *Paths) CacheDir() string          { return filepath.Join(p.dataDir, "cache") }
+func (p *Paths) CacheIconsDir() string       { return filepath.Join(p.CacheDir(), "icons") }
+func (p *Paths) CacheWindowIconsDir() string { return filepath.Join(p.CacheDir(), "window-icons") }
+func (p *Paths) AppCatalogCachePath() string { return filepath.Join(p.CacheDir(), "catalog.json") }
 func (p *Paths) ConfigPath() string        { return filepath.Join(p.dataDir, "apps.json") }
 func (p *Paths) RuntimeDir() string        { return filepath.Join(p.rootDir, "runtime") }
 func (p *Paths) ActiveRuntimeFile() string { return filepath.Join(p.RuntimeDir(), "active.txt") }

@@ -1,16 +1,22 @@
 package scrcpy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/0xjax/scrcpy-gui/internal/paths"
+	"github.com/0xjax/scrcpy-gui/internal/runtime"
 )
 
 const maxParsedNotifications = 30
@@ -27,6 +33,22 @@ type DeviceQuickState struct {
 	AutoBrightness    bool
 	BrightnessPct     int
 	HasFloatBright    bool
+	VolumeKnown       bool
+	VolumePct         int
+	VolumeIndex       int
+	VolumeMin         int
+	VolumeMax         int
+	VolumeMuted       bool
+	StreamMutedFlag   bool
+	AudioRemoteSubmix bool
+}
+
+// NotificationAction represents a quick action button declared by an Android notification.
+type NotificationAction struct {
+	Index            int
+	Title            string
+	HasPendingIntent bool
+	IsActivity       bool
 }
 
 // DeviceNotification represents a read-only Android notification record snapshot.
@@ -36,10 +58,32 @@ type DeviceNotification struct {
 	ChannelName string
 	Title       string
 	Text        string
+	FullText    string
 	SubText     string
 	WhenMs      int64
 	IsOngoing   bool
 	IsSystem    bool
+	Actions     []NotificationAction
+}
+
+// DeviceNotificationEqual reports whether two DeviceNotification records are identical including actions.
+func DeviceNotificationEqual(a, b DeviceNotification) bool {
+	return a.Key == b.Key &&
+		a.Package == b.Package &&
+		a.ChannelName == b.ChannelName &&
+		a.Title == b.Title &&
+		a.Text == b.Text &&
+		a.FullText == b.FullText &&
+		a.SubText == b.SubText &&
+		a.WhenMs == b.WhenMs &&
+		a.IsOngoing == b.IsOngoing &&
+		a.IsSystem == b.IsSystem &&
+		slices.Equal(a.Actions, b.Actions)
+}
+
+// DeviceNotificationsEqual compares two slices of DeviceNotification by element equality.
+func DeviceNotificationsEqual(x, y []DeviceNotification) bool {
+	return slices.EqualFunc(x, y, DeviceNotificationEqual)
 }
 
 const quickStateShellCmd = `echo BT=$(settings get global bluetooth_on 2>/dev/null); ` +
@@ -49,28 +93,32 @@ const quickStateShellCmd = `echo BT=$(settings get global bluetooth_on 2>/dev/nu
 	`echo BM=$(settings get system screen_brightness_mode 2>/dev/null); ` +
 	`echo BF=$(settings get system screen_brightness_float 2>/dev/null); ` +
 	`echo BI=$(settings get system screen_brightness 2>/dev/null); ` +
-	`echo ---BAT---; dumpsys battery`
+	`echo ---BAT---; dumpsys battery; ` +
+	`echo ---VOL---; cmd media_session volume --stream 3 --get 2>/dev/null; ` +
+	`echo ---AUD---; dumpsys audio 2>/dev/null | sed -n '/- STREAM_MUSIC:/,/^$/p'`
 
-// QueryDeviceQuickState fetches battery, DND, Bluetooth, power saver, rotation, and brightness in one ADB call.
+// QueryDeviceQuickState fetches battery, DND, Bluetooth, power saver, rotation, brightness, and volume in one ADB call.
 func QueryDeviceQuickState(ctx context.Context, p *paths.Paths, serial string) (DeviceQuickState, error) {
 	res, err := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", quickStateShellCmd)...)
 	if err != nil {
-		return DeviceQuickState{BatteryLevel: -1, BrightnessPct: -1}, err
+		return DeviceQuickState{BatteryLevel: -1, BrightnessPct: -1, VolumePct: -1, VolumeIndex: -1}, err
 	}
 	if res.ExitCode != 0 && strings.TrimSpace(res.Output) == "" {
-		return DeviceQuickState{BatteryLevel: -1, BrightnessPct: -1}, errors.New("读取设备快捷状态失败。")
+		return DeviceQuickState{BatteryLevel: -1, BrightnessPct: -1, VolumePct: -1, VolumeIndex: -1}, errors.New("读取设备快捷状态失败。")
 	}
 	return ParseDeviceQuickStateOutput(res.Output), nil
 }
 
-// ParseDeviceQuickStateOutput parses the combined settings + `dumpsys battery` stdout.
+// ParseDeviceQuickStateOutput parses the combined settings, `dumpsys battery`, and media volume stdout.
 func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 	st := DeviceQuickState{
 		BatteryLevel:  -1,
 		BrightnessPct: -1,
+		VolumePct:     -1,
+		VolumeIndex:   -1,
 	}
 	var (
-		inBattery bool
+		section   = "kv"
 		hasLevel  bool
 		batLevel  int
 		batScale  = 100
@@ -80,6 +128,19 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 		wlPow     bool
 		hasIntBri bool
 		intBriVal int
+		hasVol    bool
+		volCur    int
+		volMin    int
+		volMax    int
+		audMuted        bool
+		audRemoteSubmix bool
+		audStreamState  int // 0=before STREAM_MUSIC, 1=inside STREAM_MUSIC, 2=after STREAM_MUSIC
+		hasAudMin       bool
+		audMin          int
+		hasAudMax       bool
+		audMax          int
+		hasAudVol       bool
+		audVol          int
 	)
 
 	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
@@ -88,11 +149,20 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 		if line == "" {
 			continue
 		}
-		if line == "---BAT---" {
-			inBattery = true
+		switch line {
+		case "---BAT---":
+			section = "bat"
+			continue
+		case "---VOL---":
+			section = "vol"
+			continue
+		case "---AUD---":
+			section = "aud"
 			continue
 		}
-		if !inBattery {
+
+		switch section {
+		case "kv":
 			k, v, ok := strings.Cut(line, "=")
 			if !ok {
 				continue
@@ -127,35 +197,83 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 					intBriVal = n
 				}
 			}
-			continue
-		}
 
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(v)
-		switch key {
-		case "level":
-			if n, err := strconv.Atoi(val); err == nil {
-				hasLevel = true
-				batLevel = n
+		case "bat":
+			k, v, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
 			}
-		case "scale":
-			if n, err := strconv.Atoi(val); err == nil && n > 0 {
-				batScale = n
+			key := strings.TrimSpace(k)
+			val := strings.TrimSpace(v)
+			switch key {
+			case "level":
+				if n, err := strconv.Atoi(val); err == nil {
+					hasLevel = true
+					batLevel = n
+				}
+			case "scale":
+				if n, err := strconv.Atoi(val); err == nil && n > 0 {
+					batScale = n
+				}
+			case "status":
+				if n, err := strconv.Atoi(val); err == nil {
+					batStatus = n
+				}
+			case "AC powered":
+				acPow = strings.EqualFold(val, "true")
+			case "USB powered":
+				usbPow = strings.EqualFold(val, "true")
+			case "Wireless powered":
+				wlPow = strings.EqualFold(val, "true")
 			}
-		case "status":
-			if n, err := strconv.Atoi(val); err == nil {
-				batStatus = n
+
+		case "vol":
+			if cur, minV, maxV, ok := parseMediaSessionVolumeLine(line); ok {
+				hasVol = true
+				volCur = cur
+				volMin = minV
+				volMax = maxV
 			}
-		case "AC powered":
-			acPow = strings.EqualFold(val, "true")
-		case "USB powered":
-			usbPow = strings.EqualFold(val, "true")
-		case "Wireless powered":
-			wlPow = strings.EqualFold(val, "true")
+
+		case "aud":
+			if strings.HasPrefix(line, "- STREAM_") {
+				if audStreamState == 0 && strings.HasPrefix(line, "- STREAM_MUSIC:") {
+					audStreamState = 1
+				} else if audStreamState == 1 {
+					audStreamState = 2
+				}
+				continue
+			}
+			if audStreamState != 1 {
+				continue
+			}
+			k, v, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			key := strings.TrimSpace(k)
+			val := strings.TrimSpace(v)
+			switch key {
+			case "Muted":
+				audMuted = strings.EqualFold(val, "true")
+			case "Min":
+				if n, ok := parseLeadingInt(val); ok {
+					hasAudMin = true
+					audMin = n
+				}
+			case "Max":
+				if n, ok := parseLeadingInt(val); ok {
+					hasAudMax = true
+					audMax = n
+				}
+			case "streamVolume":
+				if n, ok := parseLeadingInt(val); ok {
+					hasAudVol = true
+					audVol = n
+				}
+			case "Devices":
+				audRemoteSubmix = strings.Contains(strings.ToLower(val), "remote_submix")
+			}
 		}
 	}
 
@@ -175,7 +293,331 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 		st.BatteryLevel = clampInt(pct, 0, 100)
 		st.BatteryCharging = batStatus == 2 || acPow || usbPow || wlPow
 	}
+
+	if !hasVol && hasAudVol && hasAudMax {
+		if !hasAudMin {
+			audMin = 0
+		}
+		if audMax > audMin {
+			hasVol = true
+			volCur = audVol
+			volMin = audMin
+			volMax = audMax
+		}
+	}
+	st.AudioRemoteSubmix = audRemoteSubmix
+	st.StreamMutedFlag = audMuted
+	if hasVol && volMax > volMin {
+		st.VolumeKnown = true
+		st.VolumeMin = volMin
+		st.VolumeMax = volMax
+		st.VolumeIndex = clampInt(volCur, volMin, volMax)
+		st.VolumePct = clampInt(int(math.Round(float64(st.VolumeIndex-volMin)/float64(volMax-volMin)*100.0)), 0, 100)
+		st.VolumeMuted = audMuted
+	}
 	return st
+}
+
+func parseLeadingInt(val string) (int, bool) {
+	fields := strings.Fields(val)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseMediaSessionVolumeLine(line string) (cur, minV, maxV int, ok bool) {
+	const prefix = "volume is "
+	idx := strings.Index(line, prefix)
+	if idx < 0 {
+		return 0, 0, 0, false
+	}
+	rest := line[idx+len(prefix):]
+	const rangeMarker = " in range ["
+	rIdx := strings.Index(rest, rangeMarker)
+	if rIdx <= 0 {
+		return 0, 0, 0, false
+	}
+	curStr := strings.TrimSpace(rest[:rIdx])
+	rangePart := rest[rIdx+len(rangeMarker):]
+	closeIdx := strings.IndexByte(rangePart, ']')
+	if closeIdx <= 0 {
+		return 0, 0, 0, false
+	}
+	minStr, maxStr, hasDots := strings.Cut(rangePart[:closeIdx], "..")
+	if !hasDots {
+		return 0, 0, 0, false
+	}
+	var err error
+	cur, err = strconv.Atoi(curStr)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	minV, err = strconv.Atoi(strings.TrimSpace(minStr))
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	maxV, err = strconv.Atoi(strings.TrimSpace(maxStr))
+	if err != nil || maxV <= minV {
+		return 0, 0, 0, false
+	}
+	return cur, minV, maxV, true
+}
+
+// ErrVolumeControlRejected reports that Android AudioService ignored background volume writes.
+var ErrVolumeControlRejected = errors.New("设备拦截了后台音量调节（请点亮屏幕或播放媒体后重试）")
+
+// VolumeWriteResult captures the verified device media volume state after a write.
+type VolumeWriteResult struct {
+	VolumeKnown bool
+	VolumePct   int
+	VolumeIndex int
+	VolumeMin   int
+	VolumeMax   int
+}
+
+// VolumeStepPlan describes a batched hardware volume key fallback sequence.
+type VolumeStepPlan struct {
+	KeyCode string
+	Count   int
+}
+
+// ParseMediaSessionVolumeOutput scans `cmd media_session volume --get` stdout and returns cur, min, max.
+func ParseMediaSessionVolumeOutput(output string) (cur, minV, maxV int, ok bool) {
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		if c, lo, hi, matched := parseMediaSessionVolumeLine(strings.TrimSpace(rawLine)); matched {
+			return c, lo, hi, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// VolumeStepUnit returns the device's single hardware-button index increment across [volMin..volMax].
+func VolumeStepUnit(volMin, volMax int) int {
+	span := volMax - volMin
+	if span < 60 {
+		return 1
+	}
+	return max(1, int(math.Round(float64(span)/15.0)))
+}
+
+// VolumeNativeSteps returns the discrete hardware volume step count across [volMin..volMax].
+func VolumeNativeSteps(volMin, volMax int) int {
+	if volMax <= volMin {
+		return 15
+	}
+	unit := VolumeStepUnit(volMin, volMax)
+	return max(1, int(math.Round(float64(volMax-volMin)/float64(unit))))
+}
+
+// VolumePctForIndex converts a raw stream index within [volMin..volMax] into a clamped 0..100 percentage.
+func VolumePctForIndex(idx, volMin, volMax int) int {
+	if volMax <= volMin {
+		return 0
+	}
+	clamped := clampInt(idx, volMin, volMax)
+	return clampInt(int(math.Round(float64(clamped-volMin)/float64(volMax-volMin)*100.0)), 0, 100)
+}
+
+// VolumeIndexForPct maps a 0..100 volume percentage onto the device stream's [volMin..volMax] index range.
+func VolumeIndexForPct(pct, volMin, volMax int) int {
+	if volMax <= volMin {
+		volMin = 0
+		volMax = 15
+	}
+	clampedPct := clampInt(pct, 0, 100)
+	idx := volMin + int(math.Round(float64(clampedPct)/100.0*float64(volMax-volMin)))
+	return clampInt(idx, volMin, volMax)
+}
+
+// VolumeLevelForIndex converts a raw stream index within [volMin..volMax] into a discrete 0..steps level.
+func VolumeLevelForIndex(idx, volMin, volMax int) int {
+	if volMax <= volMin {
+		volMin = 0
+		volMax = 15
+	}
+	steps := VolumeNativeSteps(volMin, volMax)
+	clamped := clampInt(idx, volMin, volMax)
+	if clamped <= volMin {
+		return 0
+	}
+	if clamped >= volMax {
+		return steps
+	}
+	unit := VolumeStepUnit(volMin, volMax)
+	return clampInt(int(math.Round(float64(clamped-volMin)/float64(unit))), 0, steps)
+}
+
+// VolumeIndexForLevel maps a discrete 0..steps volume level onto the device stream's [volMin..volMax] range.
+func VolumeIndexForLevel(level, volMin, volMax int) int {
+	if volMax <= volMin {
+		volMin = 0
+		volMax = 15
+	}
+	steps := VolumeNativeSteps(volMin, volMax)
+	clamped := clampInt(level, 0, steps)
+	if clamped <= 0 {
+		return volMin
+	}
+	if clamped >= steps {
+		return volMax
+	}
+	unit := VolumeStepUnit(volMin, volMax)
+	return clampInt(volMin+clamped*unit, volMin, volMax)
+}
+
+// VolumePctForLevel converts a discrete 0..steps volume level into a clamped 0..100 percentage.
+func VolumePctForLevel(level, volMin, volMax int) int {
+	return VolumePctForIndex(VolumeIndexForLevel(level, volMin, volMax), volMin, volMax)
+}
+
+// ComputeVolumeKeySteps plans a batched KEYCODE_VOLUME_UP/DOWN keyevent sequence when direct set is ignored.
+func ComputeVolumeKeySteps(curIdx, targetIdx, volMin, volMax int) VolumeStepPlan {
+	if volMax <= volMin {
+		return VolumeStepPlan{}
+	}
+	cur := clampInt(curIdx, volMin, volMax)
+	target := clampInt(targetIdx, volMin, volMax)
+	if cur == target {
+		return VolumeStepPlan{}
+	}
+
+	span := volMax - volMin
+	step := VolumeStepUnit(volMin, volMax)
+
+	key := "24"
+	diff := target - cur
+	if target < cur {
+		key = "25"
+		diff = cur - target
+	}
+
+	var count int
+	if target == volMin || target == volMax {
+		count = (diff + step - 1) / step
+	} else {
+		count = int(math.Round(float64(diff) / float64(step)))
+		if count == 0 && diff*2 >= step {
+			count = 1
+		}
+	}
+	maxCount := min(20, max(15, (span+step-1)/step))
+	if count > maxCount {
+		count = maxCount
+	}
+	if count <= 0 {
+		return VolumeStepPlan{}
+	}
+	return VolumeStepPlan{KeyCode: key, Count: count}
+}
+
+// SetMediaVolumePct sets Android media stream (STREAM_MUSIC=3) volume by percentage,
+// verifies readback, and falls back to batched volume key events if OEM hardening ignores `--set`.
+func SetMediaVolumePct(ctx context.Context, p *paths.Paths, serial string, pct, volMin, volMax int) (VolumeWriteResult, error) {
+	initialTarget := VolumeIndexForPct(pct, volMin, volMax)
+	return setMediaVolumeTarget(ctx, p, serial, initialTarget, func(gotMin, gotMax int) int {
+		return VolumeIndexForPct(pct, gotMin, gotMax)
+	})
+}
+
+// SetMediaVolumeLevel sets Android media stream (STREAM_MUSIC=3) volume by native discrete level,
+// verifies readback, and falls back to batched volume key events if OEM hardening ignores `--set`.
+func SetMediaVolumeLevel(ctx context.Context, p *paths.Paths, serial string, level, volMin, volMax int) (VolumeWriteResult, error) {
+	initialTarget := VolumeIndexForLevel(level, volMin, volMax)
+	return setMediaVolumeTarget(ctx, p, serial, initialTarget, func(gotMin, gotMax int) int {
+		return VolumeIndexForLevel(level, gotMin, gotMax)
+	})
+}
+
+func setMediaVolumeTarget(
+	ctx context.Context,
+	p *paths.Paths,
+	serial string,
+	initialTarget int,
+	resolveTarget func(gotMin, gotMax int) int,
+) (VolumeWriteResult, error) {
+	setCmd := fmt.Sprintf("cmd media_session volume --stream 3 --set %d >/dev/null 2>&1; cmd media_session volume --stream 3 --get 2>/dev/null", initialTarget)
+	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", setCmd)...)
+	if err != nil {
+		return VolumeWriteResult{}, err
+	}
+
+	curIdx, gotMin, gotMax, ok := ParseMediaSessionVolumeOutput(res.Output)
+	if !ok {
+		if res.ExitCode != 0 {
+			return VolumeWriteResult{}, errors.New("调节音量失败。")
+		}
+		return VolumeWriteResult{}, nil
+	}
+
+	targetIdx := resolveTarget(gotMin, gotMax)
+	if targetIdx != initialTarget {
+		retryCmd := fmt.Sprintf("cmd media_session volume --stream 3 --set %d >/dev/null 2>&1; cmd media_session volume --stream 3 --get 2>/dev/null", targetIdx)
+		resRetry, errRetry := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", retryCmd)...)
+		if errRetry != nil {
+			return VolumeWriteResult{}, errRetry
+		}
+		if cur2, min2, max2, ok2 := ParseMediaSessionVolumeOutput(resRetry.Output); ok2 {
+			curIdx, gotMin, gotMax = cur2, min2, max2
+			targetIdx = resolveTarget(gotMin, gotMax)
+		}
+	}
+
+	tol := (VolumeStepUnit(gotMin, gotMax) - 1) / 2
+	diff := curIdx - targetIdx
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff <= tol {
+		return VolumeWriteResult{
+			VolumeKnown: true,
+			VolumePct:   VolumePctForIndex(curIdx, gotMin, gotMax),
+			VolumeIndex: curIdx,
+			VolumeMin:   gotMin,
+			VolumeMax:   gotMax,
+		}, nil
+	}
+
+	plan := ComputeVolumeKeySteps(curIdx, targetIdx, gotMin, gotMax)
+	if plan.Count == 0 {
+		return VolumeWriteResult{
+			VolumeKnown: true,
+			VolumePct:   VolumePctForIndex(curIdx, gotMin, gotMax),
+			VolumeIndex: curIdx,
+			VolumeMin:   gotMin,
+			VolumeMax:   gotMax,
+		}, nil
+	}
+
+	keyCmd := "input keyevent" + strings.Repeat(" "+plan.KeyCode, plan.Count) + " >/dev/null 2>&1; cmd media_session volume --stream 3 --get 2>/dev/null"
+	res2, err2 := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", keyCmd)...)
+	if err2 != nil {
+		return VolumeWriteResult{}, err2
+	}
+	afterIdx, afterMin, afterMax, ok2 := ParseMediaSessionVolumeOutput(res2.Output)
+	if !ok2 {
+		if res2.ExitCode != 0 {
+			return VolumeWriteResult{}, errors.New("调节音量失败。")
+		}
+		return VolumeWriteResult{}, nil
+	}
+
+	final := VolumeWriteResult{
+		VolumeKnown: true,
+		VolumePct:   VolumePctForIndex(afterIdx, afterMin, afterMax),
+		VolumeIndex: afterIdx,
+		VolumeMin:   afterMin,
+		VolumeMax:   afterMax,
+	}
+	if afterIdx == curIdx {
+		return final, ErrVolumeControlRejected
+	}
+	return final, nil
 }
 
 // SetBluetoothEnabled turns Android Bluetooth on or off via `cmd bluetooth_manager`.
@@ -261,26 +703,29 @@ type notificationBuilder struct {
 	notif     DeviceNotification
 	flags     map[string]bool
 	bigText   string
+	textLines []string
 	extraKind string
 	extraBuf  strings.Builder
+	inActions bool
 }
 
 func (b *notificationBuilder) flushExtra() {
 	if b == nil || b.extraKind == "" {
 		return
 	}
-	val := strings.TrimSpace(b.extraBuf.String())
-	val = strings.TrimSuffix(val, ")")
-	val = normalizeNotificationText(val)
+	raw := strings.TrimSpace(b.extraBuf.String())
+	raw = strings.TrimSuffix(raw, ")")
 	switch b.extraKind {
 	case "title":
-		b.notif.Title = val
+		b.notif.Title = normalizeNotificationText(raw)
 	case "text":
-		b.notif.Text = val
+		b.notif.Text = normalizeNotificationText(raw)
 	case "bigText":
-		b.bigText = val
+		b.bigText = normalizeNotificationMultiline(raw)
 	case "subText":
-		b.notif.SubText = val
+		b.notif.SubText = normalizeNotificationText(raw)
+	case "textLines":
+		b.textLines = parseNotificationTextLines(raw)
 	}
 	b.extraKind = ""
 	b.extraBuf.Reset()
@@ -304,10 +749,30 @@ func (b *notificationBuilder) build() (DeviceNotification, bool) {
 		return DeviceNotification{}, false
 	}
 	n := b.notif
-	if b.bigText != "" && (n.Text == "" || len([]rune(b.bigText)) >= len([]rune(n.Text))) {
-		n.Text = b.bigText
+	full := normalizeNotificationMultiline(n.Text)
+	if len(b.textLines) > 0 {
+		linesJoined := strings.Join(b.textLines, "\n")
+		if len([]rune(linesJoined)) >= len([]rune(full)) {
+			full = linesJoined
+		}
+		if n.Text == "" {
+			n.Text = normalizeNotificationText(linesJoined)
+		}
 	}
-	if n.Title == "" && n.Text == "" && n.SubText == "" {
+	if b.bigText != "" {
+		if len([]rune(b.bigText)) >= len([]rune(full)) {
+			full = b.bigText
+		}
+		flatBig := normalizeNotificationText(b.bigText)
+		if n.Text == "" || len([]rune(flatBig)) >= len([]rune(n.Text)) {
+			n.Text = flatBig
+		}
+	}
+	if full == "" {
+		full = strings.TrimSpace(n.Text)
+	}
+	n.FullText = full
+	if n.Title == "" && n.Text == "" && n.SubText == "" && n.FullText == "" {
 		return DeviceNotification{}, false
 	}
 	n.IsOngoing = b.flags["ONGOING_EVENT"] || b.flags["FOREGROUND_SERVICE"] || b.flags["NO_DISMISS"]
@@ -372,14 +837,32 @@ func ParseNotificationsDump(output string) []DeviceNotification {
 				current.flushExtra()
 			} else {
 				if current.extraBuf.Len() > 0 {
-					current.extraBuf.WriteByte(' ')
+					current.extraBuf.WriteByte('\n')
 				}
 				current.extraBuf.WriteString(trimmed)
 				continue
 			}
 		}
 
+		if current.inActions {
+			if trimmed == "}" {
+				current.inActions = false
+				continue
+			}
+			if act, ok := parseNotificationActionLine(trimmed); ok {
+				current.notif.Actions = append(current.notif.Actions, act)
+				continue
+			}
+			if !isNotificationFieldLine(trimmed) {
+				continue
+			}
+			current.inActions = false
+		}
+
 		switch {
+		case trimmed == "actions={":
+			current.flushExtra()
+			current.inActions = true
 		case strings.HasPrefix(trimmed, "flags="):
 			current.addFlags(strings.TrimPrefix(trimmed, "flags="))
 		case strings.HasPrefix(trimmed, "when="):
@@ -396,6 +879,8 @@ func ParseNotificationsDump(output string) []DeviceNotification {
 			startExtraField(current, "bigText", strings.TrimPrefix(trimmed, "android.bigText="))
 		case strings.HasPrefix(trimmed, "android.subText="):
 			startExtraField(current, "subText", strings.TrimPrefix(trimmed, "android.subText="))
+		case strings.HasPrefix(trimmed, "android.textLines="):
+			startTextLinesField(current, strings.TrimPrefix(trimmed, "android.textLines="))
 		}
 	}
 	commitCurrent()
@@ -449,6 +934,29 @@ func startExtraField(b *notificationBuilder, kind, rawVal string) {
 	b.extraKind = kind
 	b.extraBuf.Reset()
 	b.extraBuf.WriteString(rawVal[openIdx+1:])
+}
+
+func startTextLinesField(b *notificationBuilder, rawVal string) {
+	trimmed := strings.TrimSpace(rawVal)
+	var body string
+	switch {
+	case strings.HasPrefix(trimmed, "["):
+		body = trimmed
+	case strings.Contains(trimmed, " ("):
+		idx := strings.Index(trimmed, " (")
+		body = trimmed[idx+2:]
+	case strings.IndexByte(trimmed, '(') >= 0:
+		idx := strings.IndexByte(trimmed, '(')
+		body = trimmed[idx+1:]
+	case strings.Contains(trimmed, " ["):
+		idx := strings.Index(trimmed, " [")
+		body = trimmed[idx+1:]
+	default:
+		return
+	}
+	b.extraKind = "textLines"
+	b.extraBuf.Reset()
+	b.extraBuf.WriteString(body)
 }
 
 func isNotificationFieldLine(trimmed string) bool {
@@ -505,6 +1013,211 @@ func normalizeNotificationText(s string) string {
 	return strings.Join(fields, " ")
 }
 
+func normalizeNotificationMultiline(raw string) string {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var clean []string
+	for _, ln := range lines {
+		norm := normalizeNotificationText(ln)
+		if norm != "" {
+			clean = append(clean, norm)
+		}
+	}
+	return strings.Join(clean, "\n")
+}
+
+func parseNotificationTextLines(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	s = strings.TrimPrefix(s, "[")
+	s = strings.TrimSuffix(s, "]")
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var parts []string
+	if strings.Contains(s, "\n") {
+		parts = strings.Split(s, "\n")
+	} else {
+		parts = strings.Split(s, ", ")
+	}
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSuffix(strings.TrimSpace(p), ",")
+		norm := normalizeNotificationText(p)
+		if norm != "" {
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func parseNotificationActionLine(trimmed string) (NotificationAction, bool) {
+	if !strings.HasPrefix(trimmed, "[") {
+		return NotificationAction{}, false
+	}
+	closeIdx := strings.IndexByte(trimmed, ']')
+	if closeIdx <= 1 {
+		return NotificationAction{}, false
+	}
+	idx, err := strconv.Atoi(strings.TrimSpace(trimmed[1:closeIdx]))
+	if err != nil || idx < 0 {
+		return NotificationAction{}, false
+	}
+	rest := strings.TrimSpace(trimmed[closeIdx+1:])
+	if !strings.HasPrefix(rest, `"`) {
+		return NotificationAction{}, false
+	}
+	arrowIdx := strings.LastIndex(rest, `" -> `)
+	if arrowIdx <= 0 {
+		return NotificationAction{}, false
+	}
+	title := normalizeNotificationText(rest[1:arrowIdx])
+	if title == "" || strings.EqualFold(title, "null") {
+		return NotificationAction{}, false
+	}
+	rhs := strings.TrimSpace(rest[arrowIdx+len(`" -> `):])
+	hasPI := !strings.EqualFold(rhs, "null") && strings.Contains(rhs, "PendingIntent")
+	isAct := hasPI && strings.Contains(rhs, "startActivity")
+	return NotificationAction{
+		Index:            idx,
+		Title:            title,
+		HasPendingIntent: hasPI,
+		IsActivity:       isAct,
+	}, true
+}
+
+func shellSingleQuote(raw string) string {
+	return "'" + strings.ReplaceAll(raw, "'", `'\''`) + "'"
+}
+
+// ActionInvokeResult classifies the outcome of invoking a Notification.Action on the device.
+type ActionInvokeResult uint8
+
+const (
+	ActionInvoked ActionInvokeResult = iota
+	ActionNeedsRemoteInput
+	ActionUnsupported
+)
+
+// DismissNotifications cancels dismissible notifications via the temporary shell helper,
+// falling back to `cmd notification snooze` when the ROM restricts listener cancellation.
+func DismissNotifications(ctx context.Context, p *paths.Paths, serial string, notifKeys []string) (usedSnooze bool, err error) {
+	var cleanKeys []string
+	seen := make(map[string]struct{}, len(notifKeys))
+	for _, raw := range notifKeys {
+		k := strings.TrimSpace(raw)
+		if k == "" || strings.ContainsAny(k, "\r\n\x00") {
+			continue
+		}
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		cleanKeys = append(cleanKeys, k)
+	}
+	if len(cleanKeys) == 0 {
+		return false, errors.New("通知标识无效。")
+	}
+
+	args := append([]string{"--notif-dismiss"}, cleanKeys...)
+	if res, helperErr := runIconHelperDex(ctx, p, serial, 10*time.Second, args...); helperErr == nil {
+		for _, line := range strings.FieldsFunc(res.Output, func(r rune) bool { return r == '\r' || r == '\n' }) {
+			if strings.HasPrefix(strings.TrimSpace(line), "OK:DISMISS:") {
+				return false, nil
+			}
+		}
+	}
+
+	var cmds []string
+	for _, k := range cleanKeys {
+		cmds = append(cmds, fmt.Sprintf("cmd notification snooze --for 86400000 %s", shellSingleQuote(k)))
+	}
+	err = runADBShellAction(ctx, p, serial, 6*time.Second, "暂隐手机通知失败。", strings.Join(cmds, "; "))
+	return true, err
+}
+
+// DismissNotification cancels or temporarily snoozes a single dismissible Android notification over ADB.
+func DismissNotification(ctx context.Context, p *paths.Paths, serial, notifKey string) error {
+	_, err := DismissNotifications(ctx, p, serial, []string{notifKey})
+	return err
+}
+
+// InvokeNotificationAction sends a notification's declared PendingIntent action via the temporary shell helper.
+func InvokeNotificationAction(ctx context.Context, p *paths.Paths, serial, notifKey string, actionIndex int) (ActionInvokeResult, error) {
+	clean := strings.TrimSpace(notifKey)
+	if clean == "" || strings.ContainsAny(clean, "\r\n\x00") || actionIndex < 0 {
+		return ActionUnsupported, errors.New("通知快捷操作参数无效。")
+	}
+	res, err := runIconHelperDex(ctx, p, serial, 10*time.Second, "--notif-action", clean, strconv.Itoa(actionIndex))
+	if err != nil {
+		return ActionUnsupported, err
+	}
+	for _, rawLine := range strings.FieldsFunc(res.Output, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		line := strings.TrimSpace(rawLine)
+		switch {
+		case line == "OK:ACTION":
+			return ActionInvoked, nil
+		case line == "ERR:REMOTE_INPUT":
+			return ActionNeedsRemoteInput, nil
+		case strings.HasPrefix(line, "ERR:"):
+			return ActionUnsupported, errors.New(strings.TrimPrefix(line, "ERR:"))
+		}
+	}
+	if res.ExitCode != 0 {
+		return ActionUnsupported, errors.New("执行通知快捷操作失败。")
+	}
+	return ActionUnsupported, errors.New("系统限制后台触发该通知操作。")
+}
+
+func runADBCommandBytes(ctx context.Context, p *paths.Paths, timeout time.Duration, args ...string) ([]byte, error) {
+	adbExe := runtime.AdbExe(p)
+	if _, err := os.Stat(adbExe); err != nil {
+		return nil, errors.New("未找到 adb.exe")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, adbExe, args...)
+	cmd.Dir = filepath.Dir(adbExe)
+	hideWindow(cmd)
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return nil, errors.New("ADB 命令执行超时。")
+	}
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, errors.New(msg)
+		}
+		return nil, err
+	}
+	return stdout.Bytes(), nil
+}
+
+var pngMagicHeader = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+// IsValidPNG reports whether data begins with the 8-byte PNG signature.
+func IsValidPNG(data []byte) bool {
+	return len(data) >= len(pngMagicHeader) && bytes.Equal(data[:len(pngMagicHeader)], pngMagicHeader)
+}
+
+// CaptureScreenshotPNG captures the phone screen as raw PNG bytes via read-only `adb exec-out screencap -p`.
+func CaptureScreenshotPNG(ctx context.Context, p *paths.Paths, serial string) ([]byte, error) {
+	data, err := runADBCommandBytes(ctx, p, 8*time.Second, adbArgs(serial, "exec-out", "screencap", "-p")...)
+	if err != nil {
+		return nil, errors.New("截屏失败，请确认手机已解锁并保持连接。")
+	}
+	if !IsValidPNG(data) {
+		return nil, errors.New("截屏失败，请确认手机已解锁并保持连接。")
+	}
+	return data, nil
+}
+
 func clampInt(v, lo, hi int) int {
 	if v < lo {
 		return lo
@@ -513,4 +1226,153 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+const deviceLockStateShellCmd = `echo ---TRUST---; dumpsys trust 2>/dev/null | grep -m 4 'deviceLocked='; ` +
+	`echo ---WIN---; dumpsys window policy 2>/dev/null | grep -E 'isStatusBarKeyguard|mShowingLockscreen|mInputRestricted|mKeyguardOccluded' | head -n 8`
+
+// IsASCIIInjectableText reports whether s is non-empty single-line printable ASCII safe for scrcpy key-event injection.
+func IsASCIIInjectableText(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r > 0x7E {
+			return false
+		}
+	}
+	return true
+}
+
+// QueryDeviceLockState queries whether the target Android device's main lock/keyguard is currently locked.
+func QueryDeviceLockState(ctx context.Context, p *paths.Paths, serial string) (locked bool, known bool) {
+	res, err := runADBCommand(ctx, p, 2*time.Second, adbArgs(serial, "shell", deviceLockStateShellCmd)...)
+	if err != nil {
+		return false, false
+	}
+	if res.ExitCode != 0 && strings.TrimSpace(res.Output) == "" {
+		return false, false
+	}
+	return ParseDeviceLockStateOutput(res.Output)
+}
+
+func extractDeviceLockedFlag(line string) (locked bool, ok bool) {
+	idx := strings.Index(line, "deviceLocked=")
+	if idx < 0 {
+		return false, false
+	}
+	rest := line[idx+len("deviceLocked="):]
+	if rest == "" {
+		return false, false
+	}
+	switch {
+	case rest[0] == '1' || strings.HasPrefix(rest, "true"):
+		return true, true
+	case rest[0] == '0' || strings.HasPrefix(rest, "false"):
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func extractBoolAttr(line, key string) (val bool, ok bool) {
+	prefix := key + "="
+	idx := strings.Index(line, prefix)
+	if idx < 0 {
+		return false, false
+	}
+	rest := line[idx+len(prefix):]
+	switch {
+	case strings.HasPrefix(rest, "true"):
+		return true, true
+	case strings.HasPrefix(rest, "false"):
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// ParseDeviceLockStateOutput parses combined `dumpsys trust` and `dumpsys window policy` stdout into (locked, known).
+func ParseDeviceLockStateOutput(output string) (locked bool, known bool) {
+	var (
+		section string
+
+		hasID0, id0Locked         bool
+		hasUser, userLocked       bool
+		hasAnyTrust, anyTrustLock bool
+
+		hasShowing, showingLockscreen bool
+		hasKeyguard, statusKeyguard   bool
+		hasOccluded, keyguardOccluded bool
+		hasInputRestr, inputRestr     bool
+	)
+
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		switch line {
+		case "---TRUST---":
+			section = "trust"
+			continue
+		case "---WIN---":
+			section = "win"
+			continue
+		}
+
+		if section == "trust" || section == "" {
+			if val, ok := extractDeviceLockedFlag(line); ok {
+				if strings.Contains(line, "(current)") {
+					return val, true
+				}
+				if !hasID0 && strings.Contains(line, "(id=0,") {
+					hasID0, id0Locked = true, val
+				}
+				if !hasUser && strings.HasPrefix(line, "User ") {
+					hasUser, userLocked = true, val
+				}
+				if !hasAnyTrust {
+					hasAnyTrust, anyTrustLock = true, val
+				}
+				continue
+			}
+		}
+		if section == "win" || section == "" {
+			if v, ok := extractBoolAttr(line, "mShowingLockscreen"); ok {
+				hasShowing, showingLockscreen = true, v
+			}
+			if v, ok := extractBoolAttr(line, "isStatusBarKeyguard"); ok {
+				hasKeyguard, statusKeyguard = true, v
+			}
+			if v, ok := extractBoolAttr(line, "mKeyguardOccluded"); ok {
+				hasOccluded, keyguardOccluded = true, v
+			}
+			if v, ok := extractBoolAttr(line, "mInputRestricted"); ok {
+				hasInputRestr, inputRestr = true, v
+			}
+		}
+	}
+
+	switch {
+	case hasID0:
+		return id0Locked, true
+	case hasUser:
+		return userLocked, true
+	case hasAnyTrust:
+		return anyTrustLock, true
+	}
+
+	occluded := hasOccluded && keyguardOccluded
+	switch {
+	case hasShowing:
+		return showingLockscreen && !occluded, true
+	case hasKeyguard:
+		return statusKeyguard && !occluded, true
+	case hasInputRestr:
+		return inputRestr, true
+	default:
+		return false, false
+	}
 }

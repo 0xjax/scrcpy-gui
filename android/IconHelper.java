@@ -1,6 +1,11 @@
+import android.app.ActivityOptions;
 import android.app.Application;
 import android.app.Instrumentation;
+import android.app.Notification;
+import android.app.PendingIntent;
+import android.app.RemoteInput;
 import android.content.AttributionSource;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
@@ -11,20 +16,35 @@ import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
+import android.os.Binder;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.IBinder;
 import android.os.Looper;
+import android.os.Parcel;
+import android.os.PowerManager;
+import android.os.RemoteException;
+import android.service.notification.StatusBarNotification;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 
 import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 public final class IconHelper {
     private static final int ICON_SIZE = 192;
     private static final int SHELL_UID = 2000;
+    private static final int WAKE_LOCK_SCREEN_BRIGHT = 0x0000000a;
     private static final String SHELL_PKG = "com.android.shell";
+    private static final String LISTENER_INTERFACE = "android.service.notification.INotificationListener";
 
     public static void main(String[] args) {
         if (args == null || args.length == 0) {
@@ -34,6 +54,29 @@ public final class IconHelper {
         try {
             Looper.prepareMainLooper();
             Context ctx = createShellContext();
+
+            String cmd = args[0];
+            if ("--notif-probe".equals(cmd)) {
+                runNotifProbe();
+                System.exit(0);
+                return;
+            }
+            if ("--notif-dismiss".equals(cmd)) {
+                runNotifDismiss(Arrays.copyOfRange(args, 1, args.length));
+                System.exit(0);
+                return;
+            }
+            if ("--notif-action".equals(cmd)) {
+                runNotifAction(ctx, Arrays.copyOfRange(args, 1, args.length));
+                System.exit(0);
+                return;
+            }
+            if ("--keep-unlocked".equals(cmd)) {
+                runKeepUnlocked(ctx, Arrays.copyOfRange(args, 1, args.length));
+                System.exit(0);
+                return;
+            }
+
             PackageManager pm = ctx.getPackageManager();
 
             for (String pkg : args) {
@@ -65,6 +108,540 @@ public final class IconHelper {
             System.exit(1);
         }
         System.exit(0);
+    }
+
+    private static Throwable unwrap(Throwable t) {
+        while (t instanceof InvocationTargetException && ((InvocationTargetException) t).getCause() != null) {
+            t = ((InvocationTargetException) t).getCause();
+        }
+        return t;
+    }
+
+    private static String errText(Throwable t) {
+        Throwable u = unwrap(t);
+        return u.getClass().getSimpleName() + ":" + String.valueOf(u.getMessage());
+    }
+
+    private static Object getSystemServiceStub(String serviceName, String stubClassName) throws Exception {
+        Class<?> smClass = Class.forName("android.os.ServiceManager");
+        Method getService = smClass.getMethod("getService", String.class);
+        IBinder binder = (IBinder) getService.invoke(null, serviceName);
+        if (binder == null) {
+            return null;
+        }
+        Class<?> stubClass = Class.forName(stubClassName);
+        Method asInterface = stubClass.getMethod("asInterface", IBinder.class);
+        return asInterface.invoke(null, binder);
+    }
+
+    private static Object createNotificationListenerProxy(Class<?> listenerClass) {
+        final Binder stubBinder = new Binder() {
+            @Override
+            public String getInterfaceDescriptor() {
+                return LISTENER_INTERFACE;
+            }
+
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                if (code == INTERFACE_TRANSACTION) {
+                    if (reply != null) {
+                        reply.writeString(LISTENER_INTERFACE);
+                    }
+                    return true;
+                }
+                return true;
+            }
+        };
+        return Proxy.newProxyInstance(
+                listenerClass.getClassLoader(),
+                new Class<?>[]{listenerClass},
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] mArgs) {
+                        String name = method.getName();
+                        if ("asBinder".equals(name)) {
+                            return stubBinder;
+                        }
+                        if ("equals".equals(name)) {
+                            return proxy == (mArgs != null && mArgs.length > 0 ? mArgs[0] : null);
+                        }
+                        if ("hashCode".equals(name)) {
+                            return System.identityHashCode(proxy);
+                        }
+                        if ("toString".equals(name)) {
+                            return "ScrcpyNotifListener";
+                        }
+                        Class<?> ret = method.getReturnType();
+                        if (ret == boolean.class) {
+                            return Boolean.FALSE;
+                        }
+                        if (ret == int.class) {
+                            return Integer.valueOf(0);
+                        }
+                        if (ret == long.class) {
+                            return Long.valueOf(0L);
+                        }
+                        return null;
+                    }
+                }
+        );
+    }
+
+    private static boolean registerListener(Object nm, Class<?> listenerClass, Object listener) throws Exception {
+        ComponentName cn = new ComponentName(SHELL_PKG, "ScrcpyNotifBridge");
+        for (Method m : nm.getClass().getMethods()) {
+            if (!"registerListener".equals(m.getName())) {
+                continue;
+            }
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length == 3 && pt[0].isAssignableFrom(listenerClass) && pt[1] == ComponentName.class && pt[2] == int.class) {
+                m.invoke(nm, listener, cn, Integer.valueOf(0));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void unregisterListener(Object nm, Class<?> listenerClass, Object listener) {
+        if (nm == null || listener == null) {
+            return;
+        }
+        try {
+            for (Method m : nm.getClass().getMethods()) {
+                if (!"unregisterListener".equals(m.getName())) {
+                    continue;
+                }
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 2 && pt[0].isAssignableFrom(listenerClass) && pt[1] == int.class) {
+                    m.invoke(nm, listener, Integer.valueOf(0));
+                    return;
+                }
+                if (pt.length == 1 && pt[0].isAssignableFrom(listenerClass)) {
+                    m.invoke(nm, listener);
+                    return;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<StatusBarNotification> fetchActiveFromListener(Object nm, Class<?> listenerClass, Object listener, String[] keys) throws Exception {
+        Object res = null;
+        boolean invoked = false;
+        for (Method m : nm.getClass().getMethods()) {
+            if (!"getActiveNotificationsFromListener".equals(m.getName())) {
+                continue;
+            }
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length == 3 && pt[0].isAssignableFrom(listenerClass) && pt[1] == String[].class && pt[2] == int.class) {
+                res = m.invoke(nm, listener, keys, Integer.valueOf(0));
+                invoked = true;
+                break;
+            }
+            if (pt.length == 2 && pt[0].isAssignableFrom(listenerClass) && pt[1] == String[].class) {
+                res = m.invoke(nm, listener, keys);
+                invoked = true;
+                break;
+            }
+        }
+        if (!invoked) {
+            throw new NoSuchMethodException("getActiveNotificationsFromListener");
+        }
+        List<StatusBarNotification> out = new ArrayList<StatusBarNotification>();
+        if (res == null) {
+            return out;
+        }
+        if (res instanceof StatusBarNotification[]) {
+            for (StatusBarNotification sbn : (StatusBarNotification[]) res) {
+                if (sbn != null) {
+                    out.add(sbn);
+                }
+            }
+            return out;
+        }
+        if (res instanceof List<?>) {
+            for (Object item : (List<?>) res) {
+                if (item instanceof StatusBarNotification) {
+                    out.add((StatusBarNotification) item);
+                }
+            }
+            return out;
+        }
+        Method getList = res.getClass().getMethod("getList");
+        Object listObj = getList.invoke(res);
+        if (listObj instanceof List<?>) {
+            for (Object item : (List<?>) listObj) {
+                if (item instanceof StatusBarNotification) {
+                    out.add((StatusBarNotification) item);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean hasStatusBarClearMethod(Object sb) {
+        if (sb == null) {
+            return false;
+        }
+        for (Method m : sb.getClass().getMethods()) {
+            if ("onNotificationClear".equals(m.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean clearViaStatusBar(Object sb, String key) {
+        if (sb == null || key == null || key.isEmpty()) {
+            return false;
+        }
+        String[] parts = key.split("\\|", -1);
+        int userId = 0;
+        String pkg = "";
+        String tag = null;
+        int id = 0;
+        if (parts.length >= 2) {
+            try {
+                userId = Integer.parseInt(parts[0]);
+            } catch (Throwable ignored) {
+            }
+            pkg = parts[1];
+        }
+        if (parts.length >= 4) {
+            try {
+                id = Integer.parseInt(parts[2]);
+            } catch (Throwable ignored) {
+            }
+            if (!"null".equals(parts[3]) && !parts[3].isEmpty()) {
+                tag = parts[3];
+            }
+        }
+        Object visibility = null;
+        try {
+            Class<?> nvClass = Class.forName("com.android.internal.statusbar.NotificationVisibility");
+            Method obtain = nvClass.getMethod("obtain", String.class, int.class, int.class, boolean.class);
+            visibility = obtain.invoke(null, key, Integer.valueOf(0), Integer.valueOf(1), Boolean.TRUE);
+        } catch (Throwable ignored) {
+        }
+
+        for (Method m : sb.getClass().getMethods()) {
+            if (!"onNotificationClear".equals(m.getName())) {
+                continue;
+            }
+            Class<?>[] pt = m.getParameterTypes();
+            try {
+                // Common AOSP signatures:
+                // (String pkg, int userId, String key, int dismissalSurface, int dismissalSentiment, NotificationVisibility nv)
+                // (String pkg, String tag, int id, int userId, String key, int dismissalSurface, int dismissalSentiment, NotificationVisibility nv)
+                if (pt.length == 6 && pt[0] == String.class && pt[1] == int.class && pt[2] == String.class
+                        && pt[3] == int.class && pt[4] == int.class) {
+                    if (pt[5].getName().endsWith("NotificationVisibility") && visibility == null) {
+                        continue;
+                    }
+                    m.invoke(sb, pkg, Integer.valueOf(userId), key, Integer.valueOf(3), Integer.valueOf(1), visibility);
+                    return true;
+                }
+                if (pt.length == 8 && pt[0] == String.class && pt[1] == String.class && pt[2] == int.class
+                        && pt[3] == int.class && pt[4] == String.class && pt[5] == int.class && pt[6] == int.class) {
+                    if (pt[7].getName().endsWith("NotificationVisibility") && visibility == null) {
+                        continue;
+                    }
+                    m.invoke(sb, pkg, tag, Integer.valueOf(id), Integer.valueOf(userId), key, Integer.valueOf(3), Integer.valueOf(1), visibility);
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private static void runNotifProbe() {
+        Object nm = null;
+        Class<?> listenerClass = null;
+        Object listener = null;
+        try {
+            nm = getSystemServiceStub("notification", "android.app.INotificationManager$Stub");
+            listenerClass = Class.forName(LISTENER_INTERFACE);
+            listener = createNotificationListenerProxy(listenerClass);
+            if (nm == null || !registerListener(nm, listenerClass, listener)) {
+                System.out.println("PROBE:LISTENER_ERR:registerListener unavailable");
+            } else {
+                List<StatusBarNotification> list = fetchActiveFromListener(nm, listenerClass, listener, null);
+                int withActions = 0;
+                for (StatusBarNotification sbn : list) {
+                    Notification n = sbn.getNotification();
+                    if (n != null && n.actions != null && n.actions.length > 0) {
+                        withActions++;
+                    }
+                }
+                System.out.println("PROBE:LISTENER_OK:" + list.size());
+                System.out.println("PROBE:SBN_ACTIONS_SAMPLE:" + withActions);
+            }
+        } catch (Throwable t) {
+            System.out.println("PROBE:LISTENER_ERR:" + errText(t));
+        } finally {
+            unregisterListener(nm, listenerClass, listener);
+        }
+
+        try {
+            Object sb = getSystemServiceStub("statusbar", "com.android.internal.statusbar.IStatusBarService$Stub");
+            System.out.println("PROBE:STATUSBAR_CLEAR:" + hasStatusBarClearMethod(sb));
+        } catch (Throwable t) {
+            System.out.println("PROBE:STATUSBAR_CLEAR:false:" + errText(t));
+        }
+    }
+
+    private static void runNotifDismiss(String[] keys) {
+        if (keys == null || keys.length == 0) {
+            System.out.println("OK:DISMISS:0");
+            return;
+        }
+        Object nm = null;
+        Class<?> listenerClass = null;
+        Object listener = null;
+        boolean listenerDismissed = false;
+        int count = 0;
+        String lastErr = "";
+
+        try {
+            nm = getSystemServiceStub("notification", "android.app.INotificationManager$Stub");
+            listenerClass = Class.forName(LISTENER_INTERFACE);
+            listener = createNotificationListenerProxy(listenerClass);
+            if (nm != null && registerListener(nm, listenerClass, listener)) {
+                Method cancelBatch = null;
+                Method cancelSingle = null;
+                Method cancelByPkgTagId = null;
+                for (Method m : nm.getClass().getMethods()) {
+                    Class<?>[] pt = m.getParameterTypes();
+                    if ("cancelNotificationsFromListener".equals(m.getName()) && pt.length == 2
+                            && pt[0].isAssignableFrom(listenerClass) && pt[1] == String[].class) {
+                        cancelBatch = m;
+                    } else if ("cancelNotificationFromListener".equals(m.getName()) && pt.length == 2
+                            && pt[0].isAssignableFrom(listenerClass) && pt[1] == String.class) {
+                        cancelSingle = m;
+                    } else if ("cancelNotificationFromListener".equals(m.getName()) && pt.length == 4
+                            && pt[0].isAssignableFrom(listenerClass) && pt[1] == String.class
+                            && pt[2] == String.class && pt[3] == int.class) {
+                        cancelByPkgTagId = m;
+                    }
+                }
+                if (cancelBatch != null) {
+                    cancelBatch.invoke(nm, listener, keys);
+                    count = keys.length;
+                    listenerDismissed = true;
+                } else if (cancelSingle != null) {
+                    for (String k : keys) {
+                        if (k != null && !k.isEmpty()) {
+                            cancelSingle.invoke(nm, listener, k);
+                            count++;
+                        }
+                    }
+                    listenerDismissed = count > 0;
+                } else if (cancelByPkgTagId != null) {
+                    for (String k : keys) {
+                        if (k == null || k.isEmpty()) {
+                            continue;
+                        }
+                        String[] parts = k.split("\\|", -1);
+                        if (parts.length >= 4) {
+                            String pkg = parts[1];
+                            int id = Integer.parseInt(parts[2]);
+                            String tag = ("null".equals(parts[3]) || parts[3].isEmpty()) ? null : parts[3];
+                            cancelByPkgTagId.invoke(nm, listener, pkg, tag, Integer.valueOf(id));
+                            count++;
+                        }
+                    }
+                    listenerDismissed = count > 0;
+                }
+            }
+        } catch (Throwable t) {
+            lastErr = errText(t);
+        } finally {
+            unregisterListener(nm, listenerClass, listener);
+        }
+
+        if (listenerDismissed) {
+            System.out.println("OK:DISMISS:" + count);
+            return;
+        }
+
+        try {
+            Object sb = getSystemServiceStub("statusbar", "com.android.internal.statusbar.IStatusBarService$Stub");
+            int sbCount = 0;
+            for (String k : keys) {
+                if (clearViaStatusBar(sb, k)) {
+                    sbCount++;
+                }
+            }
+            if (sbCount > 0) {
+                System.out.println("OK:DISMISS:" + sbCount);
+                return;
+            }
+        } catch (Throwable t) {
+            if (lastErr.isEmpty()) {
+                lastErr = errText(t);
+            }
+        }
+
+        if (lastErr.isEmpty()) {
+            lastErr = "unsupported";
+        }
+        System.out.println("ERR:DISMISS:" + lastErr);
+    }
+
+    private static void runNotifAction(Context ctx, String[] args) {
+        if (args.length < 2) {
+            System.out.println("ERR:ACTION:missing arguments");
+            return;
+        }
+        String key = args[0];
+        int actionIndex;
+        try {
+            actionIndex = Integer.parseInt(args[1]);
+        } catch (Throwable t) {
+            System.out.println("ERR:ACTION:invalid index");
+            return;
+        }
+
+        Object nm = null;
+        Class<?> listenerClass = null;
+        Object listener = null;
+        Notification.Action targetAction = null;
+        try {
+            nm = getSystemServiceStub("notification", "android.app.INotificationManager$Stub");
+            listenerClass = Class.forName(LISTENER_INTERFACE);
+            listener = createNotificationListenerProxy(listenerClass);
+            if (nm == null || !registerListener(nm, listenerClass, listener)) {
+                System.out.println("ERR:ACTION:registerListener unavailable");
+                return;
+            }
+            List<StatusBarNotification> list = fetchActiveFromListener(nm, listenerClass, listener, new String[]{key});
+            StatusBarNotification matched = null;
+            for (StatusBarNotification sbn : list) {
+                if (key.equals(sbn.getKey())) {
+                    matched = sbn;
+                    break;
+                }
+            }
+            if (matched == null) {
+                list = fetchActiveFromListener(nm, listenerClass, listener, null);
+                for (StatusBarNotification sbn : list) {
+                    if (key.equals(sbn.getKey())) {
+                        matched = sbn;
+                        break;
+                    }
+                }
+            }
+            if (matched == null || matched.getNotification() == null) {
+                System.out.println("ERR:NOT_FOUND");
+                return;
+            }
+            Notification.Action[] actions = matched.getNotification().actions;
+            if (actions == null || actionIndex < 0 || actionIndex >= actions.length || actions[actionIndex] == null) {
+                System.out.println("ERR:NO_ACTION");
+                return;
+            }
+            targetAction = actions[actionIndex];
+        } catch (Throwable t) {
+            System.out.println("ERR:ACTION:" + errText(t));
+            return;
+        } finally {
+            unregisterListener(nm, listenerClass, listener);
+        }
+
+        RemoteInput[] remoteInputs = targetAction.getRemoteInputs();
+        if (remoteInputs != null) {
+            for (RemoteInput ri : remoteInputs) {
+                if (ri != null && ri.getAllowFreeFormInput()) {
+                    System.out.println("ERR:REMOTE_INPUT");
+                    return;
+                }
+            }
+        }
+        PendingIntent pi = targetAction.actionIntent;
+        if (pi == null) {
+            System.out.println("ERR:NO_INTENT");
+            return;
+        }
+        try {
+            if (pi.isActivity() && Build.VERSION.SDK_INT >= 34) {
+                try {
+                    ActivityOptions ao = ActivityOptions.makeBasic();
+                    Method setBg = ActivityOptions.class.getMethod("setPendingIntentBackgroundActivityStartMode", int.class);
+                    setBg.invoke(ao, Integer.valueOf(1));
+                    Bundle optsBundle = ao.toBundle();
+                    pi.send(ctx, 0, null, null, null, null, optsBundle);
+                    System.out.println("OK:ACTION");
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+            pi.send();
+            System.out.println("OK:ACTION");
+        } catch (Throwable t) {
+            System.out.println("ERR:ACTION:" + errText(t));
+        }
+    }
+
+    private static void runKeepUnlocked(Context ctx, String[] args) {
+        int seconds = 1800;
+        if (args != null && args.length > 0 && args[0] != null) {
+            try {
+                seconds = Integer.parseInt(args[0].trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (seconds < 60) {
+            seconds = 60;
+        } else if (seconds > 7200) {
+            seconds = 7200;
+        }
+
+        PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+        if (pm == null) {
+            System.out.println("ERR:NO_POWER_MANAGER");
+            System.out.flush();
+            return;
+        }
+
+        PowerManager.WakeLock wl = pm.newWakeLock(WAKE_LOCK_SCREEN_BRIGHT, "ScrcpyApps:KeepUnlocked");
+        wl.setReferenceCounted(false);
+        long holdMs = seconds * 1000L;
+        wl.acquire(holdMs + 5000L);
+        System.out.println("OK:KEEP_UNLOCKED:" + seconds);
+        System.out.flush();
+
+        final Thread mainThread = Thread.currentThread();
+        Thread stdinWatcher = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    while (System.in.read() != -1) {
+                        // Any explicit input or EOF signals early release.
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+                mainThread.interrupt();
+            }
+        }, "KeepUnlockedStdin");
+        stdinWatcher.setDaemon(true);
+        stdinWatcher.start();
+
+        try {
+            Thread.sleep(holdMs);
+        } catch (InterruptedException ignored) {
+        } finally {
+            try {
+                if (wl.isHeld()) {
+                    wl.release();
+                }
+            } catch (Throwable ignored) {
+            }
+            System.out.println("OK:RELEASED");
+            System.out.flush();
+        }
     }
 
     private static Drawable loadAppIcon(PackageManager pm, String pkg) throws Exception {

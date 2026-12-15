@@ -52,6 +52,40 @@ func hasAnyMDNSDevice(devices []ConnectedDevice) bool {
 	return false
 }
 
+// ExtractOfflineWirelessSerials parses `adb devices -l` stdout and returns wireless serials stuck in `offline` state.
+func ExtractOfflineWirelessSerials(output string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" ||
+			strings.HasPrefix(strings.ToLower(line), "list of devices") ||
+			strings.HasPrefix(line, "* ") {
+			continue
+		}
+		tokens := strings.Fields(line)
+		if len(tokens) < 2 {
+			continue
+		}
+		serial := tokens[0]
+		state := tokens[1]
+		if !strings.EqualFold(state, "offline") {
+			continue
+		}
+		if !isMDNSSerial(serial) && !strings.Contains(serial, ":") {
+			continue
+		}
+		key := normalizeADBSerial(serial)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, serial)
+	}
+	return out
+}
+
 func extractMDNSDeviceID(serial string) string {
 	trimmed := strings.TrimSuffix(strings.TrimSpace(serial), ".")
 	lower := strings.ToLower(trimmed)
@@ -401,10 +435,11 @@ func ParseADBPairResult(output string, exitCode int) (bool, string) {
 	return false, formatWirelessPairError(trimmed)
 }
 
-// CheckDeviceAlive probes `adb [-s serial] get-state` as a lightweight connection heartbeat.
+// CheckDeviceAlive probes `adb [-s serial] shell true` as an end-to-end keepalive heartbeat
+// so idle wireless ADB sessions refresh NAT/socket state without waking the phone screen.
 func CheckDeviceAlive(ctx context.Context, p *paths.Paths, serial string) bool {
-	res, err := runADBCommand(ctx, p, 2500*time.Millisecond, adbArgs(serial, "get-state")...)
-	return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Output) == "device"
+	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", "true")...)
+	return err == nil && res.ExitCode == 0
 }
 
 // ConnectWireless connects to a wireless ADB endpoint (`ip:port`, defaulting to 5555).
@@ -592,4 +627,13 @@ func MediaPlayPause(ctx context.Context, p *paths.Paths, serial string) error {
 // SleepDevice sends idempotent KEYCODE_SLEEP (223) so it never wakes an already sleeping phone.
 func SleepDevice(ctx context.Context, p *paths.Paths, serial string) error {
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "发送锁屏休眠失败。", "input", "keyevent", "223")
+}
+
+// ForceStopApp stops the Android package's background process via `am force-stop`.
+func ForceStopApp(ctx context.Context, p *paths.Paths, serial, pkg string) error {
+	cleanPkg := strings.TrimSpace(pkg)
+	if !IsValidPackageName(cleanPkg) {
+		return errors.New("无效的应用包名。")
+	}
+	return runADBShellAction(ctx, p, serial, 4*time.Second, "停止手机后台应用失败。", "am", "force-stop", cleanPkg)
 }

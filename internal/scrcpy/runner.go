@@ -5,12 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +44,7 @@ type DeviceStatus struct {
 type LaunchOptions struct {
 	ForceNoAudio       bool
 	ForceTurnScreenOff bool
+	ForceColdStart     bool
 	Serial             string
 	WindowTitle        string
 }
@@ -66,41 +65,11 @@ type CommandResult struct {
 
 // ClampDisplayForFlex shrinks display width/height proportionally inside safe work area bounds while aligning to 8px.
 func ClampDisplayForFlex(dispSpec string) string {
-	trimmed := strings.TrimSpace(dispSpec)
-	if trimmed == "" {
-		return dispSpec
-	}
-
-	s := trimmed
-	dpiSuffix := ""
-	if slash := strings.IndexByte(s, '/'); slash >= 0 {
-		dpiSuffix = s[slash:]
-		s = s[:slash]
-	}
-
-	xIdx := strings.IndexAny(s, "xX")
-	if xIdx <= 0 {
-		return dispSpec
-	}
-
-	w, errW := strconv.Atoi(s[:xIdx])
-	h, errH := strconv.Atoi(s[xIdx+1:])
-	if errW != nil || errH != nil || w <= 0 || h <= 0 {
-		return dispSpec
-	}
-
 	maxW, maxH, _, ok := TryGetSafeFlexBounds()
 	if !ok {
 		return dispSpec
 	}
-	if w <= maxW && h <= maxH {
-		return dispSpec
-	}
-
-	ratio := min(float64(maxW)/float64(w), float64(maxH)/float64(h))
-	nw := max(160, int(math.Floor(float64(w)*ratio))&^7)
-	nh := max(160, int(math.Floor(float64(h)*ratio))&^7)
-	return fmt.Sprintf("%dx%d%s", nw, nh, dpiSuffix)
+	return ClampDisplayToBounds(dispSpec, maxW, maxH)
 }
 
 // SplitArgs splits an extra-args CLI string into tokens respecting single/double quotes and backslashes.
@@ -206,9 +175,20 @@ func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts 
 	if d.NoSystemDecorations {
 		parts = append(parts, "--no-vd-system-decorations")
 	}
+	if strings.EqualFold(strings.TrimSpace(d.KeyboardMode), "uhid") && !hasArgFlag(extra, "-K", "--keyboard") {
+		parts = append(parts, "--keyboard=uhid")
+	}
+	if ime := strings.ToLower(strings.TrimSpace(d.DisplayIMEPolicy)); (ime == "local" || ime == "fallback" || ime == "hide") && !hasArgFlag(extra, "--display-ime-policy") {
+		parts = append(parts, "--display-ime-policy="+ime)
+	}
 
 	pkg := strings.TrimSpace(app.Package)
-	parts = append(parts, "--start-app="+pkg)
+	coldStart := opts.ForceColdStart || config.ResolveStopOnClose(d, app)
+	startPkg := pkg
+	if coldStart && pkg != "" && !strings.HasPrefix(pkg, "+") && !strings.HasPrefix(pkg, "?") {
+		startPkg = "+" + pkg
+	}
+	parts = append(parts, "--start-app="+startPkg)
 	parts = append(parts, "--vd-name="+SanitizeAsciiName(pkg))
 
 	if app.NoAudio || opts.ForceNoAudio {
@@ -257,12 +237,28 @@ func BuildMirrorArgsWithOptions(d config.DefaultsConfig, opts LaunchOptions) []s
 	if d.PowerOffOnClose {
 		parts = append(parts, "--power-off-on-close")
 	}
+	if strings.EqualFold(strings.TrimSpace(d.KeyboardMode), "uhid") {
+		parts = append(parts, "--keyboard=uhid")
+	}
+	if opts.ForceNoAudio {
+		parts = append(parts, "--no-audio")
+	}
 	title := strings.TrimSpace(opts.WindowTitle)
 	if title == "" {
 		title = "手机主屏"
 	}
 	title = strings.ReplaceAll(title, `"`, `'`)
 	parts = append(parts, "--window-title="+title)
+	return parts
+}
+
+// BuildAudioRelayArgs builds argv for a headless audio-only scrcpy session when secondary windows outlive the primary audio owner.
+func BuildAudioRelayArgs(serial string) []string {
+	var parts []string
+	if s := strings.TrimSpace(serial); s != "" {
+		parts = append(parts, "-s", s)
+	}
+	parts = append(parts, "--no-video", "--no-control", "--no-window")
 	return parts
 }
 
@@ -287,20 +283,8 @@ func SanitizeAsciiName(raw string) string {
 
 // IsPortraitDisplay reports whether a display spec `WxH[/DPI]` has width < height.
 func IsPortraitDisplay(disp string) bool {
-	s := strings.TrimSpace(disp)
-	if s == "" {
-		return false
-	}
-	if slash := strings.IndexByte(s, '/'); slash >= 0 {
-		s = s[:slash]
-	}
-	xIdx := strings.IndexAny(s, "xX")
-	if xIdx <= 0 {
-		return false
-	}
-	w, errW := strconv.Atoi(s[:xIdx])
-	h, errH := strconv.Atoi(s[xIdx+1:])
-	return errW == nil && errH == nil && w > 0 && h > 0 && w < h
+	spec, ok := ParseDisplaySpec(disp)
+	return ok && spec.Width > 0 && spec.Height > 0 && spec.Width < spec.Height
 }
 
 type rollingTailBuffer struct {
@@ -325,47 +309,156 @@ func (r *rollingTailBuffer) String() string {
 	return strings.TrimSpace(string(r.buf))
 }
 
+// ProcessCallbacks receives lifecycle events for a launched scrcpy process.
+type ProcessCallbacks struct {
+	OnWindowReady   func(hwnd uintptr)
+	OnTitleBarStyle func(hwnd uintptr, style TitleBarStyle)
+	OnExit          func(exitCode int, logTail string)
+	OnError         func(errMsg string)
+}
+
+// ManagedProcess represents a running scrcpy child process.
+type ManagedProcess struct {
+	PID  int
+	Kill func() error
+}
+
+type scrcpyOutputMonitor struct {
+	tail    *rollingTailBuffer
+	texCh   chan TextureSize
+	mu      sync.Mutex
+	lineBuf strings.Builder
+}
+
+func (m *scrcpyOutputMonitor) Write(p []byte) (int, error) {
+	_, _ = m.tail.Write(p)
+	if m.texCh == nil {
+		return len(p), nil
+	}
+	m.mu.Lock()
+	for _, b := range p {
+		if b == '\n' || b == '\r' {
+			if m.lineBuf.Len() > 0 {
+				line := m.lineBuf.String()
+				m.lineBuf.Reset()
+				if w, h, ok := ParseScrcpyTextureSize(line); ok {
+					ts := TextureSize{Width: w, Height: h}
+					select {
+					case m.texCh <- ts:
+					default:
+						select {
+						case <-m.texCh:
+						default:
+						}
+						select {
+						case m.texCh <- ts:
+						default:
+						}
+					}
+				}
+			}
+		} else if m.lineBuf.Len() < 512 {
+			m.lineBuf.WriteByte(b)
+		}
+	}
+	m.mu.Unlock()
+	return len(p), nil
+}
+
 // LaunchScrcpy spawns scrcpy detached and reports exit code 1 failures asynchronously via onError.
 func LaunchScrcpy(p *paths.Paths, args []string, label string, onError func(string)) {
+	LaunchScrcpyWithWindow(p, args, label, WindowAdjustOptions{}, onError)
+}
+
+// LaunchScrcpyWithWindow spawns scrcpy detached, applies post-launch window adjustments,
+// and reports exit code 1 failures asynchronously via onError.
+func LaunchScrcpyWithWindow(p *paths.Paths, args []string, label string, winOpts WindowAdjustOptions, onError func(string)) {
+	_, _ = LaunchScrcpyManaged(p, args, label, winOpts, ProcessCallbacks{OnError: onError})
+}
+
+// LaunchScrcpyManaged spawns scrcpy detached, tracks window/stream orientation lifecycle,
+// and delivers ready/exit/error callbacks without blocking the caller.
+func LaunchScrcpyManaged(p *paths.Paths, args []string, label string, winOpts WindowAdjustOptions, cb ProcessCallbacks) (*ManagedProcess, error) {
 	scrcpyExe := runtime.ScrcpyExe(p)
 	if _, err := os.Stat(scrcpyExe); err != nil {
-		if onError != nil {
-			onError("未找到 scrcpy.exe：\n" + scrcpyExe)
+		msg := "未找到 scrcpy.exe：\n" + scrcpyExe
+		if cb.OnError != nil {
+			cb.OnError(msg)
 		}
-		return
+		return nil, err
 	}
 
 	cmd := exec.Command(scrcpyExe, args...)
 	cmd.Dir = filepath.Dir(scrcpyExe)
+	if iconDir := strings.TrimSpace(winOpts.IconDir); iconDir != "" {
+		cmd.Env = mergeProcessEnv(os.Environ(), map[string]string{
+			"SCRCPY_ICON_DIR":  iconDir,
+			"SCRCPY_ICON_PATH": filepath.Join(iconDir, "scrcpy.png"),
+		})
+	}
 	hideWindow(cmd)
 
 	logBuf := &rollingTailBuffer{max: maxLogChars}
-	cmd.Stdout = logBuf
-	cmd.Stderr = logBuf
+	texCh := make(chan TextureSize, 16)
+	monitor := &scrcpyOutputMonitor{
+		tail:  logBuf,
+		texCh: texCh,
+	}
+	cmd.Stdout = monitor
+	cmd.Stderr = monitor
 
 	if err := cmd.Start(); err != nil {
-		if onError != nil {
-			onError("启动失败：" + err.Error())
+		if cb.OnError != nil {
+			cb.OnError("启动失败：" + err.Error())
 		}
-		return
+		return nil, err
+	}
+
+	procDone := make(chan struct{})
+	proc := cmd.Process
+	pid := 0
+	if proc != nil {
+		pid = proc.Pid
+		go applyLaunchedWindowAdjustments(pid, winOpts, procDone, texCh, cb.OnWindowReady, cb.OnTitleBarStyle)
 	}
 
 	go func() {
+		defer close(procDone)
 		waitErr := cmd.Wait()
-		if waitErr == nil {
-			return
+		exitCode := 0
+		if waitErr != nil {
+			exitCode = -1
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			}
 		}
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
-			text := logBuf.String()
+		text := logBuf.String()
+		if cb.OnExit != nil {
+			cb.OnExit(exitCode, text)
+		}
+		if exitCode == 1 && cb.OnError != nil {
 			if text == "" {
 				text = label + " 启动失败（退出码 1）。"
 			}
-			if onError != nil {
-				onError(text)
-			}
+			cb.OnError(text)
 		}
 	}()
+
+	return &ManagedProcess{
+		PID: pid,
+		Kill: func() error {
+			if proc == nil {
+				return nil
+			}
+			select {
+			case <-procDone:
+				return nil
+			default:
+				return proc.Kill()
+			}
+		},
+	}, nil
 }
 
 // RunCommandCapture runs an executable with hidden console window, timeout, and captured output.
@@ -433,6 +526,10 @@ func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 	}
 	if st.State == StateUnauthorized {
 		return st
+	}
+
+	for _, offSerial := range ExtractOfflineWirelessSerials(res.Output) {
+		_, _ = runADBCommand(ctx, p, 1500*time.Millisecond, "disconnect", offSerial)
 	}
 
 	services := QueryMDNSServices(ctx, p)
@@ -734,7 +831,7 @@ func DeduplicateWirelessByHardwareSerial(st DeviceStatus, hwSerialByADB map[stri
 }
 
 func deduplicateLiveDeviceStatus(ctx context.Context, p *paths.Paths, st DeviceStatus, knownServices []MDNSService) DeviceStatus {
-	if st.State != StateConnected || len(st.Devices) < 2 {
+	if st.State != StateConnected || len(st.Devices) == 0 {
 		return st
 	}
 	if hasAnyMDNSDevice(st.Devices) {
@@ -742,7 +839,10 @@ func deduplicateLiveDeviceStatus(ctx context.Context, p *paths.Paths, st DeviceS
 		if len(services) == 0 {
 			services = QueryMDNSServices(ctx, p)
 		}
-		st = DeduplicateDeviceStatus(st, services)
+		if len(services) > 0 {
+			st = DeduplicateDeviceStatus(st, services)
+			st.MDNSServices = services
+		}
 	}
 	if countWirelessDevices(st.Devices) >= 2 {
 		hwSerials := queryWirelessHardwareSerials(ctx, p, st.Devices)

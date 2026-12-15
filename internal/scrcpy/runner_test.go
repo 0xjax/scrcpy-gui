@@ -50,8 +50,13 @@ func TestBuildAppArgsAndFlexClamping(t *testing.T) {
 	}
 
 	fs := BuildAppArgs(d, config.AppEntry{Name: "FS", Package: "com.example.test", ExtraArgs: "--fullscreen"}, false)
-	if !slices.Contains(fs, "--new-display=1920x1200/160") {
+	if !slices.Contains(fs, "--new-display="+config.DefaultDisplay) {
 		t.Fatalf("fullscreen display should not be clamped: %v", fs)
+	}
+
+	fsCustom := BuildAppArgs(d, config.AppEntry{Name: "FSWide", Package: "com.example.test", Display: "1920x1200/240", ExtraArgs: "--fullscreen"}, false)
+	if !slices.Contains(fsCustom, "--new-display=1920x1200/240") {
+		t.Fatalf("custom fullscreen display should not be clamped: %v", fsCustom)
 	}
 
 	wantPortrait := "--new-display=" + ClampDisplayForFlex("600x1000/160")
@@ -107,23 +112,90 @@ func TestBuildArgsWithScreenOffAndSerial(t *testing.T) {
 	if len(mirrorOff) < 2 || mirrorOff[0] != "-s" || mirrorOff[1] != "192.168.1.50:5555" || !slices.Contains(mirrorOff, "--turn-screen-off") {
 		t.Fatalf("mirror options mismatch: %v", mirrorOff)
 	}
+
+	// Cold-start '+' prefix follows StopAppOnClose / StopOnClose / ForceColdStart.
+	dCold := config.DefaultDefaults()
+	dCold.StopAppOnClose = true
+	coldGlobal := BuildAppArgsWithOptions(dCold, config.AppEntry{Name: "App", Package: "com.example.app"}, LaunchOptions{})
+	if !slices.Contains(coldGlobal, "--start-app=+com.example.app") || !slices.Contains(coldGlobal, "--vd-name=com.example.app") {
+		t.Fatalf("expected global StopAppOnClose to emit +pkg cold start, got %v", coldGlobal)
+	}
+	neverOverride := BuildAppArgsWithOptions(dCold, config.AppEntry{Name: "WeChat", Package: "com.tencent.mm", StopOnClose: "never"}, LaunchOptions{})
+	if !slices.Contains(neverOverride, "--start-app=com.tencent.mm") {
+		t.Fatalf("expected StopOnClose=never to omit + prefix, got %v", neverOverride)
+	}
+	alwaysOverride := BuildAppArgsWithOptions(config.DefaultDefaults(), config.AppEntry{Name: "Video", Package: "com.phoenix.read", StopOnClose: "always"}, LaunchOptions{})
+	if !slices.Contains(alwaysOverride, "--start-app=+com.phoenix.read") {
+		t.Fatalf("expected StopOnClose=always to emit +pkg cold start, got %v", alwaysOverride)
+	}
+	forcedCold := BuildAppArgsWithOptions(config.DefaultDefaults(), config.AppEntry{Name: "WeChat", Package: "com.tencent.mm", StopOnClose: "never"}, LaunchOptions{ForceColdStart: true})
+	if !slices.Contains(forcedCold, "--start-app=+com.tencent.mm") {
+		t.Fatalf("expected ForceColdStart to emit +pkg cold start, got %v", forcedCold)
+	}
+
+	// KeyboardMode=uhid and DisplayIMEPolicy=local|hide emit expected flags cleanly and honor ExtraArgs overrides.
+	dUHID := config.DefaultDefaults()
+	dUHID.KeyboardMode = "uhid"
+	dUHID.DisplayIMEPolicy = "local"
+	uhidApp := BuildAppArgsWithOptions(dUHID, config.AppEntry{Name: "WeChat", Package: "com.tencent.mm"}, LaunchOptions{Serial: "SER01"})
+	if !slices.Contains(uhidApp, "--keyboard=uhid") || !slices.Contains(uhidApp, "--display-ime-policy=local") {
+		t.Fatalf("expected --keyboard=uhid and --display-ime-policy=local on app args, got %v", uhidApp)
+	}
+
+	dHide := config.DefaultDefaults()
+	dHide.KeyboardMode = "sdk"
+	dHide.DisplayIMEPolicy = "hide"
+	hideApp := BuildAppArgsWithOptions(dHide, config.AppEntry{Name: "App", Package: "com.example.app"}, LaunchOptions{})
+	if slices.Contains(hideApp, "--keyboard=uhid") || !slices.Contains(hideApp, "--display-ime-policy=hide") {
+		t.Fatalf("expected sdk keyboard (no --keyboard=uhid) and --display-ime-policy=hide, got %v", hideApp)
+	}
+
+	overrideApp := BuildAppArgsWithOptions(dUHID, config.AppEntry{
+		Name:      "Game",
+		Package:   "com.example.game",
+		ExtraArgs: "-K --display-ime-policy=hide",
+	}, LaunchOptions{})
+	if slices.Contains(overrideApp, "--keyboard=uhid") || slices.Contains(overrideApp, "--display-ime-policy=local") {
+		t.Fatalf("expected ExtraArgs -K/--display-ime-policy to suppress duplicate global flags, got %v", overrideApp)
+	}
+
+	uhidMirror := BuildMirrorArgsWithOptions(dUHID, LaunchOptions{Serial: "SER01"})
+	if !slices.Contains(uhidMirror, "--keyboard=uhid") {
+		t.Fatalf("expected --keyboard=uhid on mirror args, got %v", uhidMirror)
+	}
+	for _, tok := range uhidMirror {
+		if strings.HasPrefix(tok, "--display-ime-policy") {
+			t.Fatalf("mirror args must never emit --display-ime-policy, got %v", uhidMirror)
+		}
+	}
 }
 
 func TestClampDisplayForFlexOnWindows(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		return
 	}
-	maxW, maxH, _, ok := TryGetSafeFlexBounds()
+	maxW, maxH, scale, ok := TryGetSafeFlexBounds()
 	if !ok {
 		t.Fatal("expected TryGetSafeFlexBounds to succeed on Windows")
 	}
-	if maxW < 320 || maxH < 320 {
-		t.Fatalf("unexpected work area bounds: %dx%d", maxW, maxH)
+	if maxW < 320 || maxH < 320 || scale <= 0 {
+		t.Fatalf("unexpected work area bounds: %dx%d scale=%.2f", maxW, maxH, scale)
+	}
+	_, topChrome, bottomChrome := queryStandardWindowChrome(int(96.0*scale+0.5), scale)
+	if topChrome < 16 || topChrome > int(80*scale) || bottomChrome <= 0 {
+		t.Fatalf("unexpected window chrome dimensions: top=%d bottom=%d scale=%.2f", topChrome, bottomChrome, scale)
 	}
 
 	clamped := ClampDisplayForFlex("9999x9999/160")
-	if clamped == "9999x9999/160" || !strings.HasSuffix(clamped, "/160") {
-		t.Fatalf("expected 9999x9999/160 to be clamped with /160 suffix, got %q", clamped)
+	if clamped == "9999x9999/160" {
+		t.Fatalf("expected 9999x9999/160 to be clamped, got %q", clamped)
+	}
+	spec, ok := ParseDisplaySpec(clamped)
+	if !ok || spec.Width <= 0 || spec.Height <= 0 || spec.Width > maxW || spec.Height > maxH {
+		t.Fatalf("expected clamped bounds <= %dx%d, got %q (%+v)", maxW, maxH, clamped, spec)
+	}
+	if spec.DPI != 160 {
+		t.Fatalf("expected ClampDisplayForFlex to preserve DPI=160, got %d (%q)", spec.DPI, clamped)
 	}
 }
 
@@ -405,6 +477,75 @@ func TestParseInstalledAppsOutput(t *testing.T) {
 	}
 }
 
+func TestAppCatalogCacheAndIconResolution(t *testing.T) {
+	p := paths.NewForRoot(t.TempDir())
+
+	if empty := LoadAppCatalogCache(p); len(empty.Apps) != 0 || empty.DeviceKey != "" {
+		t.Fatalf("expected empty initial cache, got %+v", empty)
+	}
+
+	kMDNS := DeviceCatalogKey(ConnectedDevice{
+		Serial:     "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp",
+		Model:      "V2507A",
+		IsWireless: true,
+	})
+	if kMDNS != "V2507A|mdns:10af9p0l2c0057c" {
+		t.Fatalf("unexpected mDNS device key: %q", kMDNS)
+	}
+	kIP := DeviceCatalogKey(ConnectedDevice{
+		Serial:     "192.168.15.234:42521",
+		Model:      "V2507A",
+		IsWireless: true,
+	})
+	if kIP != "V2507A|ip:192.168.15.234" {
+		t.Fatalf("unexpected wireless IP device key: %q", kIP)
+	}
+
+	wantCache := AppCatalogCache{
+		DeviceKey: kMDNS,
+		UpdatedAt: 1797250000,
+		Apps: []DeviceAppItem{
+			{Name: "Telegram", Package: "org.telegram.messenger", IsSystem: false},
+			{Name: "Settings", Package: "com.android.settings", IsSystem: true},
+		},
+	}
+	if err := SaveAppCatalogCache(p, wantCache); err != nil {
+		t.Fatalf("SaveAppCatalogCache failed: %v", err)
+	}
+	loaded := LoadAppCatalogCache(p)
+	if loaded.DeviceKey != wantCache.DeviceKey || loaded.UpdatedAt != wantCache.UpdatedAt || !slices.Equal(loaded.Apps, wantCache.Apps) {
+		t.Fatalf("loaded catalog mismatch: got %+v, want %+v", loaded, wantCache)
+	}
+
+	// Cached icon in data/cache/icons resolves via ResolveCachedIconPath / ResolveAnyIconPath,
+	// NOT ResolveIconPath (so launcher cards keep user-managed data/icons separate).
+	if err := os.MkdirAll(p.CacheIconsDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cachedIcon := filepath.Join(p.CacheIconsDir(), "org.telegram.messenger.png")
+	if err := os.WriteFile(cachedIcon, []byte{0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveIconPath(p, config.AppEntry{Package: "org.telegram.messenger"}); got != "" {
+		t.Fatalf("expected ResolveIconPath to ignore cache icons, got %q", got)
+	}
+	if got := ResolveCachedIconPath(p, "org.telegram.messenger"); got != cachedIcon {
+		t.Fatalf("expected ResolveCachedIconPath %q, got %q", cachedIcon, got)
+	}
+	if got := ResolveAnyIconPath(p, config.AppEntry{Package: "org.telegram.messenger"}); got != cachedIcon {
+		t.Fatalf("expected ResolveAnyIconPath %q, got %q", cachedIcon, got)
+	}
+
+	// CopyCachedIconToUserIcons promotes cached icon to data/icons/.
+	if !CopyCachedIconToUserIcons(p, "org.telegram.messenger") {
+		t.Fatal("expected CopyCachedIconToUserIcons to succeed")
+	}
+	promoted := filepath.Join(p.IconsDir(), "org.telegram.messenger.png")
+	if got := ResolveIconPath(p, config.AppEntry{Package: "org.telegram.messenger"}); got != promoted {
+		t.Fatalf("expected promoted icon %q, got %q", promoted, got)
+	}
+}
+
 func TestIsValidPackageName(t *testing.T) {
 	if !IsValidPackageName("com.tencent.mm") {
 		t.Fatal("expected valid package name")
@@ -434,5 +575,41 @@ func TestLiveScrcpyVersionIfPresent(t *testing.T) {
 	}
 	if res.ExitCode != 0 || !verOK {
 		t.Fatalf("scrcpy --version failed: active=%q exit=%d out=%q", active, res.ExitCode, res.Output)
+	}
+}
+
+func TestExtractOfflineWirelessSerials(t *testing.T) {
+	raw := "List of devices attached\n" +
+		"USB12345\toffline product:x model:Y\n" +
+		"192.168.15.234:42521\toffline\n" +
+		"adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp\toffline transport_id:4\n" +
+		"192.168.15.234:42521\toffline\n" +
+		"192.168.15.200:5555\tdevice product:PD2507 model:V2507A\n"
+	got := ExtractOfflineWirelessSerials(raw)
+	want := []string{"192.168.15.234:42521", "adb-10AF9P0L2C0057C-vKLRMG._adb-tls-connect._tcp"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ExtractOfflineWirelessSerials = %v, want %v", got, want)
+	}
+}
+
+func TestBuildMirrorNoAudioAndRelayArgs(t *testing.T) {
+	d := config.DefaultDefaults()
+	noAudioMirror := BuildMirrorArgsWithOptions(d, LaunchOptions{
+		Serial:       "SER001",
+		ForceNoAudio: true,
+	})
+	if !slices.Contains(noAudioMirror, "--no-audio") {
+		t.Fatalf("expected --no-audio on secondary mirror session, got %v", noAudioMirror)
+	}
+
+	relay := BuildAudioRelayArgs("SER001")
+	wantRelay := []string{"-s", "SER001", "--no-video", "--no-control", "--no-window"}
+	if !slices.Equal(relay, wantRelay) {
+		t.Fatalf("BuildAudioRelayArgs = %v, want %v", relay, wantRelay)
+	}
+
+	relayDefault := BuildAudioRelayArgs("")
+	if !slices.Equal(relayDefault, []string{"--no-video", "--no-control", "--no-window"}) {
+		t.Fatalf("BuildAudioRelayArgs(\"\") = %v", relayDefault)
 	}
 }
