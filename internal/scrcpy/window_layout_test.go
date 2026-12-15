@@ -104,9 +104,21 @@ func TestBuildWindowOptions(t *testing.T) {
 	d.TitleBarTheme = "follow"
 	d.Theme = "dark"
 
+	wantSpec, ok := ParseDisplaySpec(ClampDisplayForFlex(d.Display))
+	if !ok || wantSpec.Width <= 0 || wantSpec.Height <= 0 {
+		t.Fatalf("failed to resolve clamped display spec for %q", d.Display)
+	}
+
 	normal := BuildAppWindowOptions(d, config.AppEntry{Name: "App", Package: "com.example.app"})
-	if normal.TargetWidth != 900 || normal.TargetHeight != 900 || normal.TitleBarTheme != "follow" || normal.LauncherTheme != "dark" || normal.Fullscreen || normal.Borderless || normal.AppUserModelID != "ScrcpyApps.App.com.example.app" {
-		t.Fatalf("unexpected normal window options: %+v", normal)
+	if normal.TargetWidth != wantSpec.Width || normal.TargetHeight != wantSpec.Height || normal.TitleBarTheme != "follow" || normal.LauncherTheme != "dark" || normal.Fullscreen || normal.Borderless || normal.AppUserModelID != "ScrcpyApps.App.com.example.app" {
+		t.Fatalf("unexpected normal window options: %+v (want %dx%d)", normal, wantSpec.Width, wantSpec.Height)
+	}
+
+	noFlex := d
+	noFlex.FlexDisplay = false
+	exact := BuildAppWindowOptions(noFlex, config.AppEntry{Name: "App", Package: "com.example.app"})
+	if exact.TargetWidth != 900 || exact.TargetHeight != 900 {
+		t.Fatalf("expected un-clamped target dimensions when FlexDisplay=false: %+v", exact)
 	}
 
 	fs := BuildAppWindowOptions(d, config.AppEntry{Name: "FS", Package: "com.example.app", ExtraArgs: "-f"})
@@ -115,8 +127,8 @@ func TestBuildWindowOptions(t *testing.T) {
 	}
 
 	borderless := BuildAppWindowOptions(d, config.AppEntry{Name: "BL", Package: "com.example.app", ExtraArgs: "--window-borderless"})
-	if !borderless.Borderless || borderless.TargetWidth != 900 || borderless.TargetHeight != 900 {
-		t.Fatalf("expected borderless to preserve target dimensions: %+v", borderless)
+	if !borderless.Borderless || borderless.TargetWidth != wantSpec.Width || borderless.TargetHeight != wantSpec.Height {
+		t.Fatalf("expected borderless to preserve flex-clamped target dimensions: %+v (want %dx%d)", borderless, wantSpec.Width, wantSpec.Height)
 	}
 
 	manual := BuildAppWindowOptions(d, config.AppEntry{Name: "Manual", Package: "com.example.app", ExtraArgs: "--window-y=50 --window-height=700"})
