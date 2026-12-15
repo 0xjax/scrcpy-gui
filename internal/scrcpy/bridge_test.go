@@ -563,3 +563,114 @@ func TestParseDeviceLockStateOutput(t *testing.T) {
 		t.Fatalf("no flags output = (%v, %v), want (false, false)", locked, known)
 	}
 }
+
+func TestParseDeviceQuickStatePhysicalDisplayPower(t *testing.T) {
+	sfOffWithVirtualOn := `BT=1
+---DISP---
+Display 4627039422300187648
+    powerMode=Off
+Virtual Display 11529215050090342057
+    powerMode=On
+  mWakefulness=Awake
+`
+	st := ParseDeviceQuickStateOutput(sfOffWithVirtualOn)
+	if !st.PhysicalScreenKnown || !st.PhysicalScreenOff {
+		t.Fatalf("expected physical screen off despite virtual display on, got known=%v off=%v", st.PhysicalScreenKnown, st.PhysicalScreenOff)
+	}
+
+	sfOn := `---DISP---
+Display 4627039422300187648
+    powerMode=On
+  mWakefulness=Awake
+`
+	stOn := ParseDeviceQuickStateOutput(sfOn)
+	if !stOn.PhysicalScreenKnown || stOn.PhysicalScreenOff {
+		t.Fatalf("expected physical screen on, got known=%v off=%v", stOn.PhysicalScreenKnown, stOn.PhysicalScreenOff)
+	}
+
+	// Ignore virtual-only powerMode and fall back to mWakefulness when physical Display line is absent.
+	fallbackAsleep := `---DISP---
+Virtual Display 11529215050090342057
+    powerMode=On
+  mWakefulness=Asleep
+`
+	stFallback := ParseDeviceQuickStateOutput(fallbackAsleep)
+	if !stFallback.PhysicalScreenKnown || !stFallback.PhysicalScreenOff {
+		t.Fatalf("expected mWakefulness=Asleep fallback off, got known=%v off=%v", stFallback.PhysicalScreenKnown, stFallback.PhysicalScreenOff)
+	}
+
+	empty := ParseDeviceQuickStateOutput("---DISP---\n")
+	if empty.PhysicalScreenKnown || empty.PhysicalScreenOff {
+		t.Fatalf("expected unknown display power when ---DISP--- empty, got known=%v off=%v", empty.PhysicalScreenKnown, empty.PhysicalScreenOff)
+	}
+}
+
+func TestParseCmdDisplayPowerOutput(t *testing.T) {
+	cases := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"off", "OK:CMD_DISPLAY:off\n", true},
+		{"on", "OK:CMD_DISPLAY:on\n", true},
+		{"woke", "OK:CMD_DISPLAY:on:woke\r\n", true},
+		{"unsupported", "UNSUPPORTED:CMD_DISPLAY\n", false},
+		{"err_off", "ERR:CMD_DISPLAY:off\n", false},
+		{"empty", "", false},
+	}
+	for _, tc := range cases {
+		if got := ParseCmdDisplayPowerOutput(tc.out); got != tc.want {
+			t.Fatalf("%s: ParseCmdDisplayPowerOutput(%q) = %v, want %v", tc.name, tc.out, got, tc.want)
+		}
+	}
+}
+
+func TestParseRemoteSubmixStreamState(t *testing.T) {
+	activeDump := `
+- STREAM_VOICE_CALL:
+   Devices: earpiece(1)
+- STREAM_MUSIC:
+   Muted: false
+   Min: 0
+   Max: 150
+   streamVolume:80
+   Current: 2 (speaker): 20, 80 (bt_a2dp): 90, 8000 (remote_submix): 80, 40000 (hdmi_arc): 150
+   Devices: remote_submix(8000)
+- STREAM_ALARM:
+   Muted: false
+   Max: 15
+`
+	st := ParseRemoteSubmixStreamState(activeDump)
+	if !st.Active || st.Muted || st.Min != 0 || st.Max != 150 || !st.HasMax || st.Cur != 80 || !st.HasCur {
+		t.Fatalf("unexpected active remote_submix parse: %+v", st)
+	}
+
+	speakerDump := `
+- STREAM_MUSIC:
+   Muted: false
+   Min: 0
+   Max: 150
+   streamVolume:20
+   Current: 2 (speaker): 20, 8000 (remote_submix): 80
+   Devices: speaker(2)
+- STREAM_ALARM:
+   Devices: remote_submix(8000)
+`
+	stSpeaker := ParseRemoteSubmixStreamState(speakerDump)
+	if stSpeaker.Active {
+		t.Fatalf("expected Active=false when STREAM_MUSIC uses speaker and only STREAM_ALARM lists remote_submix, got %+v", stSpeaker)
+	}
+
+	fallbackDump := `
+- STREAM_MUSIC:
+   Muted: true
+   Min: 0
+   Max: 150
+   Current: 2 (speaker): 10, 8000 (remote_submix): 120, 40000 (hdmi_arc): 150
+   Devices: remote_submix(8000)
+`
+	stFallback := ParseRemoteSubmixStreamState(fallbackDump)
+	if !stFallback.Active || !stFallback.Muted || stFallback.Cur != 120 || !stFallback.HasCur || stFallback.Max != 150 {
+		t.Fatalf("unexpected fallback remote_submix parse: %+v", stFallback)
+	}
+}

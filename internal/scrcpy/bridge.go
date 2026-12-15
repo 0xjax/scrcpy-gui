@@ -38,9 +38,11 @@ type DeviceQuickState struct {
 	VolumeIndex       int
 	VolumeMin         int
 	VolumeMax         int
-	VolumeMuted       bool
-	StreamMutedFlag   bool
-	AudioRemoteSubmix bool
+	VolumeMuted         bool
+	StreamMutedFlag     bool
+	AudioRemoteSubmix   bool
+	PhysicalScreenKnown bool
+	PhysicalScreenOff   bool
 }
 
 // NotificationAction represents a quick action button declared by an Android notification.
@@ -95,7 +97,9 @@ const quickStateShellCmd = `echo BT=$(settings get global bluetooth_on 2>/dev/nu
 	`echo BI=$(settings get system screen_brightness 2>/dev/null); ` +
 	`echo ---BAT---; dumpsys battery; ` +
 	`echo ---VOL---; cmd media_session volume --stream 3 --get 2>/dev/null; ` +
-	`echo ---AUD---; dumpsys audio 2>/dev/null | sed -n '/- STREAM_MUSIC:/,/^$/p'`
+	`echo ---AUD---; dumpsys audio 2>/dev/null | sed -n '/- STREAM_MUSIC:/,/^$/p'; ` +
+	`echo ---DISP---; dumpsys SurfaceFlinger 2>/dev/null | grep -E '^(Virtual )?Display [0-9]+$|^[[:space:]]*powerMode=' | head -n 10; ` +
+	`dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='`
 
 // QueryDeviceQuickState fetches battery, DND, Bluetooth, power saver, rotation, brightness, and volume in one ADB call.
 func QueryDeviceQuickState(ctx context.Context, p *paths.Paths, serial string) (DeviceQuickState, error) {
@@ -141,6 +145,10 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 		audMax          int
 		hasAudVol       bool
 		audVol          int
+		dispKind        string
+		hasSFPower      bool
+		hasWakefulness  bool
+		wakefulnessOff  bool
 	)
 
 	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
@@ -158,6 +166,9 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 			continue
 		case "---AUD---":
 			section = "aud"
+			continue
+		case "---DISP---":
+			section = "disp"
 			continue
 		}
 
@@ -274,7 +285,44 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 			case "Devices":
 				audRemoteSubmix = strings.Contains(strings.ToLower(val), "remote_submix")
 			}
+
+		case "disp":
+			if strings.HasPrefix(line, "Virtual Display ") {
+				dispKind = "virtual"
+				continue
+			}
+			if strings.HasPrefix(line, "Display ") {
+				dispKind = "physical"
+				continue
+			}
+			if val, ok := strings.CutPrefix(line, "powerMode="); ok {
+				if dispKind == "physical" && !hasSFPower {
+					hasSFPower = true
+					st.PhysicalScreenKnown = true
+					m := strings.ToLower(strings.TrimSpace(val))
+					st.PhysicalScreenOff = !(m == "on" || m == "normal" || m == "2")
+				}
+				continue
+			}
+			if idx := strings.Index(line, "mWakefulness="); idx >= 0 {
+				fields := strings.Fields(line[idx+len("mWakefulness="):])
+				if len(fields) > 0 {
+					w := strings.ToLower(fields[0])
+					if w == "asleep" || w == "dozing" {
+						hasWakefulness = true
+						wakefulnessOff = true
+					} else if w == "awake" {
+						hasWakefulness = true
+						wakefulnessOff = false
+					}
+				}
+			}
 		}
+	}
+
+	if !hasSFPower && hasWakefulness {
+		st.PhysicalScreenKnown = true
+		st.PhysicalScreenOff = wakefulnessOff
 	}
 
 	if !st.HasFloatBright && hasIntBri {
@@ -620,6 +668,230 @@ func setMediaVolumeTarget(
 	return final, nil
 }
 
+// RemoteSubmixStreamState captures the parsed STREAM_MUSIC status for scrcpy remote_submix detection.
+type RemoteSubmixStreamState struct {
+	Active bool
+	Muted  bool
+	Min    int
+	Max    int
+	Cur    int
+	HasMax bool
+	HasCur bool
+}
+
+// RemoteSubmixBoostResult reports whether scrcpy's remote_submix output was active and boosted to 100%.
+type RemoteSubmixBoostResult struct {
+	Active  bool
+	Applied bool
+	Cur     int
+	Max     int
+}
+
+const (
+	remoteSubmixDumpMusicCmd = `dumpsys audio 2>/dev/null | { s=0; while read -r l; do case "$l" in "- STREAM_MUSIC:"*) s=1; printf '%s\n' "$l" ;; "- STREAM_"*) [ "$s" = 1 ] && break ;; *) [ "$s" = 1 ] && printf '%s\n' "$l" ;; esac; done; }`
+	remoteSubmixGuardPrefix  = `if dumpsys audio 2>/dev/null | { s=0; while read -r l; do case "$l" in "- STREAM_MUSIC:"*) s=1 ;; "- STREAM_"*) [ "$s" = 1 ] && exit 1 ;; *"Devices:"*remote_submix*) [ "$s" = 1 ] && exit 0 ;; esac; done; exit 1; }; then `
+	remoteSubmixGuardSuffix  = `; cmd media_session volume --stream 3 --get 2>/dev/null; echo SUBMIX_GUARD=OK; else echo SUBMIX_GUARD=SKIP; fi`
+)
+
+func parseRemoteSubmixCurrentValue(val string) (int, bool) {
+	lower := strings.ToLower(val)
+	idx := strings.Index(lower, "(remote_submix)")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := val[idx+len("(remote_submix)"):]
+	_, afterColon, ok := strings.Cut(rest, ":")
+	if !ok {
+		return 0, false
+	}
+	fields := strings.Fields(afterColon)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	token := strings.TrimRight(fields[0], ",;")
+	n, err := strconv.Atoi(token)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// ParseRemoteSubmixStreamState scans `dumpsys audio` output inside `- STREAM_MUSIC:` for remote_submix status.
+func ParseRemoteSubmixStreamState(output string) RemoteSubmixStreamState {
+	var (
+		st             RemoteSubmixStreamState
+		inStreamMusic  bool
+		fallbackCur    int
+		hasFallbackCur bool
+	)
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "- STREAM_") {
+			if strings.HasPrefix(line, "- STREAM_MUSIC:") {
+				inStreamMusic = true
+				continue
+			}
+			if inStreamMusic {
+				break
+			}
+			continue
+		}
+		if !inStreamMusic {
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		switch key {
+		case "Muted":
+			st.Muted = strings.EqualFold(val, "true")
+		case "Min":
+			if n, ok := parseLeadingInt(val); ok {
+				st.Min = n
+			}
+		case "Max":
+			if n, ok := parseLeadingInt(val); ok {
+				st.Max = n
+				st.HasMax = true
+			}
+		case "streamVolume":
+			if n, ok := parseLeadingInt(val); ok {
+				st.Cur = n
+				st.HasCur = true
+			}
+		case "Current":
+			if n, ok := parseRemoteSubmixCurrentValue(val); ok {
+				fallbackCur = n
+				hasFallbackCur = true
+			}
+		case "Devices":
+			st.Active = strings.Contains(strings.ToLower(val), "remote_submix")
+		}
+	}
+	if !st.HasCur && hasFallbackCur {
+		st.Cur = fallbackCur
+		st.HasCur = true
+	}
+	return st
+}
+
+func runGuardedRemoteSubmixAction(ctx context.Context, p *paths.Paths, serial, action string, timeout time.Duration) (curIdx, gotMin, gotMax int, guardOK, volOK bool, err error) {
+	shellCmd := remoteSubmixGuardPrefix + action + remoteSubmixGuardSuffix
+	res, err := runADBCommand(ctx, p, timeout, adbArgs(serial, "shell", shellCmd)...)
+	if err != nil {
+		return 0, 0, 0, false, false, err
+	}
+	lines := strings.FieldsFunc(res.Output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, raw := range lines {
+		if strings.TrimSpace(raw) == "SUBMIX_GUARD=OK" {
+			guardOK = true
+			break
+		}
+	}
+	if !guardOK {
+		return 0, 0, 0, false, false, nil
+	}
+	curIdx, gotMin, gotMax, volOK = ParseMediaSessionVolumeOutput(res.Output)
+	return curIdx, gotMin, gotMax, true, volOK, nil
+}
+
+// EnsureRemoteSubmixFullVolume sets Android's STREAM_MUSIC remote_submix channel to 100% (Max)
+// only when remote_submix is currently active, never touching speaker or other output devices.
+func EnsureRemoteSubmixFullVolume(ctx context.Context, p *paths.Paths, serial string) (RemoteSubmixBoostResult, error) {
+	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", remoteSubmixDumpMusicCmd)...)
+	if err != nil {
+		return RemoteSubmixBoostResult{}, err
+	}
+	st := ParseRemoteSubmixStreamState(res.Output)
+	if !st.Active {
+		return RemoteSubmixBoostResult{Active: false}, nil
+	}
+
+	minV, maxV := st.Min, st.Max
+	if !st.HasMax || maxV <= minV {
+		minV, maxV = 0, 15
+	}
+	if !st.Muted && st.HasCur && st.Cur >= maxV {
+		return RemoteSubmixBoostResult{
+			Active:  true,
+			Applied: true,
+			Cur:     st.Cur,
+			Max:     maxV,
+		}, nil
+	}
+
+	setAction := fmt.Sprintf("cmd media_session volume --stream 3 --set %d >/dev/null 2>&1", maxV)
+	curIdx, gotMin, gotMax, guardOK, volOK, err := runGuardedRemoteSubmixAction(ctx, p, serial, setAction, 4*time.Second)
+	if err != nil {
+		return RemoteSubmixBoostResult{}, err
+	}
+	if !guardOK {
+		return RemoteSubmixBoostResult{Active: false}, nil
+	}
+	if !volOK || gotMax <= gotMin {
+		return RemoteSubmixBoostResult{Active: true, Applied: false, Cur: st.Cur, Max: maxV}, nil
+	}
+
+	if gotMax != maxV {
+		retryAction := fmt.Sprintf("cmd media_session volume --stream 3 --set %d >/dev/null 2>&1", gotMax)
+		c2, min2, max2, g2, v2, err2 := runGuardedRemoteSubmixAction(ctx, p, serial, retryAction, 4*time.Second)
+		if err2 != nil {
+			return RemoteSubmixBoostResult{}, err2
+		}
+		if !g2 {
+			return RemoteSubmixBoostResult{Active: false}, nil
+		}
+		if v2 && max2 > min2 {
+			curIdx, gotMin, gotMax = c2, min2, max2
+		}
+	}
+
+	tol := (VolumeStepUnit(gotMin, gotMax) - 1) / 2
+	if curIdx >= gotMax-tol {
+		return RemoteSubmixBoostResult{
+			Active:  true,
+			Applied: true,
+			Cur:     curIdx,
+			Max:     gotMax,
+		}, nil
+	}
+
+	plan := ComputeVolumeKeySteps(curIdx, gotMax, gotMin, gotMax)
+	if plan.Count > 0 && plan.KeyCode == "24" {
+		keyAction := "input keyevent" + strings.Repeat(" "+plan.KeyCode, plan.Count) + " >/dev/null 2>&1"
+		afterIdx, afterMin, afterMax, g3, v3, err3 := runGuardedRemoteSubmixAction(ctx, p, serial, keyAction, 5*time.Second)
+		if err3 != nil {
+			return RemoteSubmixBoostResult{}, err3
+		}
+		if !g3 {
+			return RemoteSubmixBoostResult{Active: false}, nil
+		}
+		if v3 && afterMax > afterMin {
+			afterTol := (VolumeStepUnit(afterMin, afterMax) - 1) / 2
+			return RemoteSubmixBoostResult{
+				Active:  true,
+				Applied: afterIdx >= afterMax-afterTol,
+				Cur:     afterIdx,
+				Max:     afterMax,
+			}, nil
+		}
+	}
+
+	return RemoteSubmixBoostResult{
+		Active:  true,
+		Applied: false,
+		Cur:     curIdx,
+		Max:     gotMax,
+	}, nil
+}
+
 // SetBluetoothEnabled turns Android Bluetooth on or off via `cmd bluetooth_manager`.
 func SetBluetoothEnabled(ctx context.Context, p *paths.Paths, serial string, enabled bool) error {
 	sub := "disable"
@@ -675,6 +947,58 @@ func SetBrightnessPct(ctx context.Context, p *paths.Paths, serial string, pct in
 		)
 	}
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "调节屏幕亮度失败。", cmd)
+}
+
+// ParseCmdDisplayPowerOutput reports whether `cmd display power-off/power-reset` completed cleanly.
+func ParseCmdDisplayPowerOutput(output string) bool {
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		if strings.HasPrefix(strings.TrimSpace(rawLine), "OK:CMD_DISPLAY:") {
+			return true
+		}
+	}
+	return false
+}
+
+// SetPhysicalDisplayPower turns the phone's physical screen panel off (`screenOff=true`) or on (`screenOff=false`)
+// via `cmd display power-off/power-reset` on Android 15+ (and SurfaceControl/DisplayControl fallback on older OSes)
+// without locking the device, waking via KEYCODE_WAKEUP if asleep when turning on.
+func SetPhysicalDisplayPower(ctx context.Context, p *paths.Paths, serial string, screenOff bool) error {
+	var shellCmd string
+	modeArg := "on"
+	if screenOff {
+		modeArg = "off"
+		shellCmd = `if cmd display help 2>&1 | grep -q 'power-off'; then cmd display power-off 0 >/dev/null 2>&1 && echo OK:CMD_DISPLAY:off || echo ERR:CMD_DISPLAY:off; else echo UNSUPPORTED:CMD_DISPLAY; fi`
+	} else {
+		shellCmd = `if cmd display help 2>&1 | grep -q 'power-reset'; then w=$(dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='); case "$w" in *Asleep*|*Dozing*) cmd display power-reset 0 >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1 && echo OK:CMD_DISPLAY:on:woke || echo ERR:CMD_DISPLAY:wake ;; *) cmd display power-off 0 >/dev/null 2>&1; sleep 0.15; cmd display power-reset 0 >/dev/null 2>&1 && echo OK:CMD_DISPLAY:on || echo ERR:CMD_DISPLAY:on ;; esac; else echo UNSUPPORTED:CMD_DISPLAY; fi`
+	}
+	if cmdRes, cmdErr := runADBCommand(ctx, p, 6*time.Second, adbArgs(serial, "shell", shellCmd)...); cmdErr == nil && ParseCmdDisplayPowerOutput(cmdRes.Output) {
+		return nil
+	}
+
+	res, err := runIconHelperDex(ctx, p, serial, 8*time.Second, "--display-power", modeArg)
+	if err != nil {
+		return err
+	}
+	for _, rawLine := range strings.FieldsFunc(res.Output, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		line := strings.TrimSpace(rawLine)
+		switch {
+		case line == "OK:DISPLAY_POWER:on:asleep":
+			return runADBShellAction(ctx, p, serial, 4*time.Second, "唤醒手机屏幕失败。", "input", "keyevent", "224")
+		case strings.HasPrefix(line, "OK:DISPLAY_POWER:"):
+			return nil
+		case strings.HasPrefix(line, "ERR:DISPLAY_POWER:"):
+			detail := strings.TrimSpace(strings.TrimPrefix(line, "ERR:DISPLAY_POWER:"))
+			if detail == "" {
+				return errors.New("切换手机息屏失败。")
+			}
+			return errors.New("切换手机息屏失败：" + detail)
+		}
+	}
+	if msg := strings.TrimSpace(res.Output); msg != "" && res.ExitCode != 0 {
+		return errors.New(msg)
+	}
+	return errors.New("切换手机息屏失败。")
 }
 
 // QueryNotifications reads active Android notifications via `dumpsys notification --noredact` (with fallback).

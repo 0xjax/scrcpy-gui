@@ -93,6 +93,7 @@ var (
 	procSendInput                = user32.NewProc("SendInput")
 	procMapVirtualKeyW           = user32.NewProc("MapVirtualKeyW")
 	procAllowSetForegroundWindow = user32.NewProc("AllowSetForegroundWindow")
+	procAttachThreadInput        = user32.NewProc("AttachThreadInput")
 
 	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC           = gdi32.NewProc("DeleteDC")
@@ -404,6 +405,34 @@ func FocusWindow(hwnd uintptr, pid int) bool {
 	}
 	_, _, _ = procBringWindowToTop.Call(target)
 	_, _, _ = procSetForegroundWindow.Call(target)
+	return true
+}
+
+// RefocusWindow brings hwnd back to the foreground using AttachThreadInput when another window holds focus.
+func RefocusWindow(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	if r, _, _ := procIsWindow.Call(hwnd); r == 0 {
+		return false
+	}
+	fg := ForegroundWindow()
+	if fg != 0 && fg != hwnd &&
+		procGetWindowThreadProcessId.Find() == nil &&
+		procGetCurrentThreadId.Find() == nil &&
+		procAttachThreadInput.Find() == nil {
+		fgTid, _, _ := procGetWindowThreadProcessId.Call(fg, 0)
+		curTid, _, _ := procGetCurrentThreadId.Call()
+		if fgTid != 0 && curTid != 0 && fgTid != curTid {
+			_, _, _ = procAttachThreadInput.Call(curTid, fgTid, 1)
+			_, _, _ = procBringWindowToTop.Call(hwnd)
+			_, _, _ = procSetForegroundWindow.Call(hwnd)
+			_, _, _ = procAttachThreadInput.Call(curTid, fgTid, 0)
+			return true
+		}
+	}
+	_, _, _ = procBringWindowToTop.Call(hwnd)
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	return true
 }
 

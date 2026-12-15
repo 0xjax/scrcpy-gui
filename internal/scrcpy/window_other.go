@@ -12,6 +12,11 @@ func FocusWindow(hwnd uintptr, pid int) bool {
 	return false
 }
 
+// RefocusWindow brings an existing window back to the foreground (Windows-only).
+func RefocusWindow(hwnd uintptr) bool {
+	return false
+}
+
 // FocusAndPasteToWindow activates a live scrcpy window and sends MOD+V paste (Windows-only).
 func FocusAndPasteToWindow(hwnd uintptr, pid int) bool {
 	return false

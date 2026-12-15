@@ -1,6 +1,7 @@
 import android.app.ActivityOptions;
 import android.app.Application;
 import android.app.Instrumentation;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.PendingIntent;
 import android.app.RemoteInput;
@@ -25,6 +26,7 @@ import android.os.Parcel;
 import android.os.PowerManager;
 import android.os.RemoteException;
 import android.service.notification.StatusBarNotification;
+import android.system.Os;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 
@@ -43,6 +45,10 @@ public final class IconHelper {
     private static final int ICON_SIZE = 192;
     private static final int SHELL_UID = 2000;
     private static final int WAKE_LOCK_SCREEN_BRIGHT = 0x0000000a;
+    private static final int DISPLAY_POWER_MODE_OFF = 0;
+    private static final int DISPLAY_POWER_MODE_NORMAL = 2;
+    private static final int KEEP_UNLOCKED_DEFAULT_SECONDS = 10800;
+    private static final int KEEP_UNLOCKED_MAX_SECONDS = 10800;
     private static final String SHELL_PKG = "com.android.shell";
     private static final String LISTENER_INTERFACE = "android.service.notification.INotificationListener";
 
@@ -73,6 +79,11 @@ public final class IconHelper {
             }
             if ("--keep-unlocked".equals(cmd)) {
                 runKeepUnlocked(ctx, Arrays.copyOfRange(args, 1, args.length));
+                System.exit(0);
+                return;
+            }
+            if ("--display-power".equals(cmd)) {
+                runDisplayPower(ctx, Arrays.copyOfRange(args, 1, args.length));
                 System.exit(0);
                 return;
             }
@@ -584,8 +595,165 @@ public final class IconHelper {
         }
     }
 
+    private static void runDisplayPower(Context ctx, String[] args) {
+        if (args == null || args.length == 0 || args[0] == null) {
+            System.out.println("ERR:DISPLAY_POWER:invalid mode");
+            System.out.flush();
+            return;
+        }
+        String modeStr = args[0].trim().toLowerCase();
+        int mode;
+        if ("off".equals(modeStr)) {
+            mode = DISPLAY_POWER_MODE_OFF;
+        } else if ("on".equals(modeStr)) {
+            mode = DISPLAY_POWER_MODE_NORMAL;
+        } else {
+            System.out.println("ERR:DISPLAY_POWER:invalid mode");
+            System.out.flush();
+            return;
+        }
+
+        try {
+            Class<?> scClass = Class.forName("android.view.SurfaceControl");
+            Method setPower = scClass.getMethod("setDisplayPowerMode", IBinder.class, int.class);
+            List<IBinder> tokens = getPhysicalDisplayTokens(scClass);
+            if (tokens.isEmpty()) {
+                System.out.println("ERR:DISPLAY_POWER:no physical display token");
+                System.out.flush();
+                return;
+            }
+            int applied = 0;
+            String lastErr = "";
+            for (IBinder token : tokens) {
+                if (token == null) {
+                    continue;
+                }
+                try {
+                    setPower.invoke(null, token, Integer.valueOf(mode));
+                    applied++;
+                } catch (Throwable t) {
+                    lastErr = errText(t);
+                }
+            }
+            if (applied == 0) {
+                System.out.println("ERR:DISPLAY_POWER:" + (lastErr.isEmpty() ? "setDisplayPowerMode failed" : lastErr));
+                System.out.flush();
+                return;
+            }
+            if (mode == DISPLAY_POWER_MODE_NORMAL && ctx != null) {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isInteractive()) {
+                    System.out.println("OK:DISPLAY_POWER:on:asleep");
+                    System.out.flush();
+                    return;
+                }
+            }
+            System.out.println("OK:DISPLAY_POWER:" + modeStr + ":" + applied);
+            System.out.flush();
+        } catch (Throwable t) {
+            System.out.println("ERR:DISPLAY_POWER:" + errText(t));
+            System.out.flush();
+        }
+    }
+
+    private static List<IBinder> getPhysicalDisplayTokens(Class<?> scClass) {
+        List<IBinder> tokens = new ArrayList<IBinder>();
+
+        // Android 10-13: SurfaceControl.getPhysicalDisplayIds() + getPhysicalDisplayToken(long)
+        collectPhysicalTokensFromClass(scClass, tokens);
+        if (!tokens.isEmpty()) {
+            return tokens;
+        }
+
+        // Android 14+ (API 34+): com.android.server.display.DisplayControl from SYSTEMSERVERCLASSPATH
+        try {
+            Class<?> clfClass = Class.forName("com.android.internal.os.ClassLoaderFactory");
+            Method createClassLoader = clfClass.getDeclaredMethod(
+                    "createClassLoader",
+                    String.class,
+                    String.class,
+                    String.class,
+                    ClassLoader.class,
+                    int.class,
+                    boolean.class,
+                    String.class
+            );
+            String classpath = Os.getenv("SYSTEMSERVERCLASSPATH");
+            if (classpath == null || classpath.isEmpty()) {
+                classpath = "/system/framework/services.jar";
+            }
+            ClassLoader serverLoader = (ClassLoader) createClassLoader.invoke(
+                    null,
+                    classpath,
+                    null,
+                    null,
+                    ClassLoader.getSystemClassLoader(),
+                    Integer.valueOf(0),
+                    Boolean.TRUE,
+                    null
+            );
+            Class<?> dcClass = serverLoader.loadClass("com.android.server.display.DisplayControl");
+            Method loadLibrary0 = Runtime.class.getDeclaredMethod("loadLibrary0", Class.class, String.class);
+            loadLibrary0.setAccessible(true);
+            loadLibrary0.invoke(Runtime.getRuntime(), dcClass, "android_servers");
+            collectPhysicalTokensFromClass(dcClass, tokens);
+            if (!tokens.isEmpty()) {
+                return tokens;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // Legacy fallback: SurfaceControl.getInternalDisplayToken() -> getBuiltInDisplay(0)
+        try {
+            Method getInternal = scClass.getMethod("getInternalDisplayToken");
+            Object token = getInternal.invoke(null);
+            if (token instanceof IBinder) {
+                tokens.add((IBinder) token);
+                return tokens;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method getBuiltIn = scClass.getMethod("getBuiltInDisplay", int.class);
+            Object token = getBuiltIn.invoke(null, Integer.valueOf(0));
+            if (token instanceof IBinder) {
+                tokens.add((IBinder) token);
+            }
+        } catch (Throwable ignored) {
+        }
+        return tokens;
+    }
+
+    private static void collectPhysicalTokensFromClass(Class<?> cls, List<IBinder> out) {
+        if (cls == null) {
+            return;
+        }
+        try {
+            Method getIds = cls.getMethod("getPhysicalDisplayIds");
+            Method getToken = cls.getMethod("getPhysicalDisplayToken", long.class);
+            Object idsObj = getIds.invoke(null);
+            if (idsObj instanceof long[]) {
+                long[] ids = (long[]) idsObj;
+                for (long id : ids) {
+                    Object tokObj = getToken.invoke(null, Long.valueOf(id));
+                    if (tokObj instanceof IBinder) {
+                        out.add((IBinder) tokObj);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isDeviceLockedOrAsleep(PowerManager pm, KeyguardManager km) {
+        if (pm != null && !pm.isInteractive()) {
+            return true;
+        }
+        return km != null && (km.isDeviceLocked() || km.isKeyguardLocked());
+    }
+
     private static void runKeepUnlocked(Context ctx, String[] args) {
-        int seconds = 1800;
+        int seconds = KEEP_UNLOCKED_DEFAULT_SECONDS;
         if (args != null && args.length > 0 && args[0] != null) {
             try {
                 seconds = Integer.parseInt(args[0].trim());
@@ -594,8 +762,8 @@ public final class IconHelper {
         }
         if (seconds < 60) {
             seconds = 60;
-        } else if (seconds > 7200) {
-            seconds = 7200;
+        } else if (seconds > KEEP_UNLOCKED_MAX_SECONDS) {
+            seconds = KEEP_UNLOCKED_MAX_SECONDS;
         }
 
         PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
@@ -604,6 +772,8 @@ public final class IconHelper {
             System.out.flush();
             return;
         }
+        KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+        boolean seenUnlocked = !isDeviceLockedOrAsleep(pm, km);
 
         PowerManager.WakeLock wl = pm.newWakeLock(WAKE_LOCK_SCREEN_BRIGHT, "ScrcpyApps:KeepUnlocked");
         wl.setReferenceCounted(false);
@@ -629,8 +799,23 @@ public final class IconHelper {
         stdinWatcher.setDaemon(true);
         stdinWatcher.start();
 
+        boolean lockedRelease = false;
+        long deadlineMs = System.currentTimeMillis() + holdMs;
         try {
-            Thread.sleep(holdMs);
+            while (true) {
+                long remainingMs = deadlineMs - System.currentTimeMillis();
+                if (remainingMs <= 0L) {
+                    break;
+                }
+                Thread.sleep(Math.min(1000L, remainingMs));
+                boolean lockedNow = isDeviceLockedOrAsleep(pm, km);
+                if (!lockedNow) {
+                    seenUnlocked = true;
+                } else if (seenUnlocked) {
+                    lockedRelease = true;
+                    break;
+                }
+            }
         } catch (InterruptedException ignored) {
         } finally {
             try {
@@ -639,7 +824,7 @@ public final class IconHelper {
                 }
             } catch (Throwable ignored) {
             }
-            System.out.println("OK:RELEASED");
+            System.out.println(lockedRelease ? "OK:LOCKED_RELEASED" : "OK:RELEASED");
             System.out.flush();
         }
     }
