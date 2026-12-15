@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -10,9 +11,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/0xjax/scrcpy-gui/internal/config"
@@ -689,7 +692,7 @@ func TestTitleBarVibrancyAndThemeCycle(t *testing.T) {
 }
 
 func TestSearchFilterAndScreenOffToolbarToggle(t *testing.T) {
-	a, p := newTestApp(t)
+	a, _ := newTestApp(t)
 	tt := ui.NewTester(a.View, 760, 560)
 	t.Cleanup(tt.Close)
 
@@ -726,25 +729,86 @@ func TestSearchFilterAndScreenOffToolbarToggle(t *testing.T) {
 		t.Fatalf("expected Escape to clear search filter, texts=%q", tt.Texts())
 	}
 
-	// 1-click toolbar screen-off toggle persists to config
-	if err := tt.Click("息屏启动"); err != nil {
+	// Disconnected device disables immediate physical screen-off toggle
+	_ = tt.Click("手机息屏")
+	if a.physicalScreenOff.Peek() {
+		t.Fatal("expected physicalScreenOff to remain false when disconnected")
+	}
+
+	// Connect mock device and test physical screen-off/on toggle + error rollback
+	var (
+		powerMu    sync.Mutex
+		powerCalls []bool
+		powerErr   error
+	)
+	a.setPhysicalDisplayPowerHook = func(_ context.Context, serial string, screenOff bool) error {
+		powerMu.Lock()
+		powerCalls = append(powerCalls, screenOff)
+		err := powerErr
+		powerMu.Unlock()
+		return err
+	}
+	a.mu.Lock()
+	a.lastDevice = scrcpy.DeviceStatus{
+		State:          scrcpy.StateConnected,
+		SelectedSerial: "MOCK-SERIAL",
+		Devices: []scrcpy.ConnectedDevice{
+			{Serial: "MOCK-SERIAL", State: "device", Model: "V2507A", Label: "V2507A · 无线"},
+		},
+	}
+	a.selectedSerial = "MOCK-SERIAL"
+	a.mu.Unlock()
+	a.device.Set(a.lastDevice)
+	tt.Frame()
+
+	waitPowerIdle := func() {
+		t.Helper()
+		deadline := time.Now().Add(800 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			tt.Frame()
+			if !a.physicalScreenPending.Peek() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for physicalScreenPending=false")
+	}
+
+	if err := tt.Click("手机息屏"); err != nil {
 		t.Fatal(err)
 	}
-	if !a.turnScreenOff.Peek() {
-		t.Fatal("expected turnScreenOff enabled after toolbar toggle")
+	waitPowerIdle()
+	if !a.physicalScreenOff.Peek() {
+		t.Fatal("expected physicalScreenOff enabled after toolbar click")
 	}
-	loaded, err := config.Load(p)
-	if err != nil {
+
+	if err := tt.Click("手机息屏"); err != nil {
 		t.Fatal(err)
 	}
-	if !loaded.Defaults.TurnScreenOff {
-		t.Fatal("expected TurnScreenOff persisted true")
+	waitPowerIdle()
+	if a.physicalScreenOff.Peek() {
+		t.Fatal("expected physicalScreenOff disabled after second toolbar click")
 	}
-	if err := tt.Click("息屏启动"); err != nil {
+
+	powerMu.Lock()
+	powerErr = errors.New("display panel unavailable")
+	powerMu.Unlock()
+	if err := tt.Click("手机息屏"); err != nil {
 		t.Fatal(err)
 	}
-	if a.turnScreenOff.Peek() {
-		t.Fatal("expected turnScreenOff disabled after second toolbar toggle")
+	waitPowerIdle()
+	if a.physicalScreenOff.Peek() {
+		t.Fatal("expected physicalScreenOff rolled back to false on hook error")
+	}
+	if a.footerKind.Peek() != "error" {
+		t.Fatalf("expected error footer after hook failure, got %q (%q)", a.footerKind.Peek(), a.footerTip.Peek())
+	}
+
+	powerMu.Lock()
+	gotCalls := slices.Clone(powerCalls)
+	powerMu.Unlock()
+	if !slices.Equal(gotCalls, []bool{true, false, true}) {
+		t.Fatalf("unexpected physical display power calls = %v, want [true false true]", gotCalls)
 	}
 
 	assertNoViewBugs(t, tt)
@@ -1179,7 +1243,7 @@ func TestVisualSnapshots(t *testing.T) {
 		a := newSnapshotApp(t)
 		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: true})
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
-		_ = tt.Click("息屏启动")
+		_ = tt.Click("手机息屏")
 		saveSnapshot(t, tt, dir, "02-main-dark.png")
 		tt.Close()
 	}
@@ -3385,18 +3449,38 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	a.mu.Unlock()
 	a.device.Set(a.lastDevice)
 
+	var (
+		powerMu    sync.Mutex
+		powerCalls []bool
+	)
+	a.setPhysicalDisplayPowerHook = func(_ context.Context, _ string, screenOff bool) error {
+		powerMu.Lock()
+		powerCalls = append(powerCalls, screenOff)
+		powerMu.Unlock()
+		return nil
+	}
+
 	type keepCall struct {
 		serial string
 		dur    time.Duration
 	}
 	startedCh := make(chan keepCall, 8)
 	canceledCh := make(chan struct{}, 8)
-	a.keepUnlockedHook = func(ctx context.Context, serial string, dur time.Duration, onAcquired func()) error {
+	var lockTriggerMu sync.Mutex
+	var triggerLockCh chan struct{}
+	a.keepUnlockedHook = func(ctx context.Context, serial string, dur time.Duration, onAcquired func()) (bool, error) {
 		onAcquired()
 		startedCh <- keepCall{serial: serial, dur: dur}
-		<-ctx.Done()
-		canceledCh <- struct{}{}
-		return nil
+		lockTriggerMu.Lock()
+		ch := triggerLockCh
+		lockTriggerMu.Unlock()
+		select {
+		case <-ctx.Done():
+			canceledCh <- struct{}{}
+			return false, nil
+		case <-ch:
+			return true, nil
+		}
 	}
 
 	waitKeepActive := func(tt *ui.Tester, want bool) {
@@ -3412,7 +3496,20 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 		t.Fatalf("timed out waiting for keepUnlockedActive=%v (got %v)", want, a.keepUnlockedActive.Peek())
 	}
 
-	tt := ui.NewTester(a.View, 760, 560)
+	waitPowerIdle := func(tt *ui.Tester) {
+		t.Helper()
+		deadline := time.Now().Add(800 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			tt.Frame()
+			if !a.physicalScreenPending.Peek() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for physicalScreenPending=false")
+	}
+
+	tt := ui.NewTester(a.View, 900, 680)
 	mainClosed := false
 	t.Cleanup(func() {
 		if !mainClosed {
@@ -3420,15 +3517,18 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 		}
 	})
 
-	// 1. Settings Tab 2: select "30分钟", save, verify persistence
+	// 1. Settings Tab 2 no longer shows keep-unlocked duration presets, while TurnScreenOff (-S) persists
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("息屏与保活"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 220)
-	if err := tt.Click("30分钟"); err != nil {
+	tt.Scroll(ui.Point{X: 450, Y: 360}, 0, 220)
+	if tt.HasText("15分钟") || tt.HasText("30分钟") || tt.HasText("60分钟") {
+		t.Fatalf("expected legacy keep-unlocked duration presets removed from settings, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("启动时熄灭手机屏幕 (-S / --turn-screen-off)"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("保存"); err != nil {
@@ -3438,56 +3538,125 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Load failed: %v", err)
 	}
-	if loaded.Defaults.KeepUnlockedMinutes != 30 {
-		t.Fatalf("saved KeepUnlockedMinutes = %d, want 30", loaded.Defaults.KeepUnlockedMinutes)
+	if !loaded.Defaults.TurnScreenOff {
+		t.Fatal("expected TurnScreenOff persisted true")
 	}
 
-	// 2. Auto-activation on LaunchApp & auto-stop on CloseAllSessions
-	a.LaunchApp(0, false)
+	// 2. Toolbar one-shot Keep-Unlocked (3h = 180m) stays active after CloseAllSessions, cancels on manual click, and auto-invalidates on lock
+	if err := tt.Click("防锁屏"); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case call := <-startedCh:
-		if call.dur != 30*time.Minute || call.serial != "MOCK-SERIAL" {
-			t.Fatalf("unexpected auto-start call: %+v", call)
+		if call.dur != 180*time.Minute || call.serial != "MOCK-SERIAL" {
+			t.Fatalf("unexpected toolbar keep-unlocked call: %+v", call)
 		}
 	case <-time.After(800 * time.Millisecond):
-		t.Fatal("expected keepUnlockedHook to auto-start on session launch")
+		t.Fatal("expected keepUnlockedHook started from toolbar")
 	}
 	waitKeepActive(tt, true)
+	if !tt.HasText("防锁 3h") {
+		t.Fatalf("expected toolbar badge 防锁 3h, texts=%q", tt.Texts())
+	}
 
+	a.LaunchApp(0, false)
+	tt.Frame()
 	a.CloseAllSessions(false)
+	tt.Frame()
+	select {
+	case <-canceledCh:
+		t.Fatal("expected one-shot keep-unlocked NOT canceled when all sessions close")
+	case <-time.After(60 * time.Millisecond):
+	}
+	if !a.keepUnlockedActive.Peek() {
+		t.Fatal("expected keepUnlockedActive to stay true after CloseAllSessions")
+	}
+
+	if err := tt.Click("防锁屏"); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-canceledCh:
 	case <-time.After(800 * time.Millisecond):
-		t.Fatal("expected keepUnlockedHook canceled when all sessions closed")
+		t.Fatal("expected keepUnlockedHook canceled on second toolbar click")
 	}
 	waitKeepActive(tt, false)
 
-	// Reset default back to 0 so temp toggles default to 30m
-	defOff := loaded.Defaults
-	defOff.KeepUnlockedMinutes = 0
-	if err := a.SaveSettings(defOff); err != nil {
-		t.Fatalf("SaveSettings failed: %v", err)
+	// Re-enable and simulate device locking once -> auto-invalidates keep-unlocked and marks physicalScreenOff=true
+	lockCh := make(chan struct{})
+	lockTriggerMu.Lock()
+	triggerLockCh = lockCh
+	lockTriggerMu.Unlock()
+	if err := tt.Click("防锁屏"); err != nil {
+		t.Fatal(err)
 	}
-	tt.Frame()
+	select {
+	case <-startedCh:
+	case <-time.After(800 * time.Millisecond):
+		t.Fatal("expected keepUnlockedHook started before lock event")
+	}
+	waitKeepActive(tt, true)
 
-	// 3. Temporary toggle in Device Control Center + automatic cancel on SleepDeviceAsync
+	close(lockCh)
+	waitKeepActive(tt, false)
+	lockTriggerMu.Lock()
+	triggerLockCh = nil
+	lockTriggerMu.Unlock()
+	if a.keepUnlockedRemainMin.Peek() != 0 {
+		t.Fatalf("expected keepUnlockedRemainMin=0 after lock release, got %d", a.keepUnlockedRemainMin.Peek())
+	}
+	if !a.physicalScreenOff.Peek() {
+		t.Fatal("expected physicalScreenOff=true after lock release")
+	}
+	if a.footerTip.Peek() != "手机已锁屏，防锁屏已自动失效" {
+		t.Fatalf("unexpected footer after lock auto-invalidation: %q", a.footerTip.Peek())
+	}
+
+	// 3. Control Center: Physical Screen tile, Keep-Unlocked tile (no +1h button), and SleepDeviceAsync
 	if err := tt.Click("设备连接与快捷控制"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("切换息屏防锁屏"); err != nil {
+	if !tt.HasText("已熄灭 · 点击亮屏") {
+		t.Fatalf("expected Control Center physical screen tile to show screen off, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("物理息屏"); err != nil {
+		t.Fatal(err)
+	}
+	waitPowerIdle(tt)
+	if a.physicalScreenOff.Peek() || !tt.HasText("立即熄灭 · 不锁屏") {
+		t.Fatalf("expected physical screen turned back on, off=%v texts=%q", a.physicalScreenOff.Peek(), tt.Texts())
+	}
+	if err := tt.Click("物理息屏"); err != nil {
+		t.Fatal(err)
+	}
+	waitPowerIdle(tt)
+	if !a.physicalScreenOff.Peek() || !tt.HasText("已熄灭 · 点击亮屏") {
+		t.Fatalf("expected physical screen turned off again, off=%v texts=%q", a.physicalScreenOff.Peek(), tt.Texts())
+	}
+	powerMu.Lock()
+	gotPowerCalls := slices.Clone(powerCalls)
+	powerMu.Unlock()
+	if !slices.Equal(gotPowerCalls, []bool{false, true}) {
+		t.Fatalf("unexpected Control Center physical screen calls = %v, want [false true]", gotPowerCalls)
+	}
+
+	if err := tt.Click("切换防锁屏"); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case call := <-startedCh:
-		if call.dur != 30*time.Minute {
-			t.Fatalf("expected temp Control Center toggle duration 30m, got %v", call.dur)
+		if call.dur != 180*time.Minute {
+			t.Fatalf("expected Control Center keep-unlocked duration 180m, got %v", call.dur)
 		}
 	case <-time.After(800 * time.Millisecond):
 		t.Fatal("expected keepUnlockedHook started from Control Center")
 	}
 	waitKeepActive(tt, true)
-	if !tt.HasText("剩 30 分钟") {
-		t.Fatalf("expected remaining minutes text in Control Center, texts=%q", tt.Texts())
+	if !tt.HasText("剩 3h · 锁屏失效") {
+		t.Fatalf("expected remaining 3h text in Control Center, texts=%q", tt.Texts())
+	}
+	if tt.HasText("+1h") {
+		t.Fatalf("expected redundant +1h button removed from Control Center, texts=%q", tt.Texts())
 	}
 
 	if err := tt.Click("立即锁屏休眠"); err != nil {
@@ -3499,40 +3668,285 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 		t.Fatal("expected keepUnlockedHook canceled on SleepDeviceAsync")
 	}
 	waitKeepActive(tt, false)
+	if !a.physicalScreenOff.Peek() {
+		t.Fatal("expected physicalScreenOff=true after SleepDeviceAsync")
+	}
 	assertNoViewBugs(t, tt)
 	tt.Close()
 	mainClosed = true
 
-	// 4. Temporary toggle in Quick Chinese Input flyout header
+	// 4. Quick Chinese Input flyout: Pin ("固定") replaces Keep-Unlocked and supports continuous multi-line submits
+	var copied []string
+	var pasteCalls int
+	a.copyTextHook = func(text string) error {
+		copied = append(copied, text)
+		return nil
+	}
+	a.pasteToWindowHook = func(uintptr, int) bool {
+		pasteCalls++
+		return true
+	}
+	a.queryDeviceLockHook = func(context.Context, string) (bool, bool) {
+		return false, true
+	}
+	a.LaunchApp(0, false)
+
 	ttInput := ui.NewTester(a.FloatingTextInputFlyoutView, floatingInputFlyoutW, floatingInputFlyoutH)
 	t.Cleanup(ttInput.Close)
-	if err := ttInput.Click("息屏防锁屏开关"); err != nil {
-		t.Fatal(err)
+	if _, hasOldKeep := ttInput.Find("息屏防锁屏开关"); hasOldKeep {
+		t.Fatal("expected 息屏防锁屏开关 removed from Quick Chinese Input flyout")
 	}
-	select {
-	case call := <-startedCh:
-		if call.dur != 30*time.Minute {
-			t.Fatalf("expected flyout toggle duration 30m, got %v", call.dur)
-		}
-	case <-time.After(800 * time.Millisecond):
-		t.Fatal("expected keepUnlockedHook started from flyout")
-	}
-	waitKeepActive(ttInput, true)
-	if !ttInput.HasText("防锁 30分") {
-		t.Fatalf("expected active 防锁 30分 badge in flyout, texts=%q", ttInput.Texts())
+	if !ttInput.HasText("固定") {
+		t.Fatalf("expected 固定 pin button in flyout, texts=%q", ttInput.Texts())
 	}
 
-	if err := ttInput.Click("息屏防锁屏开关"); err != nil {
+	a.mu.Lock()
+	a.floatingFlyoutKindCur = "input"
+	a.mu.Unlock()
+	a.floatingFlyoutKind.Set("input")
+
+	if err := ttInput.Click("快捷中文输入框"); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-canceledCh:
-	case <-time.After(800 * time.Millisecond):
-		t.Fatal("expected keepUnlockedHook canceled on second flyout click")
+	ttInput.Type("第一句")
+	ttInput.Key(0, ui.KeyEnter)
+	ttInput.Frame()
+	if pasteCalls != 1 || len(copied) == 0 || copied[len(copied)-1] != "第一句" {
+		t.Fatalf("expected unpinned submit to copy & paste, pasteCalls=%d copied=%q", pasteCalls, copied)
 	}
-	waitKeepActive(ttInput, false)
-	if !ttInput.HasText("防锁屏") {
-		t.Fatalf("expected inactive 防锁屏 badge in flyout, texts=%q", ttInput.Texts())
+	if a.floatingFlyoutKind.Peek() != "" || a.floatingFlyoutKindCur != "" {
+		t.Fatalf("expected unpinned submit to close flyout, kind=%q cur=%q", a.floatingFlyoutKind.Peek(), a.floatingFlyoutKindCur)
+	}
+
+	// Re-open flyout and pin it for continuous input
+	a.mu.Lock()
+	a.floatingFlyoutKindCur = "input"
+	a.mu.Unlock()
+	a.floatingFlyoutKind.Set("input")
+
+	if err := ttInput.Click("固定快捷输入框"); err != nil {
+		t.Fatal(err)
+	}
+	if !a.inputPinned.Peek() || !ttInput.HasText("已固定") {
+		t.Fatalf("expected inputPinned=true and 已固定 label, pinned=%v texts=%q", a.inputPinned.Peek(), ttInput.Texts())
+	}
+
+	if err := ttInput.Click("快捷中文输入框"); err != nil {
+		t.Fatal(err)
+	}
+	ttInput.Type("连续第一")
+	ttInput.Key(0, ui.KeyEnter)
+	ttInput.Frame()
+	if pasteCalls != 2 || copied[len(copied)-1] != "连续第一" {
+		t.Fatalf("expected first pinned submit pasted, pasteCalls=%d copied=%q", pasteCalls, copied)
+	}
+	if a.floatingFlyoutKind.Peek() != "input" || a.floatingFlyoutKindCur != "input" {
+		t.Fatalf("expected pinned flyout to stay open after Enter, kind=%q cur=%q", a.floatingFlyoutKind.Peek(), a.floatingFlyoutKindCur)
+	}
+
+	// Second message immediately without re-clicking input field (refocus kept focus)
+	ttInput.Type("连续第二")
+	ttInput.Key(0, ui.KeyEnter)
+	ttInput.Frame()
+	if pasteCalls != 3 || copied[len(copied)-1] != "连续第二" {
+		t.Fatalf("expected second continuous pinned submit pasted, pasteCalls=%d copied=%q", pasteCalls, copied)
+	}
+	if a.floatingFlyoutKind.Peek() != "input" || a.floatingFlyoutKindCur != "input" {
+		t.Fatalf("expected pinned flyout still open after second Enter, kind=%q cur=%q", a.floatingFlyoutKind.Peek(), a.floatingFlyoutKindCur)
+	}
+
+	if err := ttInput.Click("固定快捷输入框"); err != nil {
+		t.Fatal(err)
+	}
+	if a.inputPinned.Peek() || !ttInput.HasText("固定") {
+		t.Fatalf("expected unpinned state after second click, pinned=%v texts=%q", a.inputPinned.Peek(), ttInput.Texts())
 	}
 	assertNoViewBugs(t, ttInput)
+}
+
+func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
+	a, _ := newTestApp(t)
+	a.trackMockSessions = true
+	mockSt := scrcpy.DeviceStatus{
+		State: scrcpy.StateConnected,
+		Text:  "Pixel 9 Pro · 无线",
+		Devices: []scrcpy.ConnectedDevice{
+			{Serial: "SER001", State: "device", Model: "Pixel 9 Pro", IsWireless: true, Label: "Pixel 9 Pro · 无线"},
+		},
+		SelectedSerial: "SER001",
+	}
+	a.mu.Lock()
+	resolved := a.resolveDeviceStatusLocked(mockSt)
+	a.mu.Unlock()
+	a.device.Set(resolved)
+	a.applyQuickState(scrcpy.DeviceQuickState{
+		BatteryLevel:  85,
+		BatteryKnown:  true,
+		BrightnessPct: 50,
+		VolumeKnown:   true,
+		VolumePct:     80,
+		VolumeIndex:   120,
+		VolumeMin:     0,
+		VolumeMax:     150,
+	})
+
+	type audioWrite struct {
+		pct   int
+		muted bool
+	}
+	var (
+		mu         sync.Mutex
+		boostCalls []string
+		writes     []audioWrite
+	)
+	a.boostRemoteSubmixHook = func(_ context.Context, serial string) (scrcpy.RemoteSubmixBoostResult, error) {
+		mu.Lock()
+		boostCalls = append(boostCalls, serial)
+		mu.Unlock()
+		return scrcpy.RemoteSubmixBoostResult{Active: true, Applied: true, Cur: 150, Max: 150}, nil
+	}
+	a.queryAppAudioHook = func([]int) scrcpy.AppAudioState {
+		return scrcpy.AppAudioState{Found: true, VolumePct: 100, Muted: false}
+	}
+	a.setAppAudioHook = func(_ []int, pct int, muted bool) bool {
+		mu.Lock()
+		writes = append(writes, audioWrite{pct: pct, muted: muted})
+		mu.Unlock()
+		return true
+	}
+
+	trayHasLabel := func(want string) bool {
+		var walk func(items []*mygo.MenuItem) bool
+		walk = func(items []*mygo.MenuItem) bool {
+			for _, it := range items {
+				if it.Label == want {
+					return true
+				}
+				if len(it.Submenu) > 0 && walk(it.Submenu) {
+					return true
+				}
+			}
+			return false
+		}
+		return walk(a.buildTrayMenuItems())
+	}
+
+	tt := ui.NewTester(a.View, 760, 560)
+	t.Cleanup(tt.Close)
+
+	// 1. Before launching any audio session, Control Center and tray control phone media volume (12/15).
+	if err := tt.Click("设备连接与快捷控制"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("12/15") || tt.HasExactText("投屏") {
+		t.Fatalf("expected phone volume bar 12/15 without cast badge before audio launch, texts=%q", tt.Texts())
+	}
+	if !trayHasLabel("静音 / 取消静音") || trayHasLabel("投屏静音") {
+		t.Fatal("expected phone mute label in tray before casting audio")
+	}
+
+	// 2. Launch App A with audio: triggers remote_submix 100% pass-through and switches UI/tray to Windows cast volume.
+	a.LaunchAppFresh(0, false, false, false)
+	tt.Frame()
+
+	mu.Lock()
+	gotBoosts := slices.Clone(boostCalls)
+	mu.Unlock()
+	if len(gotBoosts) != 1 || gotBoosts[0] != "SER001" {
+		t.Fatalf("expected boostRemoteSubmixHook for SER001, got %v", gotBoosts)
+	}
+	if !tt.HasText("100%") || !tt.HasExactText("投屏") {
+		t.Fatalf("expected cast volume badge and 100%% readout, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("投屏音量 70%"); !ok {
+		t.Fatalf("expected discrete cast volume bar segments, texts=%q", tt.Texts())
+	}
+	if !trayHasLabel("投屏静音") || !trayHasLabel("投屏音量 -") || !trayHasLabel("投屏音量 +") {
+		t.Fatal("expected tray volume items switched to 投屏音量/投屏静音 while casting audio")
+	}
+
+	// 3. Clicking segments, +/- steppers, and Mute routes to Windows per-app volume without altering phone VolumeIndex.
+	if err := tt.Click("投屏音量 70%"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("70%") || !tt.HasText("投屏音量 70%") {
+		t.Fatalf("expected 70%% readout and footer after clicking 70%%, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("提高投屏音量"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("80%") {
+		t.Fatalf("expected 80%% after stepping cast volume up, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("降低投屏音量"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("70%") {
+		t.Fatalf("expected 70%% after stepping cast volume down, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("静音 / 取消静音"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("0%") || !tt.HasText("已静音投屏窗口") {
+		t.Fatalf("expected muted cast volume 0%% and footer, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("静音 / 取消静音"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("70%") || !tt.HasText("已取消投屏静音") {
+		t.Fatalf("expected unmuted cast volume restored to 70%%, texts=%q", tt.Texts())
+	}
+	if gotPhoneIdx := a.quickState.Peek().VolumeIndex; gotPhoneIdx != 120 {
+		t.Fatalf("expected phone VolumeIndex untouched at 120, got %d", gotPhoneIdx)
+	}
+
+	mu.Lock()
+	wantWrites := []audioWrite{
+		{pct: 70, muted: false},
+		{pct: 80, muted: false},
+		{pct: 70, muted: false},
+		{pct: 70, muted: true},
+		{pct: 70, muted: false},
+	}
+	gotWrites := slices.Clone(writes)
+	mu.Unlock()
+	if !slices.Equal(gotWrites, wantWrites) {
+		t.Fatalf("unexpected setAppAudioHook writes = %+v, want %+v", gotWrites, wantWrites)
+	}
+
+	// 4. Launch App B (WantsAudio=true, HasAudio=false), close App A -> relay takes over and preserves 70%.
+	a.LaunchMainDisplayWithOptions(false)
+	tt.Frame()
+	sessions := a.runningSessions.Peek()
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 running sessions before handoff, got %d", len(sessions))
+	}
+	writeCountBeforeRelay := len(gotWrites)
+	a.CloseSession(sessions[0].ID, false)
+	tt.Frame()
+
+	if !a.castAudioActive.Peek() || !tt.HasText("70%") {
+		t.Fatalf("expected cast audio active and preserved 70%% on relay handoff, active=%v texts=%q", a.castAudioActive.Peek(), tt.Texts())
+	}
+	mu.Lock()
+	gotWritesAfterRelay := slices.Clone(writes)
+	mu.Unlock()
+	if len(gotWritesAfterRelay) <= writeCountBeforeRelay || gotWritesAfterRelay[len(gotWritesAfterRelay)-1] != (audioWrite{pct: 70, muted: false}) {
+		t.Fatalf("expected relay handoff to re-apply preserved 70%% volume, writes=%+v", gotWritesAfterRelay)
+	}
+
+	// 5. Close final session (stops relay) -> Control Center & tray revert to phone volume bar (12/15).
+	a.CloseSession(sessions[1].ID, false)
+	tt.Frame()
+	if a.castAudioActive.Peek() || !tt.HasText("12/15") || tt.HasExactText("投屏") {
+		t.Fatalf("expected reversion to phone volume 12/15 without cast badge after closing all audio sessions, active=%v texts=%q", a.castAudioActive.Peek(), tt.Texts())
+	}
+	if _, ok := tt.Find("投屏音量 70%"); ok {
+		t.Fatal("did not expect cast volume bar after all sessions closed")
+	}
+	if !trayHasLabel("静音 / 取消静音") || trayHasLabel("投屏静音") {
+		t.Fatal("expected tray volume items reverted to phone controls after sessions closed")
+	}
+
+	assertNoViewBugs(t, tt)
 }

@@ -225,42 +225,36 @@ func TestKeyboardAndDisplayIMENormalizeAndRoundTrip(t *testing.T) {
 	}
 }
 
-func TestKeepUnlockedMinutesNormalizeAndRoundTrip(t *testing.T) {
-	if def := DefaultDefaults(); def.KeepUnlockedMinutes != 0 {
-		t.Fatalf("expected default KeepUnlockedMinutes = 0, got %d", def.KeepUnlockedMinutes)
-	}
-
-	for _, tc := range []struct {
-		in, want int
-	}{
-		{-1, 0},
-		{0, 0},
-		{10, 0},
-		{15, 15},
-		{30, 30},
-		{60, 60},
-		{120, 0},
-	} {
-		c := &AppConfig{Defaults: DefaultsConfig{KeepUnlockedMinutes: tc.in}}
-		Normalize(c)
-		if c.Defaults.KeepUnlockedMinutes != tc.want {
-			t.Fatalf("Normalize(KeepUnlockedMinutes=%d) = %d, want %d", tc.in, c.Defaults.KeepUnlockedMinutes, tc.want)
-		}
-	}
-
+func TestLegacyKeepUnlockedMinutesIgnoredOnLoad(t *testing.T) {
 	p := paths.NewForRoot(t.TempDir())
-	for _, wantMins := range []int{15, 30, 60, 0} {
-		rt := CreateDefault()
-		rt.Defaults.KeepUnlockedMinutes = wantMins
-		if err := Save(p, rt); err != nil {
-			t.Fatalf("Save(%d) failed: %v", wantMins, err)
-		}
-		loaded, err := Load(p)
-		if err != nil {
-			t.Fatalf("Load(%d) failed: %v", wantMins, err)
-		}
-		if loaded.Defaults.KeepUnlockedMinutes != wantMins {
-			t.Fatalf("round-trip KeepUnlockedMinutes = %d, want %d", loaded.Defaults.KeepUnlockedMinutes, wantMins)
-		}
+	if err := os.MkdirAll(p.DataDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const legacy = `{
+  "defaults": {
+    "display": "1920x1200/160",
+    "keepUnlockedMinutes": 30
+  },
+  "apps": [
+    {
+      "name": "Settings",
+      "package": "com.android.settings"
+    }
+  ]
+}
+`
+	if err := os.WriteFile(filepath.Join(p.DataDir(), "apps.json"), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load legacy config failed: %v", err)
+	}
+	if loaded.Defaults.Display != "1920x1200/160" {
+		t.Fatalf("Load Display = %q, want %q", loaded.Defaults.Display, "1920x1200/160")
+	}
+	if len(loaded.Apps) != 1 || loaded.Apps[0].Package != "com.android.settings" {
+		t.Fatalf("unexpected Apps after legacy load: %+v", loaded.Apps)
 	}
 }

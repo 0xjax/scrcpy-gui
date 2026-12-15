@@ -107,17 +107,21 @@ type App struct {
 	trayBadgeShown       bool
 	appIconBmp           *ui.Bitmap
 
-	sessions               []RunningSession
-	audioRelays            map[string]*audioRelaySession
-	nextSessionID          int64
-	keepUnlockedCancel     context.CancelFunc
-	keepUnlockedSeq        uint64
-	keepUnlockedSerial     string
-	keepUnlockedUntil      time.Time
-	keepUnlockedMins       int
-	keepUnlockedOverride   int
-	keepUnlockedHadSession bool
-	recentClosedApps       []string
+	sessions                []RunningSession
+	audioRelays             map[string]*audioRelaySession
+	nextSessionID           int64
+	castAudioPct            int
+	castAudioMuted          bool
+	castAudioLastNonZeroPct int
+	castAudioUserSet        bool
+	lastSubmixBoostAt       time.Time
+	castAudioSyncCancel     context.CancelFunc
+	keepUnlockedCancel      context.CancelFunc
+	keepUnlockedSeq      uint64
+	keepUnlockedSerial   string
+	keepUnlockedUntil    time.Time
+	keepUnlockedMins     int
+	recentClosedApps     []string
 	notifState             NotifForwardState
 	lastDesktopToast       *DesktopToastSpec
 	lastVisibleNotifs      []scrcpy.DeviceNotification
@@ -142,6 +146,7 @@ type App struct {
 	flyoutSeq             uint64
 	floatingCtx           *ui.Context
 	flyoutCtx             *ui.Context
+	flyoutIsInput         bool
 	floatingResizing      bool
 	floatingShiftX        int
 	floatingWinW          int
@@ -155,6 +160,7 @@ type App struct {
 	syncBarQueued         atomic.Bool
 	submittingInput       atomic.Bool
 	fetchingInputLock     atomic.Bool
+	physicalScreenBusy    atomic.Bool
 	registeredHotkey      string
 	capturingScreenshot   atomic.Bool
 
@@ -166,6 +172,8 @@ type App struct {
 	brightPending     atomic.Bool
 	volSeq            atomic.Int64
 	volPending        atomic.Bool
+	castAudioSeq      atomic.Int64
+	castAudioPending  atomic.Bool
 	fetchingQuick     atomic.Bool
 	fetchingNotifs    atomic.Bool
 	fetchingBgApps    atomic.Bool
@@ -192,13 +200,17 @@ type App struct {
 	pasteToWindowHook             func(hwnd uintptr, pid int) bool
 	injectTextToWindowHook        func(hwnd uintptr, pid int) bool
 	queryDeviceLockHook           func(ctx context.Context, serial string) (locked bool, known bool)
-	keepUnlockedHook              func(ctx context.Context, serial string, dur time.Duration, onAcquired func()) error
+	keepUnlockedHook              func(ctx context.Context, serial string, dur time.Duration, onAcquired func()) (endedByLock bool, err error)
+	setPhysicalDisplayPowerHook   func(ctx context.Context, serial string, screenOff bool) error
 	clipboardWriteImageHook       func([]byte) error
 	tileWindowsHook               func([]scrcpy.WindowTarget) bool
 	screenshotCaptureHook         func(context.Context, string) ([]byte, error)
 	windowCaptureHook             func(hwnd uintptr, pid int) ([]byte, error)
 	launchArgsHook                func(args []string)
 	audioRelayHook                func(action, serial string, args []string)
+	queryAppAudioHook             func(pids []int) scrcpy.AppAudioState
+	setAppAudioHook               func(pids []int, pct int, muted bool) bool
+	boostRemoteSubmixHook         func(ctx context.Context, serial string) (scrcpy.RemoteSubmixBoostResult, error)
 	listPhoneFilesHook            func(context.Context, string, []string) ([]scrcpy.PhoneFileItem, error)
 	pullPhoneFileHook             func(context.Context, string, string, string) error
 	pushPhoneFileHook             func(context.Context, string, string, string) (string, error)
@@ -220,28 +232,33 @@ type App struct {
 	refreshingDevice   *ui.Signal[bool]
 	dndEnabled         *ui.Signal[bool]
 	quickState         *ui.Signal[scrcpy.DeviceQuickState]
+	castAudioActive    *ui.Signal[bool]
+	castAudioPctSig    *ui.Signal[int]
+	castAudioMutedSig  *ui.Signal[bool]
 	notifications      *ui.Signal[[]scrcpy.DeviceNotification]
 	loadingNotifs      *ui.Signal[bool]
 	showOngoingNotifs  *ui.Signal[bool]
 	controlCenterTab   *ui.Signal[int]
 	searchQuery        *ui.Signal[string]
 	showDevicePopover  *ui.Signal[bool]
-	turnScreenOff      *ui.Signal[bool]
-	themeMode          *ui.Signal[string]
-	floatingBarMode    *ui.Signal[string]
-	globalHotkey       *ui.Signal[string]
-	floatingFlyoutKind *ui.Signal[string]
-	barDocked          *ui.Signal[bool]
-	barCompact         *ui.Signal[bool]
-	barHostDark        *ui.Signal[bool]
-	barHostThemeKnown  *ui.Signal[bool]
-	capturingShotSig   *ui.Signal[bool]
+	turnScreenOff         *ui.Signal[bool]
+	physicalScreenOff     *ui.Signal[bool]
+	physicalScreenPending *ui.Signal[bool]
+	themeMode             *ui.Signal[string]
+	floatingBarMode       *ui.Signal[string]
+	globalHotkey          *ui.Signal[string]
+	floatingFlyoutKind    *ui.Signal[string]
+	barDocked             *ui.Signal[bool]
+	barCompact            *ui.Signal[bool]
+	barHostDark           *ui.Signal[bool]
+	barHostThemeKnown     *ui.Signal[bool]
+	capturingShotSig      *ui.Signal[bool]
 	inputDeviceLocked     *ui.Signal[bool]
 	inputNotice           *ui.Signal[string]
 	inputSubmitting       *ui.Signal[bool]
+	inputPinned           *ui.Signal[bool]
 	keepUnlockedActive    *ui.Signal[bool]
 	keepUnlockedRemainMin *ui.Signal[int]
-	keepUnlockedDefaultMin *ui.Signal[int]
 	searchInput           ui.Element
 
 	showAdd          *ui.Signal[bool]
@@ -329,10 +346,12 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 	a := &App{
 		paths:                p,
 		cfg:                  cfg,
-		lastDevice:           initDevice,
-		lastQuickState:         initQuick,
-		lastNonZeroVolumePct:   50,
-		lastNonZeroVolumeLevel: 8,
+		lastDevice:              initDevice,
+		lastQuickState:          initQuick,
+		lastNonZeroVolumePct:    50,
+		lastNonZeroVolumeLevel:  8,
+		castAudioPct:            100,
+		castAudioLastNonZeroPct: 100,
 		autoIconAttempted:    make(map[string]bool),
 		catalogItems:         slices.Clone(cache.Apps),
 		catalogDeviceKey:     cache.DeviceKey,
@@ -363,29 +382,34 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 		refreshingDevice:     ui.NewSignal(false),
 		dndEnabled:           ui.NewSignal(false),
 		quickState:           ui.NewSignal(initQuick),
+		castAudioActive:      ui.NewSignal(false),
+		castAudioPctSig:      ui.NewSignal(100),
+		castAudioMutedSig:    ui.NewSignal(false),
 		notifications:        ui.NewSignalFunc([]scrcpy.DeviceNotification(nil), scrcpy.DeviceNotificationsEqual),
 		loadingNotifs:        ui.NewSignal(false),
 		showOngoingNotifs:    ui.NewSignal(false),
 		controlCenterTab:     ui.NewSignal(0),
 		searchQuery:          ui.NewSignal(""),
 		showDevicePopover:    ui.NewSignal(false),
-		turnScreenOff:        ui.NewSignal(cfg.Defaults.TurnScreenOff),
-		themeMode:            ui.NewSignal(initTheme),
-		floatingBarMode:      ui.NewSignal(cfg.Defaults.FloatingBarMode),
-		globalHotkey:         ui.NewSignal(cfg.Defaults.GlobalHotkey),
-		floatingFlyoutKind:   ui.NewSignal(""),
-		barDocked:            ui.NewSignal(false),
-		barCompact:           ui.NewSignal(false),
-		barHostDark:          ui.NewSignal(false),
-		barHostThemeKnown:    ui.NewSignal(false),
-		capturingShotSig:     ui.NewSignal(false),
-		inputDeviceLocked:      ui.NewSignal(false),
-		inputNotice:            ui.NewSignal(""),
-		inputSubmitting:        ui.NewSignal(false),
-		keepUnlockedActive:     ui.NewSignal(false),
-		keepUnlockedRemainMin:  ui.NewSignal(0),
-		keepUnlockedDefaultMin: ui.NewSignal(config.NormalizeKeepUnlockedMinutes(cfg.Defaults.KeepUnlockedMinutes)),
-		showAdd:                ui.NewSignal(false),
+		turnScreenOff:         ui.NewSignal(cfg.Defaults.TurnScreenOff),
+		physicalScreenOff:     ui.NewSignal(false),
+		physicalScreenPending: ui.NewSignal(false),
+		themeMode:             ui.NewSignal(initTheme),
+		floatingBarMode:       ui.NewSignal(cfg.Defaults.FloatingBarMode),
+		globalHotkey:          ui.NewSignal(cfg.Defaults.GlobalHotkey),
+		floatingFlyoutKind:    ui.NewSignal(""),
+		barDocked:             ui.NewSignal(false),
+		barCompact:            ui.NewSignal(false),
+		barHostDark:           ui.NewSignal(false),
+		barHostThemeKnown:     ui.NewSignal(false),
+		capturingShotSig:      ui.NewSignal(false),
+		inputDeviceLocked:     ui.NewSignal(false),
+		inputNotice:           ui.NewSignal(""),
+		inputSubmitting:       ui.NewSignal(false),
+		inputPinned:           ui.NewSignal(false),
+		keepUnlockedActive:    ui.NewSignal(false),
+		keepUnlockedRemainMin: ui.NewSignal(0),
+		showAdd:               ui.NewSignal(false),
 		editingCard:          ui.NewSignal[*AppCard](nil),
 		showSettings:         ui.NewSignal(false),
 		showRuntime:          ui.NewSignal(false),
@@ -433,6 +457,7 @@ func (a *App) setFooter(kind, text string) {
 		a.mu.Lock()
 		c := a.uiCtx
 		fc := a.flyoutCtx
+		flyIsInput := a.flyoutIsInput
 		win := a.win
 		mainFocused := a.mainWinFocused
 		a.mu.Unlock()
@@ -451,7 +476,7 @@ func (a *App) setFooter(kind, text string) {
 				c.AddToast(toast)
 			}
 			mainInactive := win == nil || !win.IsVisible() || !mainFocused
-			if fc != nil && mainInactive {
+			if fc != nil && mainInactive && !flyIsInput {
 				fc.AddToast(toast)
 			}
 		}
@@ -825,6 +850,9 @@ func (a *App) applyQuickState(st scrcpy.DeviceQuickState) {
 	a.post(func() {
 		a.quickState.Set(st)
 		a.dndEnabled.Set(st.DNDEnabled)
+		if st.PhysicalScreenKnown {
+			a.physicalScreenOff.Set(st.PhysicalScreenOff)
+		}
 	})
 	a.updateTrayTooltip()
 }
@@ -845,6 +873,11 @@ func (a *App) applyFetchedQuickState(qs scrcpy.DeviceQuickState, vSeq, bSeq int6
 		prev := a.lastQuickState
 		qs.BrightnessPct = prev.BrightnessPct
 		qs.AutoBrightness = prev.AutoBrightness
+	}
+	if a.physicalScreenBusy.Load() {
+		prev := a.lastQuickState
+		qs.PhysicalScreenKnown = prev.PhysicalScreenKnown
+		qs.PhysicalScreenOff = prev.PhysicalScreenOff
 	}
 	a.mu.Unlock()
 	a.applyQuickState(qs)
@@ -903,10 +936,14 @@ func (a *App) RefreshQuickStateAsync() {
 		defer a.fetchingQuick.Store(false)
 		vSeq := a.volSeq.Load()
 		bSeq := a.brightSeq.Load()
+		cSeq := a.castAudioSeq.Load()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if qs, err := scrcpy.QueryDeviceQuickState(ctx, a.paths, serial); err == nil {
 			a.applyFetchedQuickState(qs, vSeq, bSeq)
+			a.reconcileCastAudioOnQuickState(serial, qs, cSeq)
+		} else {
+			a.refreshCastAudioFromWASAPIIfActive(serial, cSeq)
 		}
 	}()
 }
@@ -1156,12 +1193,19 @@ func (a *App) SelectDevice(serial string) {
 	a.resetNotificationTracking()
 	a.clearBackgroundApps()
 	a.syncKeepUnlocked()
+	a.syncCastAudioStateOnMain()
 	if !disableActions {
 		a.RefreshQuickStateAsync()
 		a.ensureNotificationWatcher(true, chosen.Serial)
 		go a.syncNotificationsBaselineAsync(chosen.Serial)
 		go a.fetchMissingIconsAsync(nil, false)
 		go a.SyncAppCatalogAsync(false)
+	}
+	a.mu.Lock()
+	_, castActive := a.activeAudioOwnerPIDsLocked(chosen.Serial)
+	a.mu.Unlock()
+	if castActive {
+		a.triggerCastAudioSync(chosen.Serial)
 	}
 }
 
@@ -1268,7 +1312,12 @@ func (a *App) StopDeviceMonitor() {
 		a.volTimer.Stop()
 		a.volTimer = nil
 	}
+	castCancel := a.castAudioSyncCancel
+	a.castAudioSyncCancel = nil
 	a.mu.Unlock()
+	if castCancel != nil {
+		castCancel()
+	}
 	a.updateUnreadBadges(0)
 }
 
@@ -1342,6 +1391,10 @@ func (a *App) RefreshDeviceAsync(force bool) {
 		} else {
 			a.ensureNotificationWatcher(false, "")
 			a.applyQuickState(scrcpy.DeviceQuickState{BatteryLevel: -1, BrightnessPct: 50, VolumePct: -1, VolumeIndex: -1})
+			a.post(func() {
+				a.physicalScreenOff.Set(false)
+				a.physicalScreenPending.Set(false)
+			})
 			a.resetNotificationTracking()
 			a.clearBackgroundApps()
 		}
@@ -1994,11 +2047,21 @@ func (a *App) StepBrightness(delta int) {
 	a.ScheduleSetBrightness(next)
 }
 
-// StepVolume steps media volume one native discrete level up (delta > 0) or down (delta < 0).
+// StepVolume steps casting window volume (when audio casting is active) or phone media volume.
 func (a *App) StepVolume(delta int) {
 	a.mu.Lock()
+	_, castActive := a.activeAudioOwnerPIDsLocked(a.selectedSerial)
+	castCur := a.castAudioPct
+	if a.castAudioMuted {
+		castCur = 0
+	}
 	qs := a.lastQuickState
 	a.mu.Unlock()
+	if castActive {
+		next := StepDiscretePct(castCur, delta, 0, 100, 10)
+		a.SetCastAudioPct(next)
+		return
+	}
 	volMin, volMax := qs.VolumeMin, qs.VolumeMax
 	if volMax <= volMin {
 		volMin, volMax = 0, 15
@@ -2212,7 +2275,39 @@ func (a *App) ScheduleSetVolumeLevel(level int) {
 	}
 }
 
-// ScheduleSetVolume updates media volume state immediately and debounces ADB writes by 180ms.
+// SetCastAudioPct sets the Windows per-application volume (0..100%) for active scrcpy audio session(s).
+func (a *App) SetCastAudioPct(pct int) {
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+
+	a.mu.Lock()
+	a.castAudioUserSet = true
+	a.castAudioPct = pct
+	muted := pct == 0
+	a.castAudioMuted = muted
+	if pct > 0 {
+		a.castAudioLastNonZeroPct = pct
+	}
+	seq := a.castAudioSeq.Add(1)
+	serial := a.selectedSerial
+	pids, _ := a.activeAudioOwnerPIDsLocked(serial)
+	setHook := a.setAppAudioHook
+	disableLaunch := a.disableNativeLaunch
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.castAudioPctSig.Set(pct)
+		a.castAudioMutedSig.Set(muted)
+	})
+	a.setFooter("info", fmt.Sprintf("投屏音量 %d%%", pct))
+	a.applyProcessAudioAsync(seq, serial, pids, pct, muted, setHook, disableLaunch)
+}
+
+// ScheduleSetVolume updates media volume state immediately and debounces ADB writes by 180ms
+// (or routes directly to Windows scrcpy per-app volume when audio casting is active).
 func (a *App) ScheduleSetVolume(pct int) {
 	if pct < 0 {
 		pct = 0
@@ -2221,6 +2316,12 @@ func (a *App) ScheduleSetVolume(pct int) {
 	}
 
 	a.mu.Lock()
+	_, castActive := a.activeAudioOwnerPIDsLocked(a.selectedSerial)
+	if castActive {
+		a.mu.Unlock()
+		a.SetCastAudioPct(pct)
+		return
+	}
 	disable := a.disableDeviceActions
 	serial := a.selectedSerial
 	st := a.lastQuickState
@@ -2282,8 +2383,23 @@ func (a *App) ScheduleSetVolume(pct int) {
 	}
 }
 
-// AdjustVolumeAsync sends a volume up or down key event to the active device.
+// AdjustVolumeAsync adjusts Windows cast audio volume when casting audio is active,
+// or sends a volume up or down key event to the active device otherwise.
 func (a *App) AdjustVolumeAsync(delta int) {
+	a.mu.Lock()
+	_, castActive := a.activeAudioOwnerPIDsLocked(a.selectedSerial)
+	a.mu.Unlock()
+	if castActive {
+		if delta == 0 {
+			delta = 1
+		}
+		if delta < 0 {
+			a.StepVolume(-1)
+		} else {
+			a.StepVolume(1)
+		}
+		return
+	}
 	msg := "音量 +"
 	if delta < 0 {
 		msg = "音量 -"
@@ -2297,10 +2413,49 @@ func (a *App) AdjustVolumeAsync(delta int) {
 	})
 }
 
-// ToggleMuteAsync toggles device audio mute state.
+// ToggleMuteAsync toggles Windows cast audio mute when casting audio is active,
+// or device audio mute state otherwise.
 func (a *App) ToggleMuteAsync() {
 	a.mu.Lock()
 	serial := a.selectedSerial
+	pids, castActive := a.activeAudioOwnerPIDsLocked(serial)
+	if castActive {
+		isMuted := a.castAudioMuted || a.castAudioPct <= 0
+		nextMuted := !isMuted
+		targetPct := a.castAudioPct
+		if nextMuted {
+			if a.castAudioPct > 0 {
+				a.castAudioLastNonZeroPct = a.castAudioPct
+			}
+			a.castAudioMuted = true
+		} else {
+			a.castAudioMuted = false
+			if targetPct <= 0 {
+				targetPct = a.castAudioLastNonZeroPct
+				if targetPct <= 0 {
+					targetPct = 100
+				}
+				a.castAudioPct = targetPct
+			}
+		}
+		a.castAudioUserSet = true
+		seq := a.castAudioSeq.Add(1)
+		setHook := a.setAppAudioHook
+		disableLaunch := a.disableNativeLaunch
+		a.mu.Unlock()
+
+		a.post(func() {
+			a.castAudioPctSig.Set(targetPct)
+			a.castAudioMutedSig.Set(nextMuted)
+		})
+		msg := "已取消投屏静音"
+		if nextMuted {
+			msg = "已静音投屏窗口"
+		}
+		a.setFooter("info", msg)
+		a.applyProcessAudioAsync(seq, serial, pids, targetPct, nextMuted, setHook, disableLaunch)
+		return
+	}
 	disable := a.disableDeviceActions
 	prev := a.lastQuickState
 	volMin, volMax := prev.VolumeMin, prev.VolumeMax
@@ -2408,12 +2563,9 @@ func (a *App) MediaPlayPauseAsync() {
 // SleepDeviceAsync stops keep-unlocked (if active) and puts the active device to sleep via KEYCODE_SLEEP.
 func (a *App) SleepDeviceAsync() {
 	a.mu.Lock()
-	if len(a.sessions) > 0 {
-		a.keepUnlockedOverride = -1
-	} else {
-		a.keepUnlockedOverride = 0
-	}
 	cancel := a.stopKeepUnlockedLocked()
+	a.lastQuickState.PhysicalScreenKnown = true
+	a.lastQuickState.PhysicalScreenOff = true
 	a.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -2421,8 +2573,93 @@ func (a *App) SleepDeviceAsync() {
 	a.post(func() {
 		a.keepUnlockedActive.Set(false)
 		a.keepUnlockedRemainMin.Set(0)
+		a.physicalScreenOff.Set(true)
 	})
 	a.runDeviceQuickAction("info", "已发送锁屏休眠指令", "发送锁屏休眠失败", scrcpy.SleepDevice)
+}
+
+// TogglePhysicalScreenOffAsync immediately turns the phone's physical screen off or back on without locking.
+func (a *App) TogglePhysicalScreenOffAsync() {
+	a.mu.Lock()
+	quitting := a.quitting.Load()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.activeKeepUnlockedSerialLocked()
+	hook := a.setPhysicalDisplayPowerHook
+	disable := a.disableDeviceActions
+	a.mu.Unlock()
+
+	if quitting || !connected {
+		a.setFooter("info", "请先连接手机")
+		return
+	}
+	if !a.physicalScreenBusy.CompareAndSwap(false, true) {
+		return
+	}
+
+	wantOff := !a.physicalScreenOff.Peek()
+	a.mu.Lock()
+	a.lastQuickState.PhysicalScreenKnown = true
+	a.lastQuickState.PhysicalScreenOff = wantOff
+	a.mu.Unlock()
+
+	if hook == nil && disable {
+		a.physicalScreenBusy.Store(false)
+		a.post(func() {
+			a.physicalScreenOff.Set(wantOff)
+			a.physicalScreenPending.Set(false)
+		})
+		if wantOff {
+			if a.keepUnlockedActive.Peek() {
+				a.setFooter("info", "已熄灭手机屏幕（未锁屏，再点可亮屏）")
+			} else {
+				a.setFooter("info", "已熄灭手机屏幕（未开防锁屏时仍按系统时间自动锁屏）")
+			}
+		} else {
+			a.setFooter("info", "已点亮手机屏幕")
+		}
+		return
+	}
+
+	a.post(func() {
+		a.physicalScreenOff.Set(wantOff)
+		a.physicalScreenPending.Set(true)
+	})
+
+	go func() {
+		defer a.physicalScreenBusy.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		var err error
+		if hook != nil {
+			err = hook(ctx, serial, wantOff)
+		} else {
+			err = scrcpy.SetPhysicalDisplayPower(ctx, a.paths, serial, wantOff)
+		}
+		if err != nil {
+			a.mu.Lock()
+			a.lastQuickState.PhysicalScreenKnown = true
+			a.lastQuickState.PhysicalScreenOff = !wantOff
+			a.mu.Unlock()
+			a.post(func() {
+				a.physicalScreenOff.Set(!wantOff)
+				a.physicalScreenPending.Set(false)
+			})
+			a.setFooter("error", err.Error())
+			return
+		}
+		a.post(func() {
+			a.physicalScreenPending.Set(false)
+		})
+		if wantOff {
+			if a.keepUnlockedActive.Peek() {
+				a.setFooter("info", "已熄灭手机屏幕（未锁屏，再点可亮屏）")
+			} else {
+				a.setFooter("info", "已熄灭手机屏幕（未开防锁屏时仍按系统时间自动锁屏）")
+			}
+		} else {
+			a.setFooter("info", "已点亮手机屏幕")
+		}
+	}()
 }
 
 func (a *App) activeKeepUnlockedSerialLocked() string {
@@ -2437,13 +2674,6 @@ func (a *App) activeKeepUnlockedSerialLocked() string {
 	return a.selectedSerial
 }
 
-func (a *App) defaultKeepUnlockedTempMinutesLocked() int {
-	if m := config.NormalizeKeepUnlockedMinutes(a.cfg.Defaults.KeepUnlockedMinutes); m > 0 {
-		return m
-	}
-	return 30
-}
-
 func (a *App) stopKeepUnlockedLocked() context.CancelFunc {
 	cancel := a.keepUnlockedCancel
 	a.keepUnlockedCancel = nil
@@ -2451,7 +2681,6 @@ func (a *App) stopKeepUnlockedLocked() context.CancelFunc {
 	a.keepUnlockedSerial = ""
 	a.keepUnlockedUntil = time.Time{}
 	a.keepUnlockedMins = 0
-	a.keepUnlockedHadSession = false
 	return cancel
 }
 
@@ -2469,17 +2698,17 @@ func (a *App) StopKeepUnlocked(notify bool) {
 		a.keepUnlockedRemainMin.Set(0)
 	})
 	if notify && hadActive {
-		a.setFooter("info", "已关闭息屏防锁屏")
+		a.setFooter("info", "已关闭防锁屏")
 	}
 }
 
-func (a *App) startKeepUnlockedLocked(serial string, minutes int, hadSession bool, notifyStart bool) {
+func (a *App) startKeepUnlockedLocked(serial string, minutes int, notifyMsg string) {
 	if prev := a.stopKeepUnlockedLocked(); prev != nil {
 		prev()
 	}
-	mins := config.NormalizeKeepUnlockedMinutes(minutes)
-	if mins <= 0 {
-		mins = 30
+	mins := minutes
+	if mins <= 0 || mins > scrcpy.DefaultKeepUnlockedMinutes {
+		mins = scrcpy.DefaultKeepUnlockedMinutes
 	}
 	dur := time.Duration(mins) * time.Minute
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2490,7 +2719,6 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, hadSession boo
 	a.keepUnlockedSerial = serial
 	a.keepUnlockedUntil = until
 	a.keepUnlockedMins = mins
-	a.keepUnlockedHadSession = hadSession
 
 	hook := a.keepUnlockedHook
 	disableDev := a.disableDeviceActions
@@ -2513,12 +2741,8 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, hadSession boo
 			a.keepUnlockedActive.Set(true)
 			a.keepUnlockedRemainMin.Set(mins)
 		})
-		if notifyStart {
-			if a.inputDeviceLocked.Peek() {
-				a.setFooter("info", fmt.Sprintf("已开启息屏防锁屏（%d分钟）；请先解锁一次手机后生效", mins))
-			} else {
-				a.setFooter("info", fmt.Sprintf("已开启息屏防锁屏（%d分钟，不改系统设置）", mins))
-			}
+		if notifyMsg != "" {
+			a.setFooter("info", notifyMsg)
 		}
 	}
 
@@ -2549,10 +2773,13 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, hadSession boo
 			}
 		}()
 
-		var err error
+		var (
+			endedByLock bool
+			err         error
+		)
 		switch {
 		case hook != nil:
-			err = hook(ctx, serial, dur, onAcquired)
+			endedByLock, err = hook(ctx, serial, dur, onAcquired)
 		case disableDev:
 			onAcquired()
 			timer := time.NewTimer(dur)
@@ -2562,7 +2789,7 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, hadSession boo
 			}
 			timer.Stop()
 		default:
-			err = scrcpy.RunKeepUnlocked(ctx, pathsRef, serial, dur, onAcquired)
+			endedByLock, err = scrcpy.RunKeepUnlocked(ctx, pathsRef, serial, dur, onAcquired)
 		}
 		close(tickDone)
 
@@ -2574,9 +2801,9 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, hadSession boo
 			a.keepUnlockedSerial = ""
 			a.keepUnlockedUntil = time.Time{}
 			a.keepUnlockedMins = 0
-			a.keepUnlockedHadSession = false
-			if !wasCanceled && err == nil {
-				a.keepUnlockedOverride = 0
+			if !wasCanceled && err == nil && endedByLock {
+				a.lastQuickState.PhysicalScreenKnown = true
+				a.lastQuickState.PhysicalScreenOff = true
 			}
 		}
 		a.mu.Unlock()
@@ -2591,27 +2818,31 @@ func (a *App) startKeepUnlockedLocked(serial string, minutes int, hadSession boo
 			if ok {
 				a.keepUnlockedActive.Set(false)
 				a.keepUnlockedRemainMin.Set(0)
+				if !wasCanceled && err == nil && endedByLock {
+					a.physicalScreenOff.Set(true)
+				}
 			}
 		})
 		if !wasCanceled {
-			if err != nil {
-				a.setFooter("error", "开启息屏防锁屏失败："+err.Error())
-			} else {
-				a.setFooter("info", "息屏防锁屏定时已结束，手机将恢复自动锁屏")
+			switch {
+			case err != nil:
+				a.setFooter("error", "开启防锁屏失败："+err.Error())
+			case endedByLock:
+				a.setFooter("info", "手机已锁屏，防锁屏已自动失效")
+			default:
+				a.setFooter("info", "防锁屏兜底时长已结束，已恢复自动锁屏")
 			}
 		}
 	}()
 }
 
-// ToggleKeepUnlockedTempAsync temporarily enables or disables keep-unlocked WakeLock protection on the active phone.
-func (a *App) ToggleKeepUnlockedTempAsync() {
+// ToggleKeepUnlockedAsync enables one-shot 3h WakeLock protection (auto-invalidated on lock) or stops it.
+func (a *App) ToggleKeepUnlockedAsync() {
 	a.mu.Lock()
-	if a.keepUnlockedCancel != nil {
-		if len(a.sessions) > 0 {
-			a.keepUnlockedOverride = -1
-		} else {
-			a.keepUnlockedOverride = 0
-		}
+	active := a.keepUnlockedCancel != nil
+	quitting := a.quitting.Load()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	if active {
 		cancel := a.stopKeepUnlockedLocked()
 		a.mu.Unlock()
 		if cancel != nil {
@@ -2621,19 +2852,26 @@ func (a *App) ToggleKeepUnlockedTempAsync() {
 			a.keepUnlockedActive.Set(false)
 			a.keepUnlockedRemainMin.Set(0)
 		})
-		a.setFooter("info", "已关闭息屏防锁屏")
+		a.setFooter("info", "已关闭防锁屏")
 		return
 	}
-	if a.quitting.Load() || a.lastDevice.State != scrcpy.StateConnected {
+	if quitting || !connected {
 		a.mu.Unlock()
 		a.setFooter("info", "请先连接手机")
 		return
 	}
 	serial := a.activeKeepUnlockedSerialLocked()
-	mins := a.defaultKeepUnlockedTempMinutesLocked()
-	a.keepUnlockedOverride = 1
-	a.startKeepUnlockedLocked(serial, mins, len(a.sessions) > 0, true)
+	msg := "已开启防锁屏（兜底 3 小时，手动锁屏后自动失效）"
+	if a.inputDeviceLocked.Peek() {
+		msg = "已开启防锁屏（兜底 3 小时）；请先解锁一次手机后生效"
+	}
+	a.startKeepUnlockedLocked(serial, scrcpy.DefaultKeepUnlockedMinutes, msg)
 	a.mu.Unlock()
+}
+
+// ToggleKeepUnlockedTempAsync delegates to ToggleKeepUnlockedAsync.
+func (a *App) ToggleKeepUnlockedTempAsync() {
+	a.ToggleKeepUnlockedAsync()
 }
 
 func (a *App) syncKeepUnlocked() {
@@ -2642,7 +2880,6 @@ func (a *App) syncKeepUnlocked() {
 	connected := a.lastDevice.State == scrcpy.StateConnected
 	if quitting || !connected {
 		cancel := a.stopKeepUnlockedLocked()
-		a.keepUnlockedOverride = 0
 		a.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -2650,60 +2887,20 @@ func (a *App) syncKeepUnlocked() {
 		a.post(func() {
 			a.keepUnlockedActive.Set(false)
 			a.keepUnlockedRemainMin.Set(0)
+			a.physicalScreenOff.Set(false)
+			a.physicalScreenPending.Set(false)
 		})
 		return
 	}
 
-	hasSessions := len(a.sessions) > 0
 	active := a.keepUnlockedCancel != nil
-	if hasSessions && active {
-		a.keepUnlockedHadSession = true
-	}
-
-	if !hasSessions {
-		if active && (a.keepUnlockedHadSession || a.keepUnlockedOverride != 1) {
-			cancel := a.stopKeepUnlockedLocked()
-			a.keepUnlockedOverride = 0
-			a.mu.Unlock()
-			if cancel != nil {
-				cancel()
-			}
-			a.post(func() {
-				a.keepUnlockedActive.Set(false)
-				a.keepUnlockedRemainMin.Set(0)
-			})
-			return
-		}
-		if !active {
-			a.keepUnlockedOverride = 0
-		}
-		a.mu.Unlock()
-		return
-	}
-
 	wantSerial := a.activeKeepUnlockedSerialLocked()
-	defMins := config.NormalizeKeepUnlockedMinutes(a.cfg.Defaults.KeepUnlockedMinutes)
-	if active {
-		if wantSerial != a.keepUnlockedSerial {
-			mins := defMins
-			if mins <= 0 || a.keepUnlockedOverride == 1 {
-				if rem := scrcpy.ComputeKeepUnlockedRemainingMinutes(a.keepUnlockedUntil, time.Now()); rem > 0 {
-					mins = config.NormalizeKeepUnlockedMinutes(a.keepUnlockedMins)
-					if mins <= 0 {
-						mins = a.defaultKeepUnlockedTempMinutesLocked()
-					}
-				} else {
-					mins = a.defaultKeepUnlockedTempMinutesLocked()
-				}
-			}
-			a.startKeepUnlockedLocked(wantSerial, mins, true, false)
+	if active && wantSerial != "" && wantSerial != a.keepUnlockedSerial {
+		rem := scrcpy.ComputeKeepUnlockedRemainingMinutes(a.keepUnlockedUntil, time.Now())
+		if rem <= 0 {
+			rem = scrcpy.DefaultKeepUnlockedMinutes
 		}
-		a.mu.Unlock()
-		return
-	}
-
-	if a.keepUnlockedOverride != -1 && defMins > 0 {
-		a.startKeepUnlockedLocked(wantSerial, defMins, true, false)
+		a.startKeepUnlockedLocked(wantSerial, rem, "")
 	}
 	a.mu.Unlock()
 }
@@ -2810,12 +3007,20 @@ func (a *App) RefreshInputLockStateAsync() {
 	}()
 }
 
-// SendTextToActiveScrcpy copies text to the host clipboard and triggers lock-aware paste or key injection into the active scrcpy window.
-func (a *App) SendTextToActiveScrcpy(raw string) bool {
-	return a.submitTextToActiveScrcpy(raw, nil)
+// ToggleInputPinned toggles pin mode on the Quick Chinese Input flyout so it stays open for continuous typing.
+func (a *App) ToggleInputPinned() {
+	next := !a.inputPinned.Peek()
+	a.post(func() {
+		a.inputPinned.Set(next)
+	})
 }
 
-func (a *App) submitTextToActiveScrcpy(raw string, onClear func()) bool {
+// SendTextToActiveScrcpy copies text to the host clipboard and triggers lock-aware paste or key injection into the active scrcpy window.
+func (a *App) SendTextToActiveScrcpy(raw string) bool {
+	return a.submitTextToActiveScrcpy(raw, nil, nil)
+}
+
+func (a *App) submitTextToActiveScrcpy(raw string, onClear func(), onRefocus func()) bool {
 	text := strings.TrimRight(raw, "\r\n")
 	if strings.TrimSpace(text) == "" {
 		return false
@@ -2858,11 +3063,16 @@ func (a *App) submitTextToActiveScrcpy(raw string, onClear func()) bool {
 	}
 
 	if !hasTarget {
+		pinned := a.inputPinned.Peek()
 		a.inputNotice.Set("")
 		if onClear != nil {
 			onClear()
 		}
-		a.CloseFloatingFlyout()
+		if !pinned {
+			a.CloseFloatingFlyout()
+		} else if onRefocus != nil {
+			onRefocus()
+		}
 		a.submittingInput.Store(false)
 		a.setFooter("info", "已复制到剪贴板（打开投屏窗口后按 Alt+V 粘贴）")
 		return true
@@ -2885,6 +3095,7 @@ func (a *App) submitTextToActiveScrcpy(raw string, onClear func()) bool {
 		if known {
 			a.inputDeviceLocked.Set(locked)
 		}
+		pinned := a.inputPinned.Peek()
 		a.inputNotice.Set("")
 		a.inputSubmitting.Set(false)
 		if onClear != nil {
@@ -2892,7 +3103,9 @@ func (a *App) submitTextToActiveScrcpy(raw string, onClear func()) bool {
 		}
 
 		if pasteHook != nil || injectHook != nil {
-			a.CloseFloatingFlyout()
+			if !pinned {
+				a.CloseFloatingFlyout()
+			}
 			a.submittingInput.Store(false)
 			if useKeyInject {
 				if injectHook != nil && injectHook(target.HWND, target.PID) {
@@ -2907,12 +3120,30 @@ func (a *App) submitTextToActiveScrcpy(raw string, onClear func()) bool {
 					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+V 粘贴")
 				}
 			}
+			if pinned && onRefocus != nil {
+				onRefocus()
+			}
 			return true
 		}
 
-		// Transfer foreground permission to the scrcpy window before closing our flyout.
+		var (
+			fly     *mygo.Window
+			flyHWND uintptr
+		)
+		if pinned {
+			a.mu.Lock()
+			fly = a.floatingFlyout
+			a.mu.Unlock()
+			if fly != nil {
+				flyHWND = fly.NativeHandle()
+			}
+		}
+
+		// Transfer foreground permission to the scrcpy window before pasting.
 		scrcpy.FocusWindow(target.HWND, target.PID)
-		a.CloseFloatingFlyout()
+		if !pinned {
+			a.CloseFloatingFlyout()
+		}
 
 		hwnd, pid := target.HWND, target.PID
 		go func() {
@@ -2923,12 +3154,29 @@ func (a *App) submitTextToActiveScrcpy(raw string, onClear func()) bool {
 				} else {
 					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+Shift+V 输入")
 				}
-				return
-			}
-			if scrcpy.FocusAndPasteToWindow(hwnd, pid) {
-				a.setFooter("success", "已粘贴到 "+label)
 			} else {
-				a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+V 粘贴")
+				if scrcpy.FocusAndPasteToWindow(hwnd, pid) {
+					a.setFooter("success", "已粘贴到 "+label)
+				} else {
+					a.setFooter("info", "已复制到剪贴板，请在投屏窗口按 Alt+V 粘贴")
+				}
+			}
+			if pinned && fly != nil {
+				time.Sleep(90 * time.Millisecond)
+				a.post(func() {
+					a.mu.Lock()
+					stillSame := a.flyoutSeq == flyoutSeq && a.floatingFlyout == fly
+					a.mu.Unlock()
+					if stillSame && fly.IsVisible() && a.inputPinned.Peek() {
+						if flyHWND != 0 {
+							scrcpy.RefocusWindow(flyHWND)
+						}
+						fly.Focus()
+						if onRefocus != nil {
+							onRefocus()
+						}
+					}
+				})
 			}
 		}()
 		return true
@@ -3254,6 +3502,7 @@ func (a *App) syncSessionsOnMain() {
 	})
 	a.SyncFloatingBarVisibility()
 	a.syncKeepUnlocked()
+	a.syncCastAudioStateOnMain()
 }
 
 func (a *App) findRunningSessionLocked(serial, pkg string) (RunningSession, bool) {
@@ -3400,10 +3649,6 @@ func (a *App) CloseAllSessions(forceStopApps bool) {
 		a.CloseSession(id, forceStopApps)
 	}
 	a.StopAllAudioRelays()
-	a.mu.Lock()
-	a.keepUnlockedOverride = 0
-	a.mu.Unlock()
-	a.StopKeepUnlocked(false)
 }
 
 // ForceStopPackageAsync stops an Android app's background process via `am force-stop`.
@@ -3697,18 +3942,309 @@ func sameAudioDevice(a, b string) bool {
 	return ca == "" || cb == "" || ca == cb
 }
 
-func (a *App) hasActiveAudioOwnerLocked(serial string) bool {
+func (a *App) activeAudioOwnerPIDsLocked(serial string) ([]int, bool) {
+	var pids []int
+	seen := make(map[int]struct{})
+	active := false
+	addPID := func(pid int) {
+		if pid <= 0 {
+			return
+		}
+		if _, exists := seen[pid]; exists {
+			return
+		}
+		seen[pid] = struct{}{}
+		pids = append(pids, pid)
+	}
 	for _, s := range a.sessions {
 		if s.HasAudio && sameAudioDevice(s.Serial, serial) {
-			return true
+			active = true
+			addPID(s.PID)
 		}
 	}
 	for _, r := range a.audioRelays {
 		if r != nil && sameAudioDevice(r.Serial, serial) {
+			active = true
+			addPID(r.PID)
+		}
+	}
+	return pids, active
+}
+
+func (a *App) hasActiveAudioOwnerLocked(serial string) bool {
+	_, active := a.activeAudioOwnerPIDsLocked(serial)
+	return active
+}
+
+func (a *App) hasAnyAudioDemandLocked(serial string) bool {
+	if a.hasActiveAudioOwnerLocked(serial) {
+		return true
+	}
+	for _, s := range a.sessions {
+		if s.WantsAudio && sameAudioDevice(s.Serial, serial) {
 			return true
 		}
 	}
 	return false
+}
+
+func (a *App) syncCastAudioStateOnMain() {
+	a.mu.Lock()
+	_, active := a.activeAudioOwnerPIDsLocked(a.selectedSerial)
+	anyDemand := a.hasAnyAudioDemandLocked(a.selectedSerial)
+	pct := a.castAudioPct
+	muted := a.castAudioMuted
+	var cancel context.CancelFunc
+	if !active && !anyDemand {
+		cancel = a.castAudioSyncCancel
+		a.castAudioSyncCancel = nil
+		a.castAudioUserSet = false
+		a.castAudioPending.Store(false)
+	}
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.post(func() {
+		a.castAudioActive.Set(active)
+		a.castAudioPctSig.Set(pct)
+		a.castAudioMutedSig.Set(muted)
+	})
+}
+
+func (a *App) applyProcessAudioAsync(
+	seq int64,
+	serial string,
+	pids []int,
+	pct int,
+	muted bool,
+	setHook func([]int, int, bool) bool,
+	disableLaunch bool,
+) {
+	if setHook != nil {
+		setHook(pids, pct, muted)
+		return
+	}
+	if disableLaunch {
+		return
+	}
+	a.castAudioPending.Store(true)
+	go func() {
+		defer func() {
+			if a.castAudioSeq.Load() == seq {
+				a.castAudioPending.Store(false)
+			}
+		}()
+		delays := []time.Duration{0, 250 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond}
+		for _, delay := range delays {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			if a.castAudioSeq.Load() != seq || a.quitting.Load() {
+				return
+			}
+			a.mu.Lock()
+			curPIDs, active := a.activeAudioOwnerPIDsLocked(serial)
+			a.mu.Unlock()
+			if !active {
+				return
+			}
+			targetPIDs := curPIDs
+			if len(targetPIDs) == 0 {
+				targetPIDs = pids
+			}
+			if len(targetPIDs) > 0 && scrcpy.SetProcessAudioVolume(targetPIDs, pct, muted) {
+				return
+			}
+		}
+	}()
+}
+
+func (a *App) triggerCastAudioSync(serial string) {
+	if a.quitting.Load() {
+		return
+	}
+	a.mu.Lock()
+	if prevCancel := a.castAudioSyncCancel; prevCancel != nil {
+		prevCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.castAudioSyncCancel = cancel
+	disableLaunch := a.disableNativeLaunch
+	disableActions := a.disableDeviceActions
+	boostHook := a.boostRemoteSubmixHook
+	queryHook := a.queryAppAudioHook
+	setHook := a.setAppAudioHook
+	a.mu.Unlock()
+
+	runAttempt := func(attemptCtx context.Context, submixDone, wasapiDone *bool) {
+		if !*submixDone {
+			if boostHook != nil {
+				if res, err := boostHook(attemptCtx, serial); err == nil && res.Active && res.Applied {
+					*submixDone = true
+					a.mu.Lock()
+					a.lastSubmixBoostAt = time.Now()
+					a.mu.Unlock()
+				}
+			} else if !disableActions {
+				if res, err := scrcpy.EnsureRemoteSubmixFullVolume(attemptCtx, a.paths, serial); err == nil && res.Active && res.Applied {
+					*submixDone = true
+					a.mu.Lock()
+					a.lastSubmixBoostAt = time.Now()
+					a.mu.Unlock()
+				}
+			} else {
+				*submixDone = true
+			}
+		}
+
+		if !*wasapiDone {
+			a.mu.Lock()
+			pids, active := a.activeAudioOwnerPIDsLocked(serial)
+			userSet := a.castAudioUserSet
+			desiredPct := a.castAudioPct
+			desiredMuted := a.castAudioMuted
+			seq := a.castAudioSeq.Load()
+			a.mu.Unlock()
+			if !active {
+				*wasapiDone = true
+				return
+			}
+			if userSet {
+				if setHook != nil {
+					if setHook(pids, desiredPct, desiredMuted) {
+						*wasapiDone = true
+					}
+				} else if !disableLaunch && len(pids) > 0 {
+					if scrcpy.SetProcessAudioVolume(pids, desiredPct, desiredMuted) {
+						*wasapiDone = true
+					}
+				} else {
+					*wasapiDone = true
+				}
+				return
+			}
+
+			var st scrcpy.AppAudioState
+			if queryHook != nil {
+				st = queryHook(pids)
+			} else if !disableLaunch && len(pids) > 0 {
+				st = scrcpy.QueryProcessAudioState(pids)
+			} else {
+				*wasapiDone = true
+				return
+			}
+			if st.Found {
+				*wasapiDone = true
+				a.applyObservedWASAPIState(serial, st, seq)
+			}
+		}
+	}
+
+	if disableLaunch {
+		submixDone, wasapiDone := false, false
+		runAttempt(ctx, &submixDone, &wasapiDone)
+		cancel()
+		return
+	}
+
+	go func() {
+		defer cancel()
+		submixDone, wasapiDone := false, false
+		delays := []time.Duration{450 * time.Millisecond, 850 * time.Millisecond, 1300 * time.Millisecond}
+		for _, d := range delays {
+			timer := time.NewTimer(d)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			attemptCtx, attemptCancel := context.WithTimeout(ctx, 5*time.Second)
+			runAttempt(attemptCtx, &submixDone, &wasapiDone)
+			attemptCancel()
+			if submixDone && wasapiDone {
+				return
+			}
+		}
+	}()
+}
+
+func (a *App) applyObservedWASAPIState(serial string, st scrcpy.AppAudioState, seq int64) {
+	if !st.Found || a.castAudioPending.Load() || a.castAudioSeq.Load() != seq {
+		return
+	}
+	a.mu.Lock()
+	if a.castAudioPending.Load() || a.castAudioSeq.Load() != seq || !sameAudioDevice(a.selectedSerial, serial) {
+		a.mu.Unlock()
+		return
+	}
+	a.castAudioPct = st.VolumePct
+	a.castAudioMuted = st.Muted
+	if !st.Muted && st.VolumePct > 0 {
+		a.castAudioLastNonZeroPct = st.VolumePct
+	}
+	a.mu.Unlock()
+
+	a.post(func() {
+		if a.castAudioSeq.Load() != seq {
+			return
+		}
+		a.castAudioPctSig.Set(st.VolumePct)
+		a.castAudioMutedSig.Set(st.Muted)
+	})
+}
+
+func (a *App) refreshCastAudioFromWASAPIIfActive(serial string, seq int64) {
+	a.mu.Lock()
+	pids, active := a.activeAudioOwnerPIDsLocked(serial)
+	queryHook := a.queryAppAudioHook
+	disableLaunch := a.disableNativeLaunch
+	a.mu.Unlock()
+	if !active || a.castAudioPending.Load() || a.castAudioSeq.Load() != seq {
+		return
+	}
+	var st scrcpy.AppAudioState
+	if queryHook != nil {
+		st = queryHook(pids)
+	} else if !disableLaunch && len(pids) > 0 {
+		st = scrcpy.QueryProcessAudioState(pids)
+	}
+	if st.Found {
+		a.applyObservedWASAPIState(serial, st, seq)
+	}
+}
+
+func (a *App) reconcileCastAudioOnQuickState(serial string, qs scrcpy.DeviceQuickState, seq int64) {
+	a.refreshCastAudioFromWASAPIIfActive(serial, seq)
+
+	a.mu.Lock()
+	_, active := a.activeAudioOwnerPIDsLocked(serial)
+	disableActions := a.disableDeviceActions
+	boostHook := a.boostRemoteSubmixHook
+	needBoost := active && qs.AudioRemoteSubmix &&
+		(qs.StreamMutedFlag || qs.VolumeMuted || (qs.VolumeKnown && qs.VolumeMax > qs.VolumeMin && qs.VolumeIndex < qs.VolumeMax)) &&
+		time.Since(a.lastSubmixBoostAt) >= 4*time.Second
+	if needBoost {
+		a.lastSubmixBoostAt = time.Now()
+	}
+	a.mu.Unlock()
+	if !needBoost {
+		return
+	}
+	if boostHook != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = boostHook(ctx, serial)
+		cancel()
+		return
+	}
+	if !disableActions {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = scrcpy.EnsureRemoteSubmixFullVolume(ctx, a.paths, serial)
+		}()
+	}
 }
 
 func (a *App) reconcileAudioRelayForSerial(serial string) {
@@ -3748,6 +4284,8 @@ func (a *App) reconcileAudioRelayForSerial(serial string) {
 
 		args := scrcpy.BuildAudioRelayArgs(serial)
 		if disableLaunch {
+			a.syncCastAudioStateOnMain()
+			a.triggerCastAudioSync(serial)
 			if trackMock && hook != nil {
 				hook("start", serial, slices.Clone(args))
 			}
@@ -3761,6 +4299,7 @@ func (a *App) reconcileAudioRelayForSerial(serial string) {
 					delete(a.audioRelays, key)
 				}
 				a.mu.Unlock()
+				a.syncCastAudioStateOnMain()
 			},
 		})
 		if startErr != nil {
@@ -3769,6 +4308,7 @@ func (a *App) reconcileAudioRelayForSerial(serial string) {
 				delete(a.audioRelays, key)
 			}
 			a.mu.Unlock()
+			a.syncCastAudioStateOnMain()
 			return
 		}
 		if proc != nil {
@@ -3781,9 +4321,12 @@ func (a *App) reconcileAudioRelayForSerial(serial string) {
 			a.mu.Unlock()
 			if !stillWanted {
 				_ = proc.Kill()
+				a.syncCastAudioStateOnMain()
 				return
 			}
 		}
+		a.syncCastAudioStateOnMain()
+		a.triggerCastAudioSync(serial)
 		if hook != nil {
 			hook("start", serial, slices.Clone(args))
 		}
@@ -3799,6 +4342,7 @@ func (a *App) reconcileAudioRelayForSerial(serial string) {
 		if killFn != nil {
 			_ = killFn()
 		}
+		a.syncCastAudioStateOnMain()
 		if hook != nil {
 			hook("stop", relaySerial, nil)
 		}
@@ -3829,6 +4373,7 @@ func (a *App) StopAllAudioRelays() {
 			hook("stop", r.Serial, nil)
 		}
 	}
+	a.syncCastAudioStateOnMain()
 }
 
 func (a *App) launchManaged(args []string, label, pkg, serial string, stopOnClose, isMirror, hasAudio, wantsAudio bool, winOpts scrcpy.WindowAdjustOptions) {
@@ -3880,6 +4425,18 @@ func (a *App) launchManaged(args []string, label, pkg, serial string, stopOnClos
 			})
 			a.mu.Unlock()
 			a.syncSessionsOnMain()
+			if hasAudio {
+				a.triggerCastAudioSync(serial)
+			}
+		}
+		if slices.Contains(args, "-S") || slices.Contains(args, "--turn-screen-off") {
+			a.mu.Lock()
+			a.lastQuickState.PhysicalScreenKnown = true
+			a.lastQuickState.PhysicalScreenOff = true
+			a.mu.Unlock()
+			a.post(func() {
+				a.physicalScreenOff.Set(true)
+			})
 		}
 		return
 	}
@@ -4009,8 +4566,20 @@ func (a *App) launchManaged(args []string, label, pkg, serial string, stopOnClos
 				break
 			}
 		}
+		if slices.Contains(args, "-S") || slices.Contains(args, "--turn-screen-off") {
+			a.lastQuickState.PhysicalScreenKnown = true
+			a.lastQuickState.PhysicalScreenOff = true
+		}
 		a.mu.Unlock()
 		a.syncSessionsOnMain()
+		if hasAudio {
+			a.triggerCastAudioSync(serial)
+		}
+		if slices.Contains(args, "-S") || slices.Contains(args, "--turn-screen-off") {
+			a.post(func() {
+				a.physicalScreenOff.Set(true)
+			})
+		}
 	}
 
 	if exitAfterLaunch {
@@ -4367,31 +4936,15 @@ func (a *App) SaveSettings(defaults config.DefaultsConfig) error {
 	themeMode := a.cfg.Defaults.Theme
 	floatingMode := a.cfg.Defaults.FloatingBarMode
 	globalHotkey := a.cfg.Defaults.GlobalHotkey
-	keepUnlockedMins := a.cfg.Defaults.KeepUnlockedMinutes
 	connected := a.lastDevice.State == scrcpy.StateConnected
 	serial := a.selectedSerial
 	forward := a.cfg.Defaults.ForwardNotifications
 	unread := a.unreadRegularCount
 	disableActions := a.disableDeviceActions
 	err := config.Save(a.paths, a.cfg)
-	var stopKeepCancel context.CancelFunc
-	if err == nil {
-		a.keepUnlockedOverride = 0
-		if a.keepUnlockedCancel != nil {
-			if keepUnlockedMins <= 0 {
-				stopKeepCancel = a.stopKeepUnlockedLocked()
-			} else if len(a.sessions) > 0 && a.keepUnlockedMins != keepUnlockedMins {
-				targetSerial := a.activeKeepUnlockedSerialLocked()
-				a.startKeepUnlockedLocked(targetSerial, keepUnlockedMins, true, false)
-			}
-		}
-	}
 	a.mu.Unlock()
 	if err != nil {
 		return err
-	}
-	if stopKeepCancel != nil {
-		stopKeepCancel()
 	}
 
 	a.post(func() {
@@ -4399,11 +4952,6 @@ func (a *App) SaveSettings(defaults config.DefaultsConfig) error {
 		a.themeMode.Set(themeMode)
 		a.floatingBarMode.Set(floatingMode)
 		a.globalHotkey.Set(globalHotkey)
-		a.keepUnlockedDefaultMin.Set(keepUnlockedMins)
-		if stopKeepCancel != nil {
-			a.keepUnlockedActive.Set(false)
-			a.keepUnlockedRemainMin.Set(0)
-		}
 	})
 	if mygo.App.IsReady() {
 		mygo.Theme.SetSource(themeSource)

@@ -84,7 +84,6 @@ func Normalize(cfg *AppConfig) {
 		imePolicy = DefaultDisplayIMEPolicy
 	}
 	cfg.Defaults.DisplayIMEPolicy = imePolicy
-	cfg.Defaults.KeepUnlockedMinutes = NormalizeKeepUnlockedMinutes(cfg.Defaults.KeepUnlockedMinutes)
 
 	if cfg.Apps == nil {
 		cfg.Apps = []AppEntry{}

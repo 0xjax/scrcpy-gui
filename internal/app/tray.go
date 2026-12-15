@@ -223,8 +223,15 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 	qs := a.lastQuickState
 	floatMode := normalizeFloatingBarMode(a.cfg.Defaults.FloatingBarMode)
 	sessions := append([]RunningSession(nil), a.sessions...)
+	_, castAudio := a.activeAudioOwnerPIDsLocked(a.selectedSerial)
+	castMuted := a.castAudioMuted || a.castAudioPct <= 0
 	a.mu.Unlock()
 	connected := dev.State == scrcpy.StateConnected
+	keepUnlocked := a.keepUnlockedActive.Peek()
+	keepLabel := "防锁屏"
+	if keepUnlocked {
+		keepLabel = "防锁屏 (" + scrcpy.FormatKeepUnlockedRemaining(a.keepUnlockedRemainMin.Peek()) + ")"
+	}
 
 	if len(sessions) > 0 {
 		taskSub := make([]*mygo.MenuItem, 0, len(sessions)+2)
@@ -254,6 +261,19 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 			Icon:    micoLayers,
 			Submenu: taskSub,
 		}, mygo.Separator())
+	}
+
+	muteLabel := "静音 / 取消静音"
+	volDownLabel := "音量 -"
+	volUpLabel := "音量 +"
+	volChecked := qs.VolumeMuted
+	volDisabled := !connected
+	if castAudio {
+		muteLabel = "投屏静音"
+		volDownLabel = "投屏音量 -"
+		volUpLabel = "投屏音量 +"
+		volChecked = castMuted
+		volDisabled = false
 	}
 
 	items = append(items,
@@ -325,24 +345,24 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 				},
 				mygo.Separator(),
 				{
-					Label:    "静音 / 取消静音",
+					Label:    muteLabel,
 					Type:     mygo.MenuItemCheckbox,
-					Checked:  qs.VolumeMuted,
-					Disabled: !connected,
+					Checked:  volChecked,
+					Disabled: volDisabled,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.ToggleMuteAsync()
 					},
 				},
 				{
-					Label:    "音量 -",
-					Disabled: !connected,
+					Label:    volDownLabel,
+					Disabled: volDisabled,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.AdjustVolumeAsync(-1)
 					},
 				},
 				{
-					Label:    "音量 +",
-					Disabled: !connected,
+					Label:    volUpLabel,
+					Disabled: volDisabled,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.AdjustVolumeAsync(1)
 					},
@@ -352,6 +372,26 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 					Disabled: !connected,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
 						a.MediaPlayPauseAsync()
+					},
+				},
+				{
+					Label:    "物理息屏（不锁屏）",
+					Icon:     micoMoon,
+					Type:     mygo.MenuItemCheckbox,
+					Checked:  qs.PhysicalScreenOff,
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.TogglePhysicalScreenOffAsync()
+					},
+				},
+				{
+					Label:    keepLabel,
+					Icon:     micoUnlock,
+					Type:     mygo.MenuItemCheckbox,
+					Checked:  keepUnlocked,
+					Disabled: !connected,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						a.ToggleKeepUnlockedAsync()
 					},
 				},
 				{

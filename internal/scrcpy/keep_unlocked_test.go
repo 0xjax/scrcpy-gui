@@ -26,3 +26,25 @@ func TestComputeKeepUnlockedRemainingMinutes(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatKeepUnlockedRemaining(t *testing.T) {
+	cases := []struct {
+		mins int
+		want string
+	}{
+		{-5, "1分"},
+		{0, "1分"},
+		{1, "1分"},
+		{59, "59分"},
+		{60, "1h"},
+		{90, "1h30m"},
+		{180, "3h"},
+		{185, "3h05m"},
+		{360, "6h"},
+	}
+	for _, tc := range cases {
+		if got := FormatKeepUnlockedRemaining(tc.mins); got != tc.want {
+			t.Fatalf("FormatKeepUnlockedRemaining(%d) = %q, want %q", tc.mins, got, tc.want)
+		}
+	}
+}

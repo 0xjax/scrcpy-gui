@@ -1270,7 +1270,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							})
 					})
 
-					// Single-row symmetrical native-step Media Volume bar + Mute chip (non-main-screen)
+					// Single-row symmetrical Media Volume bar + Mute chip (switches to Windows scrcpy per-app volume while casting audio)
 					curVolLevel := func() int {
 						qs := a.quickState.Get()
 						if qs.VolumeMuted || !qs.VolumeKnown {
@@ -1278,8 +1278,31 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 						}
 						return scrcpy.VolumeLevelForIndex(qs.VolumeIndex, qs.VolumeMin, qs.VolumeMax)
 					}
+					curCastVolPct := func() int {
+						if a.castAudioMutedSig.Get() {
+							return 0
+						}
+						return a.castAudioPctSig.Get()
+					}
+					isVolZeroOrMuted := func() bool {
+						if a.castAudioActive.Get() {
+							return curCastVolPct() <= 0
+						}
+						qs := a.quickState.Get()
+						return qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0)
+					}
 					ui.Row().Style(discreteControlCardStyle).Children(func() {
 						ui.Icon(func() *ui.SVG {
+							if a.castAudioActive.Get() {
+								pct := curCastVolPct()
+								if pct <= 0 {
+									return icoVolumeMute
+								}
+								if pct < 50 {
+									return icoVolumeDown
+								}
+								return icoVolumeUp
+							}
 							qs := a.quickState.Get()
 							lvl := curVolLevel()
 							steps := volStepsMemo.Get()
@@ -1290,23 +1313,63 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 								return icoVolumeDown
 							}
 							return icoVolumeUp
-						}).Tooltip("媒体音量").Style(s.Width(14), s.Height(14), s.TextColor(func() s.Color {
-							qs := a.quickState.Get()
-							if qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0) {
+						}).Tooltip(func() string {
+							if a.castAudioActive.Get() {
+								return "投屏窗口音量（手机投屏通道已自动 100% 直通，不影响外放）"
+							}
+							return "媒体音量"
+						}).Style(s.Width(14), s.Height(14), s.TextColor(func() s.Color {
+							if isVolZeroOrMuted() {
 								return bannerWarnText
 							}
 							return s.Palette.TextMuted
 						}), s.NoShrink(true))
 
-						renderNativeVolumeStepperRow(
-							volStepsMemo,
-							curVolLevel,
-							func() bool { return !isConnected() },
-							a.StepVolume,
-							a.ScheduleSetVolumeLevel,
-						)
+						ui.Show(a.castAudioActive, func() {
+							ui.Box().
+								Tooltip("手机投屏通道自动 100% 直通（不影响外放），此处仅调节投屏窗口音量").
+								Style(
+									s.Padding(1, 5),
+									s.Radius(4),
+									s.Background(activeBg),
+									s.BorderWidth(1),
+									s.BorderColor(accentSoftBorder),
+									s.NoShrink(true),
+								).
+								Children(func() {
+									ui.Text("投屏").Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(activeTxt), s.SingleLine(true))
+								})
+						})
+
+						ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
+							ui.DynamicOn(a.castAudioActive.Get, func(castActive bool) {
+								if castActive {
+									renderDiscreteStepperRow(
+										"投屏音量",
+										"降低投屏音量",
+										"提高投屏音量",
+										0, 1,
+										curCastVolPct,
+										func() bool { return false },
+										a.StepVolume,
+										a.SetCastAudioPct,
+									)
+									return
+								}
+								renderNativeVolumeStepperRow(
+									volStepsMemo,
+									curVolLevel,
+									func() bool { return !isConnected() },
+									a.StepVolume,
+									a.ScheduleSetVolumeLevel,
+								)
+							})
+						})
 
 						ui.Text(func() string {
+							if a.castAudioActive.Get() {
+								return fmt.Sprintf("%d%%", curCastVolPct())
+							}
 							qs := a.quickState.Get()
 							steps := volStepsMemo.Get()
 							if qs.VolumeMuted {
@@ -1322,8 +1385,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							s.SingleLine(true),
 							s.FontSize(11.5),
 							s.TextColor(func() s.Color {
-								qs := a.quickState.Get()
-								if qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0) {
+								if isVolZeroOrMuted() {
 									return bannerWarnText
 								}
 								return s.Palette.TextMuted
@@ -1334,16 +1396,20 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 						ui.ButtonBase().
 							Label("静音 / 取消静音").
 							Tooltip(func() string {
-								qs := a.quickState.Get()
-								if qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0) {
+								if a.castAudioActive.Get() {
+									if isVolZeroOrMuted() {
+										return "点击取消投屏静音"
+									}
+									return "点击静音投屏窗口"
+								}
+								if isVolZeroOrMuted() {
 									return "点击取消静音"
 								}
 								return "点击静音"
 							}).
-							Disabled(func() bool { return !isConnected() }).
+							Disabled(func() bool { return !a.castAudioActive.Get() && !isConnected() }).
 							Style(s.Dynamic(func() s.Attr {
-								qs := a.quickState.Get()
-								if qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0) {
+								if isVolZeroOrMuted() {
 									return presetChipWarnActiveStyle
 								}
 								return presetChipStyle
@@ -1434,61 +1500,47 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							})
 					})
 
-					// Temporary Keep-Unlocked While Screen Off strip
-					ui.Row().Style(discreteControlCardStyle, s.Padding(5, 10)).Children(func() {
-						ui.Icon(icoUnlock).Style(s.Width(13), s.Height(13), s.TextColor(func() s.Color {
-							if a.keepUnlockedActive.Get() {
-								return accentSoftText
-							}
-							return s.Palette.TextMuted
-						}), s.NoShrink(true))
-
-						ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
-							ui.Text("息屏防锁屏").Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoShrink(true))
-							ui.Text(func() string {
-								if a.keepUnlockedActive.Get() {
-									rem := a.keepUnlockedRemainMin.Get()
-									if rem <= 0 {
-										rem = 1
-									}
-									return fmt.Sprintf("剩 %d 分钟 · 关窗恢复", rem)
+					// Immediate Physical Screen Off/On + One-Shot Keep-Unlocked strip
+					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(6)).Children(func() {
+						renderQuickTile(icoMoon, "物理息屏", "",
+							func() string {
+								if a.physicalScreenOff.Get() {
+									return "已熄灭 · 点击亮屏"
 								}
-								return "未开启 · 息屏不锁屏"
-							}).Style(s.FontSize(11), s.TextColor(func() s.Color {
-								if a.keepUnlockedActive.Get() {
-									return accentSoftText
-								}
-								return s.Palette.TextMuted
-							}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-						})
+								return "立即熄灭 · 不锁屏"
+							},
+							func() bool { return !isConnected() || a.physicalScreenPending.Get() },
+							func() bool { return a.physicalScreenOff.Get() },
+							func() { a.TogglePhysicalScreenOffAsync() },
+						)
 
 						ui.ButtonBase().
-							Label("切换息屏防锁屏").
+							Label("切换防锁屏").
 							Tooltip(func() string {
 								if a.keepUnlockedActive.Get() {
-									return "关闭息屏防锁屏，恢复手机自动锁屏"
+									return "点击关闭防锁屏（手机手动锁屏一次也会自动失效）"
 								}
-								return "开启后可防止手机息屏后自动锁屏（解锁一次即可持续粘贴中文，关窗自动恢复）"
+								return "开启防锁屏（兜底 3 小时，手机手动锁屏一次后自动失效）"
 							}).
 							Disabled(func() bool { return !isConnected() }).
 							Style(s.Dynamic(func() s.Attr {
 								if a.keepUnlockedActive.Get() {
-									return presetChipActiveStyle
+									return quickTileActiveStyle
 								}
-								return presetChipStyle
+								return quickTileStyle
 							})).
-							OnClick(func() { a.ToggleKeepUnlockedTempAsync() }).
+							OnClick(func() { a.ToggleKeepUnlockedAsync() }).
 							Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Icon(icoUnlock).Style(s.Width(14), s.Height(14), s.NoShrink(true))
+									ui.Text("防锁屏").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+								})
 								ui.Text(func() string {
 									if a.keepUnlockedActive.Get() {
-										return "关闭"
+										return fmt.Sprintf("剩 %s · 锁屏失效", scrcpy.FormatKeepUnlockedRemaining(a.keepUnlockedRemainMin.Get()))
 									}
-									mins := a.keepUnlockedDefaultMin.Get()
-									if mins <= 0 {
-										mins = 30
-									}
-									return fmt.Sprintf("开启 %d分", mins)
-								})
+									return "3h 兜底 · 锁屏失效"
+								}).Style(s.FontSize(11), s.Opacity(0.78), s.SingleLine(true))
 							})
 					})
 
@@ -2037,18 +2089,54 @@ func (a *App) renderActionBar(filteredCards *ui.Memo[[]AppCard]) {
 		ui.Spacer()
 
 		ui.ButtonBase().
-			Label("息屏启动").
-			Tooltip("开启后默认息屏启动应用和主屏 (-S)").
+			Label("手机息屏").
+			Tooltip(func() string {
+				if a.physicalScreenOff.Get() {
+					return "物理屏幕已熄灭，点击立即亮屏（未锁屏）"
+				}
+				return "立即熄灭手机物理屏幕，再点亮屏（不锁屏）"
+			}).
+			Disabled(func() bool {
+				return a.device.Get().State != scrcpy.StateConnected || a.physicalScreenPending.Get()
+			}).
 			Style(s.Dynamic(func() s.Attr {
-				if a.turnScreenOff.Get() {
+				if a.physicalScreenOff.Get() {
 					return toolbarToggleActiveStyle
 				}
 				return toolbarToggleStyle
 			})).
-			OnClick(func() { _ = a.ToggleDefaultScreenOff() }).
+			OnClick(func() { a.TogglePhysicalScreenOffAsync() }).
 			Children(func() {
 				ui.Icon(icoMoon).Style(s.Width(13), s.Height(13))
 				ui.Text("息屏").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.NoWrap(true))
+			})
+
+		ui.ButtonBase().
+			Label("防锁屏").
+			Tooltip(func() string {
+				if a.keepUnlockedActive.Get() {
+					return "点击关闭防锁屏（手机手动锁屏一次也会自动失效）"
+				}
+				return "开启防锁屏（兜底 3 小时，手机手动锁屏一次后自动失效）"
+			}).
+			Disabled(func() bool {
+				return a.device.Get().State != scrcpy.StateConnected
+			}).
+			Style(s.Dynamic(func() s.Attr {
+				if a.keepUnlockedActive.Get() {
+					return toolbarToggleActiveStyle
+				}
+				return toolbarToggleStyle
+			})).
+			OnClick(func() { a.ToggleKeepUnlockedAsync() }).
+			Children(func() {
+				ui.Icon(icoUnlock).Style(s.Width(13), s.Height(13))
+				ui.Text(func() string {
+					if a.keepUnlockedActive.Get() {
+						return "防锁 " + scrcpy.FormatKeepUnlockedRemaining(a.keepUnlockedRemainMin.Get())
+					}
+					return "防锁屏"
+				}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.NoWrap(true))
 			})
 
 		split := ui.SplitButton("镜像主屏")

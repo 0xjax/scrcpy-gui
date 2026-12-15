@@ -17,19 +17,6 @@ const DefaultKeyboardMode = "sdk"
 // DefaultDisplayIMEPolicy is the default virtual display IME policy ("", "local", "fallback", or "hide").
 const DefaultDisplayIMEPolicy = ""
 
-// DefaultKeepUnlockedMinutes is the default auto-unlock keepalive duration while screen is off (0 = disabled).
-const DefaultKeepUnlockedMinutes = 0
-
-// NormalizeKeepUnlockedMinutes coerces m to a supported preset duration in minutes (0, 15, 30, or 60).
-func NormalizeKeepUnlockedMinutes(m int) int {
-	switch m {
-	case 15, 30, 60:
-		return m
-	default:
-		return DefaultKeepUnlockedMinutes
-	}
-}
-
 // DefaultsConfig stores global launcher and scrcpy defaults matching data/apps.json.
 type DefaultsConfig struct {
 	Display              string `json:"display"`
@@ -51,7 +38,6 @@ type DefaultsConfig struct {
 	GlobalHotkey         string `json:"globalHotkey,omitempty"`
 	KeyboardMode         string `json:"keyboardMode,omitempty"`
 	DisplayIMEPolicy     string `json:"displayImePolicy,omitempty"`
-	KeepUnlockedMinutes  int    `json:"keepUnlockedMinutes,omitempty"`
 }
 
 // AppEntry defines a launchable Android app card matching data/apps.json.
@@ -93,7 +79,6 @@ func DefaultDefaults() DefaultsConfig {
 		GlobalHotkey:         "",
 		KeyboardMode:         DefaultKeyboardMode,
 		DisplayIMEPolicy:     DefaultDisplayIMEPolicy,
-		KeepUnlockedMinutes:  DefaultKeepUnlockedMinutes,
 	}
 }
 

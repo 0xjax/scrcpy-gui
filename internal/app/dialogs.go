@@ -89,7 +89,6 @@ var (
 	floatingBarValues  = []string{floatingBarModeTitlebar, floatingBarModeFloating, floatingBarModeOff}
 	keyboardModeValues = []string{"sdk", "uhid"}
 	displayIMEValues   = []string{"local", "", "hide"}
-	keepUnlockedValues = []int{0, 15, 30, 60}
 	stopOnCloseValues  = []string{"", "always", "never"}
 	globalHotkeyChips = []presetChip{
 		{label: "关闭", value: "", tooltip: "关闭系统级全局热键"},
@@ -1001,7 +1000,6 @@ func (a *App) renderSettingsDialog() {
 			imeInit = 2
 		}
 		imeIdx := ui.NewSignal(imeInit)
-		keepUnlockedIdx := ui.NewSignal(indexOfInt(keepUnlockedValues, config.NormalizeKeepUnlockedMinutes(d.KeepUnlockedMinutes)))
 		hotkeySig := ui.NewSignal(d.GlobalHotkey)
 		dispSig := ui.NewSignal(d.Display)
 		bitrateSig := ui.NewSignal(d.Bitrate)
@@ -1102,10 +1100,6 @@ func (a *App) renderSettingsDialog() {
 			if imi < 0 || imi >= len(displayIMEValues) {
 				imi = 1
 			}
-			kui := keepUnlockedIdx.Peek()
-			if kui < 0 || kui >= len(keepUnlockedValues) {
-				kui = 0
-			}
 			next := config.DefaultsConfig{
 				Theme:                themeValues[ti],
 				TitleBarTheme:        titleBarValues[tbi],
@@ -1126,7 +1120,6 @@ func (a *App) renderSettingsDialog() {
 				GlobalHotkey:         strings.TrimSpace(hotkeySig.Peek()),
 				KeyboardMode:         keyboardModeValues[kbi],
 				DisplayIMEPolicy:     displayIMEValues[imi],
-				KeepUnlockedMinutes:  keepUnlockedValues[kui],
 			}
 			if err := a.SaveSettings(next); err != nil {
 				errText.Set(err.Error())
@@ -1274,7 +1267,7 @@ func (a *App) renderSettingsDialog() {
 				func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0)).Children(func() {
 						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
-							settingToggleRow(keepActiveSig, "保持活跃防休眠 (--keep-active)", "保持投屏虚拟屏持续活跃（无线防主屏锁屏请开启下方「息屏防锁屏」）")
+							settingToggleRow(keepActiveSig, "保持活跃防休眠 (--keep-active)", "保持投屏虚拟屏持续活跃（无线防主屏锁屏请点顶部或控制中心「防锁屏」）")
 							ui.Divider()
 							settingToggleRow(awakeSig, "插线保持常亮 (--stay-awake)", "仅 USB 连接或充电状态下保持设备不休眠")
 							ui.Divider()
@@ -1283,12 +1276,6 @@ func (a *App) renderSettingsDialog() {
 							settingToggleRow(powerOffSig, "关闭窗口时熄灭屏幕 (--power-off-on-close)", "退出投屏窗口时让手机物理屏幕保持熄灭")
 							ui.Divider()
 							settingToggleRow(stopOnCloseSig, "关闭窗口时自动停止手机后台 (am force-stop)", "默认关闭避免误杀微信等消息推送；可在单个应用编辑页单独开启")
-							ui.Divider()
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-								ui.Text("息屏防锁屏").Style(s.Width(76), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
-								ui.Segmented(keepUnlockedIdx, "关闭", "15分钟", "30分钟", "60分钟").FillEqually().Label("息屏防自动锁屏时长").Style(s.Grow(1), s.MinWidth(0))
-							})
-							ui.Text("解锁一次手机后，息屏投屏期间不自动锁屏（不改系统设置，关窗或到期自动恢复）").Style(mutedLabelStyle, s.FontSize(11))
 						})
 
 						ui.Row().Style(
@@ -1302,7 +1289,7 @@ func (a *App) renderSettingsDialog() {
 							s.BorderColor(accentSoftBorder),
 						).Children(func() {
 							ui.Icon(icoInfo).Style(s.Width(15), s.Height(15), s.TextColor(accentSoftText), s.NoShrink(true))
-							ui.Text("已锁屏设备需先解锁 1 次；窗口内可随时按 Alt+O 息屏、Alt+Shift+O 亮屏、Alt+N 展开通知。").
+							ui.Text("无需启动应用也可在顶部栏或控制中心随时开关「息屏」与「防锁屏」（防锁屏兜底 3 小时，手动锁屏后自动失效）；窗口内快捷键：Alt+O 息屏、Alt+Shift+O 亮屏、Alt+N 通知。").
 								Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(accentSoftText))
 						})
 					})

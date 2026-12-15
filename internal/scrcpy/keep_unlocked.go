@@ -19,9 +19,30 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/runtime"
 )
 
-const remoteKeepUnlockedDexPath = "/data/local/tmp/scrcpy-keep-unlocked.dex"
+const (
+	remoteKeepUnlockedDexPath = "/data/local/tmp/scrcpy-keep-unlocked.dex"
+
+	// DefaultKeepUnlockedMinutes is the default one-shot keep-unlocked safety duration (3 hours).
+	DefaultKeepUnlockedMinutes = 180
+)
 
 var keepUnlockedDexMu sync.Mutex
+
+// FormatKeepUnlockedRemaining formats remaining keep-unlocked minutes cleanly for compact UI badges.
+func FormatKeepUnlockedRemaining(mins int) string {
+	if mins <= 0 {
+		return "1分"
+	}
+	if mins < 60 {
+		return fmt.Sprintf("%d分", mins)
+	}
+	h := mins / 60
+	m := mins % 60
+	if m == 0 {
+		return fmt.Sprintf("%dh", h)
+	}
+	return fmt.Sprintf("%dh%02dm", h, m)
+}
 
 // ComputeKeepUnlockedRemainingMinutes computes the ceiling whole minutes remaining until expiry.
 func ComputeKeepUnlockedRemainingMinutes(until, now time.Time) int {
@@ -36,19 +57,19 @@ func ComputeKeepUnlockedRemainingMinutes(until, now time.Time) int {
 }
 
 // RunKeepUnlocked pushes the embedded dex helper to a dedicated remote path and holds an Android
-// screen-bright WakeLock (without ACQUIRE_CAUSES_WAKEUP) until duration elapses or ctx is canceled.
-func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duration time.Duration, onAcquired func()) error {
+// screen-bright WakeLock (without ACQUIRE_CAUSES_WAKEUP) until duration elapses, the device locks, or ctx is canceled.
+func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duration time.Duration, onAcquired func()) (endedByLock bool, err error) {
 	adbExe := runtime.AdbExe(p)
 	if _, err := os.Stat(adbExe); err != nil {
-		return errors.New("未找到 adb.exe")
+		return false, errors.New("未找到 adb.exe")
 	}
 	tempDex, err := extractIconDexToTemp()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	seconds := int(duration.Round(time.Second).Seconds())
-	seconds = clampInt(seconds, 60, 7200)
+	seconds = clampInt(seconds, 60, DefaultKeepUnlockedMinutes*60)
 
 	scrcpyDir := filepath.Dir(adbExe)
 	keepUnlockedDexMu.Lock()
@@ -58,13 +79,13 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 	keepUnlockedDexMu.Unlock()
 	if pushRes.ExitCode != 0 {
 		if ctx.Err() != nil {
-			return nil
+			return false, nil
 		}
 		msg := strings.TrimSpace(pushRes.Output)
 		if msg == "" {
 			msg = "推送保活助手到手机失败"
 		}
-		return errors.New(msg)
+		return false, errors.New(msg)
 	}
 
 	defer func() {
@@ -87,18 +108,18 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		return false, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return err
+		return false, err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return err
+		return false, err
 	}
 
 	done := make(chan struct{})
@@ -132,6 +153,8 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 					onAcquired()
 				}
 			}
+		case line == "OK:LOCKED_RELEASED":
+			endedByLock = true
 		case strings.HasPrefix(line, "ERR:") && helperErr == "":
 			helperErr = strings.TrimSpace(strings.TrimPrefix(line, "ERR:"))
 		}
@@ -141,25 +164,25 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 	close(done)
 
 	if ctx.Err() != nil {
-		return nil
+		return false, nil
 	}
 	if helperErr != "" {
-		return errors.New(helperErr)
+		return false, errors.New(helperErr)
 	}
 	if !acquired {
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return errors.New(msg)
+			return false, errors.New(msg)
 		}
 		if waitErr != nil {
-			return waitErr
+			return false, waitErr
 		}
-		return errors.New("手机未确认开启防锁屏")
+		return false, errors.New("手机未确认开启防锁屏")
 	}
 	if waitErr != nil {
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			return errors.New(msg)
+			return false, errors.New(msg)
 		}
-		return waitErr
+		return false, waitErr
 	}
-	return nil
+	return endedByLock, nil
 }

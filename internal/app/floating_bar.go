@@ -19,7 +19,7 @@ const (
 	floatingBarHeight       = 40
 	dockedBarHeight         = 26
 	floatingControlFlyoutW  = 356
-	floatingControlFlyoutH  = 524
+	floatingControlFlyoutH  = 542
 	floatingAppsFlyoutW     = 344
 	floatingAppsFlyoutH     = 420
 	floatingInputFlyoutW    = 368
@@ -899,6 +899,14 @@ func (a *App) bindFloatingFlyoutLifecycle(fly *mygo.Window, kind string) {
 	a.mu.Unlock()
 	a.floatingFlyoutKind.Set(kind)
 
+	if kind == "input" || kind == "tray-input" {
+		fly.OnClose(func(e *mygo.CloseEvent) {
+			if !a.quitting.Load() && a.inputPinned.Peek() {
+				e.PreventDefault()
+			}
+		})
+	}
+
 	fly.OnClosed(func() {
 		a.mu.Lock()
 		stillCur := a.floatingFlyout == fly
@@ -939,7 +947,7 @@ func (a *App) CloseFloatingFlyout() {
 		a.setFloatingFlyoutKindIfSeq("", seq)
 	})
 	if fly != nil {
-		fly.Close()
+		fly.Destroy()
 	}
 }
 
@@ -1333,11 +1341,13 @@ func (a *App) FloatingControlCenterFlyoutView() {
 
 	a.mu.Lock()
 	a.flyoutCtx = c
+	a.flyoutIsInput = false
 	a.mu.Unlock()
 	ui.OnCleanup(func() {
 		a.mu.Lock()
 		if a.flyoutCtx == c {
 			a.flyoutCtx = nil
+			a.flyoutIsInput = false
 		}
 		a.mu.Unlock()
 	})
@@ -1363,11 +1373,13 @@ func (a *App) FloatingAppsFlyoutView() {
 
 	a.mu.Lock()
 	a.flyoutCtx = c
+	a.flyoutIsInput = false
 	a.mu.Unlock()
 	ui.OnCleanup(func() {
 		a.mu.Lock()
 		if a.flyoutCtx == c {
 			a.flyoutCtx = nil
+			a.flyoutIsInput = false
 		}
 		a.mu.Unlock()
 	})
@@ -1576,16 +1588,16 @@ func (a *App) FloatingTextInputFlyoutView() {
 
 	a.mu.Lock()
 	a.flyoutCtx = c
+	a.flyoutIsInput = true
 	a.mu.Unlock()
 	ui.OnCleanup(func() {
 		a.mu.Lock()
 		if a.flyoutCtx == c {
 			a.flyoutCtx = nil
+			a.flyoutIsInput = false
 		}
 		a.mu.Unlock()
 	})
-
-	configureToastViewport(12)
 
 	draft := ui.NewSignal("")
 	targetLabelMemo := ui.NewMemo(func() string {
@@ -1629,8 +1641,14 @@ func (a *App) FloatingTextInputFlyoutView() {
 		a.resizeInputFlyout(show)
 	})
 
+	var inputEl ui.Element
+	refocus := func() {
+		if inputEl.Valid() {
+			inputEl.Focus()
+		}
+	}
 	submit := func() {
-		a.submitTextToActiveScrcpy(draft.Peek(), func() { draft.Set("") })
+		a.submitTextToActiveScrcpy(draft.Peek(), func() { draft.Set("") }, refocus)
 	}
 
 	ui.Shortcut(0, ui.KeyEscape, func() {
@@ -1663,14 +1681,13 @@ func (a *App) FloatingTextInputFlyoutView() {
 			)
 			ui.Spacer()
 			ui.ButtonBase().
-				Label("息屏防锁屏开关").
+				Label("固定快捷输入框").
 				Tooltip(func() string {
-					if a.keepUnlockedActive.Get() {
-						return "点击关闭息屏防锁屏"
+					if a.inputPinned.Get() {
+						return "已固定：按 Enter 发送后保持展开并自动聚焦，可连续输入（点此取消固定）"
 					}
-					return "临时开启息屏防锁屏（解锁一次手机后息屏期间不锁屏，方便连续粘贴中文）"
+					return "固定窗口：开启后按 Enter 发送或点击外部不会自动收起，适合连续输入"
 				}).
-				Disabled(func() bool { return a.device.Get().State != scrcpy.StateConnected }).
 				Style(
 					s.Direction(s.Horizontal),
 					s.Align(s.Center),
@@ -1680,24 +1697,23 @@ func (a *App) FloatingTextInputFlyoutView() {
 					s.Cursor(s.CursorPointer),
 					s.NoShrink(true),
 					s.Dynamic(func() s.Attr {
-						if a.keepUnlockedActive.Get() {
+						if a.inputPinned.Get() {
 							return s.Of(s.Background(accentSoftBg), s.TextColor(accentSoftText), s.BorderWidth(1), s.BorderColor(accentSoftBorder))
 						}
 						return s.Of(s.Background(surfaceSubtle), s.TextColor(s.Palette.TextMuted), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
 					}),
 				).
-				OnClick(func() { a.ToggleKeepUnlockedTempAsync() }).
+				OnClick(func() {
+					a.ToggleInputPinned()
+					refocus()
+				}).
 				Children(func() {
-					ui.Icon(icoUnlock).Style(s.Width(11), s.Height(11), s.NoShrink(true))
+					ui.Icon(icoPin).Style(s.Width(11), s.Height(11), s.NoShrink(true))
 					ui.Text(func() string {
-						if a.keepUnlockedActive.Get() {
-							rem := a.keepUnlockedRemainMin.Get()
-							if rem <= 0 {
-								rem = 1
-							}
-							return fmt.Sprintf("防锁 %d分", rem)
+						if a.inputPinned.Get() {
+							return "已固定"
 						}
-						return "防锁屏"
+						return "固定"
 					}).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.NoWrap(true))
 				})
 			ui.ButtonBase().
@@ -1715,7 +1731,8 @@ func (a *App) FloatingTextInputFlyoutView() {
 				OnSubmit(submit).
 				Label("快捷中文输入框").
 				AutoFocus().
-				Style(s.Grow(1), s.MinWidth(0))
+				Style(s.Grow(1), s.MinWidth(0)).
+				Ref(&inputEl)
 			ui.PrimaryButton("粘贴").
 				Disabled(func() bool { return a.inputSubmitting.Get() || strings.TrimSpace(draft.Get()) == "" }).
 				OnClick(submit)
