@@ -25,7 +25,7 @@ func Normalize(cfg *AppConfig) {
 		return
 	}
 	if cfg.Defaults.Display == "" {
-		cfg.Defaults.Display = "1920x1200/160"
+		cfg.Defaults.Display = DefaultDisplay
 	}
 	if cfg.Defaults.Bitrate == "" {
 		cfg.Defaults.Bitrate = "16M"
@@ -47,8 +47,57 @@ func Normalize(cfg *AppConfig) {
 	}
 	cfg.Defaults.Theme = theme
 
+	titleBarTheme := strings.ToLower(strings.TrimSpace(cfg.Defaults.TitleBarTheme))
+	switch titleBarTheme {
+	case "auto", "dark", "light", "follow", "system":
+	default:
+		titleBarTheme = DefaultTitleBarTheme
+	}
+	cfg.Defaults.TitleBarTheme = titleBarTheme
+
+	floatingBarMode := strings.ToLower(strings.TrimSpace(cfg.Defaults.FloatingBarMode))
+	switch floatingBarMode {
+	case "", "titlebar", "running", "always":
+		floatingBarMode = DefaultFloatingBarMode
+	case "floating":
+		floatingBarMode = "floating"
+	case "off":
+		floatingBarMode = "off"
+	default:
+		floatingBarMode = "off"
+	}
+	cfg.Defaults.FloatingBarMode = floatingBarMode
+	cfg.Defaults.GlobalHotkey = strings.TrimSpace(cfg.Defaults.GlobalHotkey)
+
+	kbMode := strings.ToLower(strings.TrimSpace(cfg.Defaults.KeyboardMode))
+	switch kbMode {
+	case "sdk", "uhid":
+	default:
+		kbMode = DefaultKeyboardMode
+	}
+	cfg.Defaults.KeyboardMode = kbMode
+
+	imePolicy := strings.ToLower(strings.TrimSpace(cfg.Defaults.DisplayIMEPolicy))
+	switch imePolicy {
+	case "", "local", "fallback", "hide":
+	default:
+		imePolicy = DefaultDisplayIMEPolicy
+	}
+	cfg.Defaults.DisplayIMEPolicy = imePolicy
+	cfg.Defaults.KeepUnlockedMinutes = NormalizeKeepUnlockedMinutes(cfg.Defaults.KeepUnlockedMinutes)
+
 	if cfg.Apps == nil {
 		cfg.Apps = []AppEntry{}
+	}
+	for i := range cfg.Apps {
+		switch strings.ToLower(strings.TrimSpace(cfg.Apps[i].StopOnClose)) {
+		case "always":
+			cfg.Apps[i].StopOnClose = "always"
+		case "never":
+			cfg.Apps[i].StopOnClose = "never"
+		default:
+			cfg.Apps[i].StopOnClose = ""
+		}
 	}
 }
 
