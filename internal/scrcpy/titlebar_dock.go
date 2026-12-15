@@ -27,15 +27,17 @@ type TitleBarDockRectInput struct {
 	TitleRuneLen    int
 	FullWidthDIP    int
 	CompactWidthDIP int
+	MinWidthDIP     int
 	BarHeightDIP    int
 }
 
 // TitleBarDockPlacement describes the computed physical-pixel overlay rectangle and compact mode.
 type TitleBarDockPlacement struct {
-	Rect    ScreenRect
-	Compact bool
-	DPI     int
-	OK      bool
+	Rect          ScreenRect
+	Compact       bool
+	HideSecondary bool
+	DPI           int
+	OK            bool
 }
 
 // WindowDockCallbacks receives OS window lifecycle events for tracked scrcpy windows.
@@ -88,10 +90,15 @@ func ComputeTitleBarDockRect(in TitleBarDockRectInput) TitleBarDockPlacement {
 
 	fullW := mulDivInt(max(1, in.FullWidthDIP), dpi, 96)
 	compactW := mulDivInt(max(1, in.CompactWidthDIP), dpi, 96)
+	minW := 0
+	if in.MinWidthDIP > 0 && in.MinWidthDIP < in.CompactWidthDIP {
+		minW = mulDivInt(in.MinWidthDIP, dpi, 96)
+	}
 
 	var (
-		wPx     int
-		compact bool
+		wPx           int
+		compact       bool
+		hideSecondary bool
 	)
 	switch {
 	case availW >= fullW:
@@ -100,6 +107,10 @@ func ComputeTitleBarDockRect(in TitleBarDockRectInput) TitleBarDockPlacement {
 	case availW >= compactW:
 		wPx = compactW
 		compact = true
+	case minW > 0 && availW >= minW:
+		wPx = minW
+		compact = true
+		hideSecondary = true
 	default:
 		return TitleBarDockPlacement{DPI: dpi}
 	}
@@ -132,8 +143,9 @@ func ComputeTitleBarDockRect(in TitleBarDockRectInput) TitleBarDockPlacement {
 			Right:  xPx + wPx,
 			Bottom: yPx + hPx,
 		},
-		Compact: compact,
-		DPI:     dpi,
-		OK:      true,
+		Compact:       compact,
+		HideSecondary: hideSecondary,
+		DPI:           dpi,
+		OK:            true,
 	}
 }

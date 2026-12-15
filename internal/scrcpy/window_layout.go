@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/0xjax/scrcpy-gui/internal/config"
 )
@@ -524,6 +525,77 @@ func (s *OrientationRestoreState) OnTexture(w, h int, isZoomed bool) RestoreActi
 		return RestoreResize
 	}
 	return RestoreNone
+}
+
+// LandscapeCompatGuard detects when a landscape-launched virtual display triggers portrait lock
+// oscillation or sustained forced portrait inside the initial launch watch window.
+type LandscapeCompatGuard struct {
+	Enabled        bool
+	StartedAt      time.Time
+	WatchWindow    time.Duration
+	SustainedDelay time.Duration
+	LastOrient     StreamOrientation
+	FlipCount      int
+	SawPortrait    bool
+	PortraitSince  time.Time
+	Triggered      bool
+}
+
+// NewLandscapeCompatGuard creates a compatibility watcher enabled for non-fullscreen landscape launches.
+func NewLandscapeCompatGuard(opts WindowAdjustOptions, now time.Time) LandscapeCompatGuard {
+	enabled := !opts.Fullscreen && ClassifyOrientation(opts.TargetWidth, opts.TargetHeight) == OrientLandscape
+	return LandscapeCompatGuard{
+		Enabled:        enabled,
+		StartedAt:      now,
+		WatchWindow:    12 * time.Second,
+		SustainedDelay: 1500 * time.Millisecond,
+	}
+}
+
+// OnTexture records a decoded stream texture orientation change and reports true on orientation ping-pong.
+func (g *LandscapeCompatGuard) OnTexture(w, h int, now time.Time) bool {
+	if !g.Enabled || g.Triggered {
+		return false
+	}
+	if g.WatchWindow > 0 && !g.StartedAt.IsZero() && now.Sub(g.StartedAt) > g.WatchWindow {
+		return false
+	}
+	orient := ClassifyOrientation(w, h)
+	if orient != OrientPortrait && orient != OrientLandscape {
+		return false
+	}
+	if g.LastOrient != OrientUnknown && orient != g.LastOrient {
+		g.FlipCount++
+	}
+	g.LastOrient = orient
+	if orient == OrientPortrait {
+		g.SawPortrait = true
+		if g.PortraitSince.IsZero() {
+			g.PortraitSince = now
+		}
+	} else {
+		g.PortraitSince = time.Time{}
+	}
+	if g.FlipCount >= 2 {
+		g.Triggered = true
+		return true
+	}
+	return false
+}
+
+// CheckSustainedPortrait reports true once a forced portrait frame persists beyond SustainedDelay.
+func (g *LandscapeCompatGuard) CheckSustainedPortrait(now time.Time) bool {
+	if !g.Enabled || g.Triggered || !g.SawPortrait || g.LastOrient != OrientPortrait || g.PortraitSince.IsZero() {
+		return false
+	}
+	if g.WatchWindow > 0 && !g.StartedAt.IsZero() && now.Sub(g.StartedAt) > g.WatchWindow {
+		return false
+	}
+	if now.Sub(g.PortraitSince) >= g.SustainedDelay {
+		g.Triggered = true
+		return true
+	}
+	return false
 }
 
 func encodeBGRAToPNG(bgra []byte, w, h int) ([]byte, error) {

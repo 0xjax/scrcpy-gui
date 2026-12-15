@@ -4,7 +4,7 @@ package scrcpy
 
 import "errors"
 
-func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone <-chan struct{}, texCh <-chan TextureSize, onWindowReady func(uintptr), onTitleBarStyle func(uintptr, TitleBarStyle)) {
+func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone <-chan struct{}, texCh <-chan TextureSize, onWindowReady func(uintptr), onTitleBarStyle func(uintptr, TitleBarStyle), onPortraitConflict func()) {
 }
 
 // FocusWindow brings an existing scrcpy window to the foreground (Windows-only).
@@ -12,18 +12,8 @@ func FocusWindow(hwnd uintptr, pid int) bool {
 	return false
 }
 
-// RefocusWindow brings an existing window back to the foreground (Windows-only).
-func RefocusWindow(hwnd uintptr) bool {
-	return false
-}
-
-// FocusAndPasteToWindow activates a live scrcpy window and sends MOD+V paste (Windows-only).
-func FocusAndPasteToWindow(hwnd uintptr, pid int) bool {
-	return false
-}
-
-// FocusAndInjectTextToWindow activates a live scrcpy window and sends MOD+Shift+V key-injection paste (Windows-only).
-func FocusAndInjectTextToWindow(hwnd uintptr, pid int) bool {
+// InstallHiddenTitleBarHitTestFix installs a Windows-only subclass preventing native caption button hit-test bleed.
+func InstallHiddenTitleBarHitTestFix(hwnd uintptr) bool {
 	return false
 }
 

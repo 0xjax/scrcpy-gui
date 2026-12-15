@@ -330,6 +330,29 @@ func TestIsNotificationEventLine(t *testing.T) {
 	}
 }
 
+func TestIsDevicePowerLockEventLine(t *testing.T) {
+	positives := []string{
+		"12-15 21:12:06.923  1995  3454 I wm_set_keyguard_shown: [0,1,0,1,0,keyguardGoingAway]",
+		"12-15 21:12:07.236  1995  3070 I wm_set_keyguard_occluded: [0,0,0,setOccluded]",
+		"12-15 21:11:25.932  1995  2790 I screen_toggled: 1",
+		"12-15 21:11:25.954  1995  2790 I power_screen_state: [1,0,0,0,23]",
+	}
+	for _, line := range positives {
+		if !IsDevicePowerLockEventLine(line) {
+			t.Fatalf("expected power/lock event line match for %q", line)
+		}
+	}
+	negatives := []string{
+		"12-15 00:27:56.877  1995  1995 I notification_enqueue: [0,10123,com.tencent.mm,4097,NULL,0,Notification(...)]",
+		"12-15 00:27:56.877  1995  1995 I am_proc_start: [0,1234,10123,com.tencent.mm]",
+	}
+	for _, line := range negatives {
+		if IsDevicePowerLockEventLine(line) {
+			t.Fatalf("did not expect power/lock event match for %q", line)
+		}
+	}
+}
+
 func TestIsValidPNG(t *testing.T) {
 	valid := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13}
 	if !IsValidPNG(valid) {
@@ -473,28 +496,6 @@ NOTIFICATION MANAGER (dumpsys notification)
 	}
 }
 
-func TestIsASCIIInjectableText(t *testing.T) {
-	cases := []struct {
-		in   string
-		want bool
-	}{
-		{"", false},
-		{"hello", true},
-		{"Hello, World! 123 _-+=/?@#%", true},
-		{"你好", false},
-		{"hi你好", false},
-		{"line1\nline2", false},
-		{"tab\there", false},
-		{"\x00", false},
-		{"abc\x7f", false},
-	}
-	for _, tc := range cases {
-		if got := IsASCIIInjectableText(tc.in); got != tc.want {
-			t.Fatalf("IsASCIIInjectableText(%q) = %v, want %v", tc.in, got, tc.want)
-		}
-	}
-}
-
 func TestParseDeviceLockStateOutput(t *testing.T) {
 	vivoLocked := `---TRUST---
  User "Owner" (id=0, flags=0x4c13) (current): trustState=UNTRUSTED, trustManaged=0, deviceLocked=1, isActiveUnlockRunning=0, strongAuthRequired=0x0
@@ -562,6 +563,32 @@ func TestParseDeviceLockStateOutput(t *testing.T) {
 	if locked, known := ParseDeviceLockStateOutput("---TRUST---\n---WIN---\n"); known || locked {
 		t.Fatalf("no flags output = (%v, %v), want (false, false)", locked, known)
 	}
+
+	// Swipe (non-secure) lockscreen: trust says deviceLocked=0, window policy shows lockscreen
+	swipeLockscreen := `---TRUST---
+ User "Owner" (id=0, flags=0x4c13) (current): deviceLocked=0
+---WIN---
+  mShowingLockscreen=true mKeyguardOccluded=false
+---PWR---
+  mWakefulness=Awake
+`
+	if locked, known := ParseDeviceLockStateOutput(swipeLockscreen); !known || !locked {
+		t.Fatalf("swipeLockscreen = (%v, %v), want (true, true)", locked, known)
+	}
+
+	// Wakefulness Asleep/Dozing forces locked=true even without trust/win
+	for _, w := range []string{"Asleep", "Dozing"} {
+		asleepOut := "---TRUST---\n---WIN---\n---PWR---\n  mWakefulness=" + w + "\n"
+		if locked, known := ParseDeviceLockStateOutput(asleepOut); !known || !locked {
+			t.Fatalf("mWakefulness=%s = (%v, %v), want (true, true)", w, locked, known)
+		}
+	}
+
+	// mWakefulness=Awake alone without trust/win remains unknown (lockscreen could be lit)
+	awakeOnly := "---TRUST---\n---WIN---\n---PWR---\n  mWakefulness=Awake\n"
+	if locked, known := ParseDeviceLockStateOutput(awakeOnly); known || locked {
+		t.Fatalf("awakeOnly = (%v, %v), want (false, false)", locked, known)
+	}
 }
 
 func TestParseDeviceQuickStatePhysicalDisplayPower(t *testing.T) {
@@ -577,6 +604,9 @@ Virtual Display 11529215050090342057
 	if !st.PhysicalScreenKnown || !st.PhysicalScreenOff {
 		t.Fatalf("expected physical screen off despite virtual display on, got known=%v off=%v", st.PhysicalScreenKnown, st.PhysicalScreenOff)
 	}
+	if st.DeviceLockedKnown || st.DeviceLocked {
+		t.Fatalf("expected Awake alone without TRUST/WIN to leave DeviceLockedKnown=false, got known=%v locked=%v", st.DeviceLockedKnown, st.DeviceLocked)
+	}
 
 	sfOn := `---DISP---
 Display 4627039422300187648
@@ -586,6 +616,48 @@ Display 4627039422300187648
 	stOn := ParseDeviceQuickStateOutput(sfOn)
 	if !stOn.PhysicalScreenKnown || stOn.PhysicalScreenOff {
 		t.Fatalf("expected physical screen on, got known=%v off=%v", stOn.PhysicalScreenKnown, stOn.PhysicalScreenOff)
+	}
+
+	sfUnlocked := `---DISP---
+Display 4627039422300187648
+    powerMode=On
+  mWakefulness=Awake
+---TRUST---
+ User "Owner" (id=0, flags=0x4c13) (current): deviceLocked=0
+---WIN---
+  mKeyguardOccluded=false mInputRestricted=false
+`
+	stUnlocked := ParseDeviceQuickStateOutput(sfUnlocked)
+	if !stUnlocked.PhysicalScreenKnown || stUnlocked.PhysicalScreenOff || !stUnlocked.DeviceLockedKnown || stUnlocked.DeviceLocked {
+		t.Fatalf("expected unlocked screen on, got %+v", stUnlocked)
+	}
+
+	litLockscreen := `---DISP---
+Display 4627039422300187648
+    powerMode=On
+  mWakefulness=Awake
+---TRUST---
+ User "Owner" (id=0, flags=0x4c13) (current): deviceLocked=1
+---WIN---
+  mInputRestricted=true
+`
+	stLitLock := ParseDeviceQuickStateOutput(litLockscreen)
+	if !stLitLock.DeviceLockedKnown || !stLitLock.DeviceLocked {
+		t.Fatalf("expected locked while Awake, got known=%v locked=%v", stLitLock.DeviceLockedKnown, stLitLock.DeviceLocked)
+	}
+
+	unlockedScreenOff := `---DISP---
+Display 4627039422300187648
+    powerMode=Off
+  mWakefulness=Awake
+---TRUST---
+ User "Owner" (id=0, flags=0x4c13) (current): deviceLocked=0
+---WIN---
+  mInputRestricted=false
+`
+	stUnlockedOff := ParseDeviceQuickStateOutput(unlockedScreenOff)
+	if !stUnlockedOff.PhysicalScreenKnown || !stUnlockedOff.PhysicalScreenOff || !stUnlockedOff.DeviceLockedKnown || stUnlockedOff.DeviceLocked {
+		t.Fatalf("expected physical screen off & unlocked, got %+v", stUnlockedOff)
 	}
 
 	// Ignore virtual-only powerMode and fall back to mWakefulness when physical Display line is absent.
@@ -598,29 +670,71 @@ Virtual Display 11529215050090342057
 	if !stFallback.PhysicalScreenKnown || !stFallback.PhysicalScreenOff {
 		t.Fatalf("expected mWakefulness=Asleep fallback off, got known=%v off=%v", stFallback.PhysicalScreenKnown, stFallback.PhysicalScreenOff)
 	}
+	if !stFallback.DeviceLockedKnown || !stFallback.DeviceLocked {
+		t.Fatalf("expected mWakefulness=Asleep to set DeviceLockedKnown=true DeviceLocked=true, got %+v", stFallback)
+	}
 
 	empty := ParseDeviceQuickStateOutput("---DISP---\n")
-	if empty.PhysicalScreenKnown || empty.PhysicalScreenOff {
-		t.Fatalf("expected unknown display power when ---DISP--- empty, got known=%v off=%v", empty.PhysicalScreenKnown, empty.PhysicalScreenOff)
+	if empty.PhysicalScreenKnown || empty.PhysicalScreenOff || empty.DeviceLockedKnown || empty.DeviceLocked {
+		t.Fatalf("expected unknown display power and lock when ---DISP--- empty, got %+v", empty)
+	}
+}
+
+func TestParseDevicePowerLockStateOutput(t *testing.T) {
+	unlockedOff := ParseDevicePowerLockStateOutput(`---DISP---
+Display 4627039422300187648
+    powerMode=Off
+  mWakefulness=Awake
+---TRUST---
+ User "Owner" (id=0) (current): deviceLocked=0
+---WIN---
+  mInputRestricted=false
+`)
+	if !unlockedOff.PhysicalScreenKnown || !unlockedOff.PhysicalScreenOff || !unlockedOff.DeviceLockedKnown || unlockedOff.DeviceLocked {
+		t.Fatalf("unexpected unlockedOff: %+v", unlockedOff)
+	}
+
+	lockedAsleep := ParseDevicePowerLockStateOutput(`---DISP---
+Display 4627039422300187648
+    powerMode=Off
+  mWakefulness=Asleep
+---TRUST---
+ User "Owner" (id=0) (current): deviceLocked=1
+---WIN---
+  mInputRestricted=true
+`)
+	if !lockedAsleep.PhysicalScreenKnown || !lockedAsleep.PhysicalScreenOff || !lockedAsleep.DeviceLockedKnown || !lockedAsleep.DeviceLocked {
+		t.Fatalf("unexpected lockedAsleep: %+v", lockedAsleep)
+	}
+
+	awakeOnly := ParseDevicePowerLockStateOutput("---DISP---\n  mWakefulness=Awake\n---TRUST---\n---WIN---\n")
+	if !awakeOnly.PhysicalScreenKnown || awakeOnly.PhysicalScreenOff || awakeOnly.DeviceLockedKnown || awakeOnly.DeviceLocked {
+		t.Fatalf("expected awakeOnly to leave DeviceLockedKnown=false, got %+v", awakeOnly)
 	}
 }
 
 func TestParseCmdDisplayPowerOutput(t *testing.T) {
 	cases := []struct {
-		name string
-		out  string
-		want bool
+		name       string
+		out        string
+		wantOK     bool
+		wantLocked bool
 	}{
-		{"off", "OK:CMD_DISPLAY:off\n", true},
-		{"on", "OK:CMD_DISPLAY:on\n", true},
-		{"woke", "OK:CMD_DISPLAY:on:woke\r\n", true},
-		{"unsupported", "UNSUPPORTED:CMD_DISPLAY\n", false},
-		{"err_off", "ERR:CMD_DISPLAY:off\n", false},
-		{"empty", "", false},
+		{"off", "OK:CMD_DISPLAY:off\n", true, false},
+		{"on", "OK:CMD_DISPLAY:on\n", true, false},
+		{"woke", "OK:CMD_DISPLAY:on:woke\r\n", true, false},
+		{"locked", "ERR:DEVICE_LOCKED\n", false, true},
+		{"unsupported", "UNSUPPORTED:CMD_DISPLAY\n", false, false},
+		{"err_off", "ERR:CMD_DISPLAY:off\n", false, false},
+		{"empty", "", false, false},
 	}
 	for _, tc := range cases {
-		if got := ParseCmdDisplayPowerOutput(tc.out); got != tc.want {
-			t.Fatalf("%s: ParseCmdDisplayPowerOutput(%q) = %v, want %v", tc.name, tc.out, got, tc.want)
+		if got := ParseCmdDisplayPowerOutput(tc.out); got != tc.wantOK {
+			t.Fatalf("%s: ParseCmdDisplayPowerOutput(%q) = %v, want %v", tc.name, tc.out, got, tc.wantOK)
+		}
+		gotOK, gotLocked := parseCmdDisplayPowerResult(tc.out)
+		if gotOK != tc.wantOK || gotLocked != tc.wantLocked {
+			t.Fatalf("%s: parseCmdDisplayPowerResult(%q) = (%v, %v), want (%v, %v)", tc.name, tc.out, gotOK, gotLocked, tc.wantOK, tc.wantLocked)
 		}
 	}
 }

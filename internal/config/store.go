@@ -79,7 +79,7 @@ func Normalize(cfg *AppConfig) {
 
 	imePolicy := strings.ToLower(strings.TrimSpace(cfg.Defaults.DisplayIMEPolicy))
 	switch imePolicy {
-	case "", "local", "fallback", "hide":
+	case "local", "fallback", "hide":
 	default:
 		imePolicy = DefaultDisplayIMEPolicy
 	}
@@ -102,17 +102,31 @@ func Normalize(cfg *AppConfig) {
 
 // Load reads data/apps.json, creating it if missing or falling back to defaults if corrupt.
 func Load(p *paths.Paths) (*AppConfig, error) {
+	return LoadWithDefaultDisplay(p, "")
+}
+
+// LoadWithDefaultDisplay reads data/apps.json, using defaultDisplay when initializing a new
+// config or recovering an empty Display setting, without overwriting existing saved values.
+func LoadWithDefaultDisplay(p *paths.Paths, defaultDisplay string) (*AppConfig, error) {
+	newDefaultCfg := func() *AppConfig {
+		cfg := CreateDefault()
+		if d := strings.TrimSpace(defaultDisplay); d != "" {
+			cfg.Defaults.Display = d
+		}
+		return cfg
+	}
+
 	cfgPath := p.ConfigPath()
 	raw, err := os.ReadFile(cfgPath)
 	if os.IsNotExist(err) {
-		fresh := CreateDefault()
+		fresh := newDefaultCfg()
 		if saveErr := Save(p, fresh); saveErr != nil {
 			return fresh, saveErr
 		}
 		return fresh, nil
 	}
 	if err != nil {
-		return CreateDefault(), err
+		return newDefaultCfg(), err
 	}
 
 	cfg := &AppConfig{
@@ -120,7 +134,12 @@ func Load(p *paths.Paths) (*AppConfig, error) {
 		Apps:     []AppEntry{},
 	}
 	if err := json.Unmarshal(raw, cfg); err != nil {
-		return CreateDefault(), err
+		return newDefaultCfg(), err
+	}
+	if strings.TrimSpace(cfg.Defaults.Display) == "" {
+		if d := strings.TrimSpace(defaultDisplay); d != "" {
+			cfg.Defaults.Display = d
+		}
 	}
 	Normalize(cfg)
 	return cfg, nil

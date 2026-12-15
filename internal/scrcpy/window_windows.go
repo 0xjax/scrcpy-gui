@@ -16,6 +16,7 @@ const (
 	gwOwner                 = 4
 	gwlStyle                = ^uintptr(15) // (int)-16
 	wsCaption               = 0x00C00000
+	wsThickFrame            = 0x00040000
 	wsChild                 = 0x40000000
 	monitorDefaultToNearest = 2
 	gaRoot                  = 2
@@ -33,26 +34,31 @@ const (
 	swpNoActivate   = 0x0010
 	swpFrameChanged = 0x0020
 
-	swShow    = 5
-	swRestore = 9
-	wmClose   = 0x0010
+	swShow           = 5
+	swRestore        = 9
+	wmClose          = 0x0010
+	wmNCDestroy      = 0x0082
+	wmNCHitTest      = 0x0084
+	wmNCMouseMove    = 0x00A0
+	wmNCLButtonDown  = 0x00A1
+	wmNCLButtonUp    = 0x00A2
+	wmNCLButtonDblClk = 0x00A3
+	htCaption        = 2
+	htMinButton      = 8
+	htMaxButton      = 9
+	htTop            = 12
+	htTopLeft        = 13
+	htTopRight       = 14
+	htClose          = 20
+
+	hiddenTitleBarSubclassID = uintptr(0x53435201)
 
 	srccopy             = 0x00CC0020
 	pwClientOnly        = 1
 	pwRenderFullContent = 2
-	vkLButton           = 0x01
-	topStripHeight      = 8
-
-	inputKeyboard     = 1
-	keyeventfKeyUp    = 0x0002
-	keyeventfScancode = 0x0008
-	mapvkVkToVsc      = 0
-	vkReturn          = 0x0D
-	vkLShift          = 0xA0
-	vkRShift          = 0xA1
-	vkLMenu           = 0xA4
-	vkKeyV            = 0x56
-	asfwAny           = ^uintptr(0)
+	vkLButton      = 0x01
+	topStripHeight = 8
+	asfwAny        = ^uintptr(0)
 
 	windowAdjustPollInterval = 35 * time.Millisecond
 	windowAdjustPollTimeout  = 15 * time.Second
@@ -63,10 +69,14 @@ const (
 )
 
 var (
-	dwmapi = syscall.NewLazyDLL("dwmapi.dll")
+	dwmapi   = syscall.NewLazyDLL("dwmapi.dll")
+	comctl32 = syscall.NewLazyDLL("comctl32.dll")
 
 	procDwmSetWindowAttribute    = dwmapi.NewProc("DwmSetWindowAttribute")
 	procDwmGetWindowAttribute    = dwmapi.NewProc("DwmGetWindowAttribute")
+	procSetWindowSubclass        = comctl32.NewProc("SetWindowSubclass")
+	procRemoveWindowSubclass     = comctl32.NewProc("RemoveWindowSubclass")
+	procDefSubclassProc          = comctl32.NewProc("DefSubclassProc")
 	procEnumWindows              = user32.NewProc("EnumWindows")
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
 	procGetWindow                = user32.NewProc("GetWindow")
@@ -82,6 +92,7 @@ var (
 	procGetWindowRect            = user32.NewProc("GetWindowRect")
 	procGetClientRect            = user32.NewProc("GetClientRect")
 	procClientToScreen           = user32.NewProc("ClientToScreen")
+	procScreenToClient           = user32.NewProc("ScreenToClient")
 	procSetWindowPos             = user32.NewProc("SetWindowPos")
 	procMonitorFromWindow        = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW          = user32.NewProc("GetMonitorInfoW")
@@ -90,10 +101,7 @@ var (
 	procGetAncestor              = user32.NewProc("GetAncestor")
 	procPrintWindow              = user32.NewProc("PrintWindow")
 	procGetAsyncKeyState         = user32.NewProc("GetAsyncKeyState")
-	procSendInput                = user32.NewProc("SendInput")
-	procMapVirtualKeyW           = user32.NewProc("MapVirtualKeyW")
 	procAllowSetForegroundWindow = user32.NewProc("AllowSetForegroundWindow")
-	procAttachThreadInput        = user32.NewProc("AttachThreadInput")
 
 	procCreateCompatibleDC = gdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC           = gdi32.NewProc("DeleteDC")
@@ -106,20 +114,6 @@ var (
 type win32Point struct {
 	X int32
 	Y int32
-}
-
-type win32KeybdInput struct {
-	WVk         uint16
-	WScan       uint16
-	DwFlags     uint32
-	Time        uint32
-	DwExtraInfo uintptr
-	_pad        [8]byte
-}
-
-type win32Input struct {
-	Type uint32
-	Ki   win32KeybdInput
 }
 
 type win32MonitorInfo struct {
@@ -353,23 +347,6 @@ func isLeftMouseDown() bool {
 	return isVirtualKeyDown(vkLButton)
 }
 
-func waitKeysReleased(maxWait time.Duration, vks ...uintptr) {
-	deadline := time.Now().Add(maxWait)
-	for {
-		anyDown := false
-		for _, vk := range vks {
-			if isVirtualKeyDown(vk) {
-				anyDown = true
-				break
-			}
-		}
-		if !anyDown || !time.Now().Before(deadline) {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 func resolveLiveWindow(hwnd uintptr, pid int) uintptr {
 	if hwnd != 0 {
 		if r, _, _ := procIsWindow.Call(hwnd); r != 0 {
@@ -406,133 +383,6 @@ func FocusWindow(hwnd uintptr, pid int) bool {
 	_, _, _ = procBringWindowToTop.Call(target)
 	_, _, _ = procSetForegroundWindow.Call(target)
 	return true
-}
-
-// RefocusWindow brings hwnd back to the foreground using AttachThreadInput when another window holds focus.
-func RefocusWindow(hwnd uintptr) bool {
-	if hwnd == 0 {
-		return false
-	}
-	if r, _, _ := procIsWindow.Call(hwnd); r == 0 {
-		return false
-	}
-	fg := ForegroundWindow()
-	if fg != 0 && fg != hwnd &&
-		procGetWindowThreadProcessId.Find() == nil &&
-		procGetCurrentThreadId.Find() == nil &&
-		procAttachThreadInput.Find() == nil {
-		fgTid, _, _ := procGetWindowThreadProcessId.Call(fg, 0)
-		curTid, _, _ := procGetCurrentThreadId.Call()
-		if fgTid != 0 && curTid != 0 && fgTid != curTid {
-			_, _, _ = procAttachThreadInput.Call(curTid, fgTid, 1)
-			_, _, _ = procBringWindowToTop.Call(hwnd)
-			_, _, _ = procSetForegroundWindow.Call(hwnd)
-			_, _, _ = procAttachThreadInput.Call(curTid, fgTid, 0)
-			return true
-		}
-	}
-	_, _, _ = procBringWindowToTop.Call(hwnd)
-	_, _, _ = procSetForegroundWindow.Call(hwnd)
-	return true
-}
-
-func sendVirtualKey(vk uint16, keyUp bool) bool {
-	if procSendInput.Find() != nil {
-		return false
-	}
-	var scan uint16
-	if procMapVirtualKeyW.Find() == nil {
-		sc, _, _ := procMapVirtualKeyW.Call(uintptr(vk), mapvkVkToVsc)
-		scan = uint16(sc)
-	}
-	var in win32Input
-	if scan != 0 {
-		flags := uint32(keyeventfScancode)
-		if keyUp {
-			flags |= keyeventfKeyUp
-		}
-		in = win32Input{
-			Type: inputKeyboard,
-			Ki: win32KeybdInput{
-				WVk:     0,
-				WScan:   scan,
-				DwFlags: flags,
-			},
-		}
-	} else {
-		flags := uint32(0)
-		if keyUp {
-			flags |= keyeventfKeyUp
-		}
-		in = win32Input{
-			Type: inputKeyboard,
-			Ki: win32KeybdInput{
-				WVk:     vk,
-				WScan:   0,
-				DwFlags: flags,
-			},
-		}
-	}
-	n, _, _ := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
-	return n == 1
-}
-
-func focusAndSendScrcpyPaste(hwnd uintptr, pid int, withShift bool) bool {
-	target := resolveLiveWindow(hwnd, pid)
-	if target == 0 {
-		return false
-	}
-	waitKeysReleased(350*time.Millisecond, vkReturn, vkLButton, vkLShift, vkRShift)
-	if ForegroundWindow() != target {
-		if !FocusWindow(target, pid) {
-			return false
-		}
-		focused := false
-		for i := 0; i < 16; i++ {
-			if ForegroundWindow() == target {
-				focused = true
-				break
-			}
-			time.Sleep(15 * time.Millisecond)
-		}
-		if !focused {
-			return false
-		}
-	}
-	time.Sleep(80 * time.Millisecond)
-	if !sendVirtualKey(vkLMenu, false) {
-		return false
-	}
-	if withShift {
-		time.Sleep(25 * time.Millisecond)
-		if !sendVirtualKey(vkLShift, false) {
-			time.Sleep(25 * time.Millisecond)
-			_ = sendVirtualKey(vkLMenu, true)
-			return false
-		}
-	}
-	time.Sleep(30 * time.Millisecond)
-	okDown := sendVirtualKey(vkKeyV, false)
-	time.Sleep(30 * time.Millisecond)
-	okUp := sendVirtualKey(vkKeyV, true)
-	time.Sleep(30 * time.Millisecond)
-	okShiftUp := true
-	if withShift {
-		okShiftUp = sendVirtualKey(vkLShift, true)
-		time.Sleep(25 * time.Millisecond)
-	}
-	okModUp := sendVirtualKey(vkLMenu, true)
-	return okDown && okUp && okShiftUp && okModUp
-}
-
-// FocusAndPasteToWindow activates a live scrcpy window and sends scrcpy's MOD+V (LAlt+V) paste shortcut.
-func FocusAndPasteToWindow(hwnd uintptr, pid int) bool {
-	return focusAndSendScrcpyPaste(hwnd, pid, false)
-}
-
-// FocusAndInjectTextToWindow activates a live scrcpy window and sends scrcpy's MOD+Shift+V (LAlt+Shift+V) key-injection paste shortcut.
-func FocusAndInjectTextToWindow(hwnd uintptr, pid int) bool {
-	return focusAndSendScrcpyPaste(hwnd, pid, true)
 }
 
 // PickPreferredWindowTarget returns the index in targets matching the foreground window,
@@ -1071,7 +921,7 @@ func getClientSize(hwnd uintptr) (w, h int, ok bool) {
 	return int(cr.Right - cr.Left), int(cr.Bottom - cr.Top), true
 }
 
-func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone <-chan struct{}, texCh <-chan TextureSize, onWindowReady func(uintptr), onTitleBarStyle func(uintptr, TitleBarStyle)) {
+func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone <-chan struct{}, texCh <-chan TextureSize, onWindowReady func(uintptr), onTitleBarStyle func(uintptr, TitleBarStyle), onPortraitConflict func()) {
 	theme := ResolveTitleBarTheme(opts.TitleBarTheme, opts.LauncherTheme, isWindowsAppsDarkMode())
 	wantAuto := !opts.Borderless && theme == "auto"
 	wantStaticDWM := !opts.Borderless && (theme == "dark" || theme == "light")
@@ -1080,7 +930,27 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 	appID := strings.TrimSpace(opts.AppUserModelID)
 	wantAppID := appID != ""
 	orientState := NewOrientationRestoreState(opts)
-	if pid <= 0 || (!wantDWM && !wantGeom && !wantAppID && onWindowReady == nil && onTitleBarStyle == nil) {
+	launchOrient := ClassifyOrientation(opts.TargetWidth, opts.TargetHeight)
+	landscapeGuard := NewLandscapeCompatGuard(opts, time.Now())
+	landscapeRejectedByApp := false
+	portraitConflictNotified := false
+	notifyPortraitConflictOnce := func() {
+		if portraitConflictNotified || onPortraitConflict == nil {
+			return
+		}
+		portraitConflictNotified = true
+		onPortraitConflict()
+	}
+	observeLandscapeTex := func(w, h int) {
+		if launchOrient == OrientLandscape && ClassifyOrientation(w, h) == OrientPortrait {
+			landscapeRejectedByApp = true
+		}
+		if landscapeGuard.OnTexture(w, h, time.Now()) {
+			landscapeRejectedByApp = true
+			notifyPortraitConflictOnce()
+		}
+	}
+	if pid <= 0 || (!wantDWM && !wantGeom && !wantAppID && onWindowReady == nil && onTitleBarStyle == nil && onPortraitConflict == nil) {
 		return
 	}
 
@@ -1138,6 +1008,7 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 			if !ok {
 				texCh = nil
 			} else {
+				observeLandscapeTex(tex.Width, tex.Height)
 				_ = orientState.OnTexture(tex.Width, tex.Height, false)
 			}
 		case <-ticker.C:
@@ -1228,6 +1099,7 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 				if !ok {
 					texCh = nil
 				} else {
+					observeLandscapeTex(tex.Width, tex.Height)
 					if act := orientState.OnTexture(tex.Width, tex.Height, isWindowZoomed(hwnd)); act != RestoreNone {
 						pendingStartupRestore = act
 					} else if orientState.CurrentOrient == OrientLandscape {
@@ -1259,7 +1131,7 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 				continue
 			}
 
-			if wantGeom && geomOK && !userInteracted && !isWindowZoomedOrIconic(hwnd) && !orientState.EnteredLandscape {
+			if wantGeom && geomOK && !userInteracted && !isWindowZoomedOrIconic(hwnd) && !orientState.EnteredLandscape && !landscapeRejectedByApp {
 				if isLeftMouseDown() {
 					userInteracted = true
 				}
@@ -1269,7 +1141,9 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 						if r2, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr))); r2 != 0 {
 							curW := int(cr.Right - cr.Left)
 							curH := int(cr.Bottom - cr.Top)
-							if absInt(int(wr.Left)-lastWinX) <= 6 &&
+							if launchOrient == OrientLandscape && ClassifyOrientation(curW, curH) == OrientPortrait {
+								landscapeRejectedByApp = true
+							} else if absInt(int(wr.Left)-lastWinX) <= 6 &&
 								absInt(int(wr.Top)-lastWinY) <= 6 &&
 								(curW < wantW-4 || curH < wantH-4) {
 								lastWinX, lastWinY, wantW, wantH, geomOK = applyWindowGeometry(hwnd, opts.TargetWidth, opts.TargetHeight, opts.ExistingWindows)
@@ -1285,13 +1159,22 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 				}
 			}
 
+			if landscapeGuard.CheckSustainedPortrait(time.Now()) {
+				landscapeRejectedByApp = true
+				notifyPortraitConflictOnce()
+			}
+
 			if wantAuto && !isWindowIconic(hwnd) {
 				_ = applyAdaptiveOnce(idx == 0)
 			}
 		}
 	}
 
-	if !wantAuto && !orientState.Enabled {
+	guardActive := func() bool {
+		return landscapeGuard.Enabled && !landscapeGuard.Triggered && time.Since(landscapeGuard.StartedAt) <= landscapeGuard.WatchWindow
+	}
+
+	if !wantAuto && !orientState.Enabled && !guardActive() {
 		return
 	}
 
@@ -1350,6 +1233,11 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 	}
 
 	for {
+		guardWatching := guardActive()
+		if !wantAuto && !orientState.Enabled && !guardWatching {
+			return
+		}
+
 		adaptiveInterval := adaptiveBgInterval
 		if wantAuto && procGetForegroundWindow.Find() == nil {
 			if fg, _, _ := procGetForegroundWindow.Call(); fg == hwnd {
@@ -1364,6 +1252,8 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 		case orientState.Enabled && prevZoomed:
 			nextWait = orientPollZoomedInterval
 		case orientState.Enabled:
+			nextWait = orientPollNormalInterval
+		case guardWatching:
 			nextWait = orientPollNormalInterval
 		default:
 			nextWait = adaptiveInterval
@@ -1383,6 +1273,7 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 				texCh = nil
 				continue
 			}
+			observeLandscapeTex(tex.Width, tex.Height)
 			action := orientState.OnTexture(tex.Width, tex.Height, isWindowZoomed(hwnd))
 			if action != RestoreNone {
 				executeRestore(action)
@@ -1400,6 +1291,14 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 		curZoomed := isWindowZoomed(hwnd)
 		curW, curH, hasClient := getClientSize(hwnd)
 		leftDown := isLeftMouseDown()
+
+		if launchOrient == OrientLandscape && hasClient && ClassifyOrientation(curW, curH) == OrientPortrait {
+			landscapeRejectedByApp = true
+		}
+		if landscapeGuard.CheckSustainedPortrait(time.Now()) {
+			landscapeRejectedByApp = true
+			notifyPortraitConflictOnce()
+		}
 
 		if orientState.Enabled {
 			if restoreStep < 0 && wasDragging && !leftDown && !curZoomed && !prevZoomed && hasClient {
@@ -1440,4 +1339,93 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 			lastAdaptiveAt = time.Now()
 		}
 	}
+}
+
+var (
+	hiddenTitleBarSubclassOnce sync.Once
+	hiddenTitleBarSubclassCB   uintptr
+)
+
+func computeHiddenTitleBarTopEdgeHitTest(clientX, clientWidth, cornerPx int32, maximized, resizable bool) uintptr {
+	if maximized || !resizable {
+		return htCaption
+	}
+	if clientX < cornerPx {
+		return htTopLeft
+	}
+	if clientX >= clientWidth-cornerPx {
+		return htTopRight
+	}
+	return htTop
+}
+
+func isNativeCaptionButtonHitTest(ht uintptr) bool {
+	return ht == htMinButton || ht == htMaxButton || ht == htClose
+}
+
+func hiddenTitleBarSubclassProc(hwnd, msg, wParam, lParam, uIdSubclass, _ uintptr) uintptr {
+	switch uint32(msg) {
+	case wmNCDestroy:
+		if procRemoveWindowSubclass.Find() == nil {
+			_, _, _ = procRemoveWindowSubclass.Call(hwnd, hiddenTitleBarSubclassCB, uIdSubclass)
+		}
+	case wmNCHitTest:
+		sx := int32(int16(lParam & 0xFFFF))
+		sy := int32(int16((lParam >> 16) & 0xFFFF))
+		var wr, cr win32Rect
+		pt := win32Point{X: sx, Y: sy}
+		gotWR, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr)))
+		gotCR, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr)))
+		gotPT := procScreenToClient.Find() == nil
+		if gotPT {
+			r, _, _ := procScreenToClient.Call(hwnd, uintptr(unsafe.Pointer(&pt)))
+			gotPT = r != 0
+		}
+		dpi := int32(96)
+		if procGetDpiForWindow.Find() == nil {
+			if d, _, _ := procGetDpiForWindow.Call(hwnd); d > 0 {
+				dpi = int32(d)
+			}
+		}
+		cornerPx := (16*dpi + 48) / 96
+		maximized := isWindowZoomed(hwnd)
+		style, _, _ := procGetWindowLongW.Call(hwnd, gwlStyle)
+		resizable := style&wsThickFrame != 0
+
+		if gotWR != 0 && gotCR != 0 && gotPT &&
+			sx >= wr.Left && sx < wr.Right && sy >= wr.Top && sy < wr.Bottom && pt.Y < 0 {
+			return computeHiddenTitleBarTopEdgeHitTest(pt.X, cr.Right, cornerPx, maximized, resizable)
+		}
+		ht, _, _ := procDefSubclassProc.Call(hwnd, msg, wParam, lParam)
+		if isNativeCaptionButtonHitTest(ht) {
+			return computeHiddenTitleBarTopEdgeHitTest(pt.X, cr.Right, cornerPx, maximized, resizable)
+		}
+		return ht
+	case wmNCMouseMove, wmNCLButtonDown, wmNCLButtonUp, wmNCLButtonDblClk:
+		if isNativeCaptionButtonHitTest(uintptr(uint32(wParam))) {
+			return 0
+		}
+	}
+	res, _, _ := procDefSubclassProc.Call(hwnd, msg, wParam, lParam)
+	return res
+}
+
+// InstallHiddenTitleBarHitTestFix installs a Win32 subclass on a hidden-titlebar window
+// so native caption button hit-testing (HTMINBUTTON/HTMAXBUTTON/HTCLOSE) never bleeds
+// through the top border strip under DWM/Mica compositing.
+func InstallHiddenTitleBarHitTestFix(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	if r, _, _ := procIsWindow.Call(hwnd); r == 0 {
+		return false
+	}
+	if procSetWindowSubclass.Find() != nil || procDefSubclassProc.Find() != nil {
+		return false
+	}
+	hiddenTitleBarSubclassOnce.Do(func() {
+		hiddenTitleBarSubclassCB = syscall.NewCallback(hiddenTitleBarSubclassProc)
+	})
+	r, _, _ := procSetWindowSubclass.Call(hwnd, hiddenTitleBarSubclassCB, hiddenTitleBarSubclassID, 0)
+	return r != 0
 }

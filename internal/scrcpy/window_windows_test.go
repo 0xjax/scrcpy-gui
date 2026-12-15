@@ -3,6 +3,7 @@
 package scrcpy
 
 import (
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -47,27 +48,6 @@ func TestTopStripSamplerAndWindowFromPointSmoke(t *testing.T) {
 	if FocusWindow(0, 0) {
 		t.Fatal("expected FocusWindow(0, 0) to return false")
 	}
-	if FocusAndPasteToWindow(0, 0) {
-		t.Fatal("expected FocusAndPasteToWindow(0, 0) to return false")
-	}
-	if FocusAndInjectTextToWindow(0, 0) {
-		t.Fatal("expected FocusAndInjectTextToWindow(0, 0) to return false")
-	}
-	wantInputSize := uintptr(40)
-	if unsafe.Sizeof(uintptr(0)) == 4 {
-		wantInputSize = 28
-	}
-	if got := unsafe.Sizeof(win32Input{}); got != wantInputSize {
-		t.Fatalf("sizeof(win32Input) = %d, want %d", got, wantInputSize)
-	}
-	if procMapVirtualKeyW.Find() == nil {
-		scAlt, _, _ := procMapVirtualKeyW.Call(vkLMenu, mapvkVkToVsc)
-		scShift, _, _ := procMapVirtualKeyW.Call(vkLShift, mapvkVkToVsc)
-		scV, _, _ := procMapVirtualKeyW.Call(vkKeyV, mapvkVkToVsc)
-		if scAlt == 0 || scShift == 0 || scV == 0 {
-			t.Fatalf("expected non-zero hardware scancodes for LMenu/LShift/V, got alt=%d shift=%d v=%d", scAlt, scShift, scV)
-		}
-	}
 	if CloseWindowGracefully(0, 0) {
 		t.Fatal("expected CloseWindowGracefully(0, 0) to return false")
 	}
@@ -86,6 +66,9 @@ func TestApplyWindowAppUserModelIDRoundTrip(t *testing.T) {
 	if applyWindowAppUserModelID(0, "ScrcpyApps.App.com.example.test") {
 		t.Fatal("expected applyWindowAppUserModelID(0, ...) to return false")
 	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	procGetModuleHandleW := kernel32.NewProc("GetModuleHandleW")
 	procWideCharToMultiByte := kernel32.NewProc("WideCharToMultiByte")
@@ -178,4 +161,98 @@ func TestApplyWindowAppUserModelIDRoundTrip(t *testing.T) {
 	if gotID != wantID {
 		t.Fatalf("AppUserModelID round-trip = %q, want %q", gotID, wantID)
 	}
+}
+
+func TestHiddenTitleBarHitTestFix(t *testing.T) {
+	if InstallHiddenTitleBarHitTestFix(0) {
+		t.Fatal("expected InstallHiddenTitleBarHitTestFix(0) to return false")
+	}
+
+	if got := computeHiddenTitleBarTopEdgeHitTest(5, 800, 16, false, true); got != htTopLeft {
+		t.Fatalf("left corner hitTest = %d, want htTopLeft (%d)", got, htTopLeft)
+	}
+	if got := computeHiddenTitleBarTopEdgeHitTest(400, 800, 16, false, true); got != htTop {
+		t.Fatalf("middle edge hitTest = %d, want htTop (%d)", got, htTop)
+	}
+	if got := computeHiddenTitleBarTopEdgeHitTest(790, 800, 16, false, true); got != htTopRight {
+		t.Fatalf("right corner hitTest = %d, want htTopRight (%d)", got, htTopRight)
+	}
+	if got := computeHiddenTitleBarTopEdgeHitTest(790, 800, 16, true, true); got != htCaption {
+		t.Fatalf("maximized edge hitTest = %d, want htCaption (%d)", got, htCaption)
+	}
+	if got := computeHiddenTitleBarTopEdgeHitTest(790, 800, 16, false, false); got != htCaption {
+		t.Fatalf("non-resizable edge hitTest = %d, want htCaption (%d)", got, htCaption)
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	procGetModuleHandleW := kernel32.NewProc("GetModuleHandleW")
+	procCreateWindowExW := user32.NewProc("CreateWindowExW")
+	procDestroyWindow := user32.NewProc("DestroyWindow")
+	procSendMessageW := user32.NewProc("SendMessageW")
+
+	className, _ := syscall.UTF16PtrFromString("STATIC")
+	winTitle, _ := syscall.UTF16PtrFromString("hidden-titlebar-ht-test")
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	hwnd, _, _ := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(winTitle)),
+		wsOverlappedWindow,
+		100, 100, 600, 400,
+		0, 0, hInst, 0,
+	)
+	if hwnd == 0 {
+		t.Fatal("failed to create test window")
+	}
+	destroyed := false
+	defer func() {
+		if !destroyed {
+			_, _, _ = procDestroyWindow.Call(hwnd)
+		}
+	}()
+
+	if !InstallHiddenTitleBarHitTestFix(hwnd) {
+		t.Fatal("expected InstallHiddenTitleBarHitTestFix to succeed on live window")
+	}
+	if !InstallHiddenTitleBarHitTestFix(hwnd) {
+		t.Fatal("expected idempotent InstallHiddenTitleBarHitTestFix reinstall to succeed")
+	}
+
+	var wr win32Rect
+	if r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr))); r == 0 {
+		t.Fatal("GetWindowRect failed")
+	}
+	packLParam := func(x, y int32) uintptr {
+		return uintptr(uint16(int16(x))) | (uintptr(uint16(int16(y))) << 16)
+	}
+
+	for _, tc := range []struct {
+		name string
+		x, y int32
+		want uintptr
+	}{
+		{"top-right corner", wr.Right - 20, wr.Top, htTopRight},
+		{"above close button", wr.Right - 40, wr.Top, htTop},
+		{"top-left corner", wr.Left + 10, wr.Top, htTopLeft},
+	} {
+		ht, _, _ := procSendMessageW.Call(hwnd, wmNCHitTest, 0, packLParam(tc.x, tc.y))
+		if ht == htClose || ht == htMaxButton || ht == htMinButton {
+			t.Fatalf("%s leaked native caption button hit-test %d", tc.name, ht)
+		}
+		if ht != tc.want {
+			t.Fatalf("%s hit-test = %d, want %d", tc.name, ht, tc.want)
+		}
+	}
+
+	outsideHT, _, _ := procSendMessageW.Call(hwnd, wmNCHitTest, 0, packLParam(wr.Right-20, wr.Top-5))
+	if outsideHT == htTop || outsideHT == htTopRight {
+		t.Fatalf("point outside window should not return top resize hit-test, got %d", outsideHT)
+	}
+
+	if r, _, _ := procDestroyWindow.Call(hwnd); r == 0 {
+		t.Fatal("DestroyWindow failed after subclass removal")
+	}
+	destroyed = true
 }

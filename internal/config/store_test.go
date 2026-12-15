@@ -9,8 +9,8 @@ import (
 )
 
 func TestDefaultDisplayAndNormalize(t *testing.T) {
-	if DefaultDisplay != "1152x1440/200" {
-		t.Fatalf("DefaultDisplay = %q, want %q", DefaultDisplay, "1152x1440/200")
+	if DefaultDisplay != "864x1296/200" {
+		t.Fatalf("DefaultDisplay = %q, want %q", DefaultDisplay, "864x1296/200")
 	}
 	if got := DefaultDefaults().Display; got != DefaultDisplay {
 		t.Fatalf("DefaultDefaults().Display = %q, want %q", got, DefaultDisplay)
@@ -129,8 +129,42 @@ func TestLoadPreservesSavedDisplay(t *testing.T) {
 	if loaded.Defaults.FloatingBarMode != DefaultFloatingBarMode || loaded.Defaults.GlobalHotkey != "" {
 		t.Fatalf("Load missing floating bar defaults: %+v", loaded.Defaults)
 	}
+	if loaded.Defaults.KeyboardMode != DefaultKeyboardMode || loaded.Defaults.DisplayIMEPolicy != DefaultDisplayIMEPolicy {
+		t.Fatalf("Load missing keyboard/ime defaults: %+v", loaded.Defaults)
+	}
 	if loaded.Apps[0].StopOnClose != "" {
 		t.Fatalf("Load missing app StopOnClose = %q, want empty", loaded.Apps[0].StopOnClose)
+	}
+}
+
+func TestLoadWithDefaultDisplayInitializesAndPreservesExisting(t *testing.T) {
+	p := paths.NewForRoot(t.TempDir())
+	fresh, err := LoadWithDefaultDisplay(p, "832x1040/200")
+	if err != nil {
+		t.Fatalf("LoadWithDefaultDisplay fresh failed: %v", err)
+	}
+	if fresh.Defaults.Display != "832x1040/200" {
+		t.Fatalf("LoadWithDefaultDisplay fresh Display = %q, want %q", fresh.Defaults.Display, "832x1040/200")
+	}
+
+	reloaded, err := LoadWithDefaultDisplay(p, "720x904/200")
+	if err != nil {
+		t.Fatalf("LoadWithDefaultDisplay reload failed: %v", err)
+	}
+	if reloaded.Defaults.Display != "832x1040/200" {
+		t.Fatalf("LoadWithDefaultDisplay overwrote saved Display: got %q, want %q", reloaded.Defaults.Display, "832x1040/200")
+	}
+
+	reloaded.Defaults.Display = "1920x1080/240"
+	if err := Save(p, reloaded); err != nil {
+		t.Fatal(err)
+	}
+	preserved, err := LoadWithDefaultDisplay(p, "832x1040/200")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preserved.Defaults.Display != "1920x1080/240" {
+		t.Fatalf("LoadWithDefaultDisplay failed to preserve user Display: got %q", preserved.Defaults.Display)
 	}
 }
 
@@ -197,7 +231,8 @@ func TestKeyboardAndDisplayIMENormalizeAndRoundTrip(t *testing.T) {
 		kbIn, kbWant   string
 		imeIn, imeWant string
 	}{
-		{"sdk", "sdk", "", ""},
+		{"", DefaultKeyboardMode, "", DefaultDisplayIMEPolicy},
+		{"sdk", "sdk", "", DefaultDisplayIMEPolicy},
 		{" UHID ", "uhid", " LOCAL ", "local"},
 		{"SDK", "sdk", "Fallback", "fallback"},
 		{"uhid", "uhid", "HIDE", "hide"},
@@ -211,8 +246,8 @@ func TestKeyboardAndDisplayIMENormalizeAndRoundTrip(t *testing.T) {
 
 	p := paths.NewForRoot(t.TempDir())
 	rt := CreateDefault()
-	rt.Defaults.KeyboardMode = "uhid"
-	rt.Defaults.DisplayIMEPolicy = "local"
+	rt.Defaults.KeyboardMode = "sdk"
+	rt.Defaults.DisplayIMEPolicy = "fallback"
 	if err := Save(p, rt); err != nil {
 		t.Fatalf("Save failed: %v", err)
 	}
@@ -220,7 +255,7 @@ func TestKeyboardAndDisplayIMENormalizeAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if loaded.Defaults.KeyboardMode != "uhid" || loaded.Defaults.DisplayIMEPolicy != "local" {
+	if loaded.Defaults.KeyboardMode != "sdk" || loaded.Defaults.DisplayIMEPolicy != "fallback" {
 		t.Fatalf("unexpected round-trip keyboard/ime: %+v", loaded.Defaults)
 	}
 }
@@ -233,7 +268,8 @@ func TestLegacyKeepUnlockedMinutesIgnoredOnLoad(t *testing.T) {
 	const legacy = `{
   "defaults": {
     "display": "1920x1200/160",
-    "keepUnlockedMinutes": 30
+    "keepUnlockedMinutes": 30,
+    "powerOffOnClose": true
   },
   "apps": [
     {

@@ -614,6 +614,15 @@ public final class IconHelper {
         }
 
         try {
+            if (ctx != null) {
+                PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+                if (isDeviceLockedOrAsleep(pm, km)) {
+                    System.out.println("ERR:DEVICE_LOCKED");
+                    System.out.flush();
+                    return;
+                }
+            }
             Class<?> scClass = Class.forName("android.view.SurfaceControl");
             Method setPower = scClass.getMethod("setDisplayPowerMode", IBinder.class, int.class);
             List<IBinder> tokens = getPhysicalDisplayTokens(scClass);
@@ -643,7 +652,7 @@ public final class IconHelper {
             if (mode == DISPLAY_POWER_MODE_NORMAL && ctx != null) {
                 PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
                 if (pm != null && !pm.isInteractive()) {
-                    System.out.println("OK:DISPLAY_POWER:on:asleep");
+                    System.out.println("ERR:DEVICE_LOCKED");
                     System.out.flush();
                     return;
                 }
@@ -773,7 +782,11 @@ public final class IconHelper {
             return;
         }
         KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
-        boolean seenUnlocked = !isDeviceLockedOrAsleep(pm, km);
+        if (isDeviceLockedOrAsleep(pm, km)) {
+            System.out.println("ERR:DEVICE_LOCKED");
+            System.out.flush();
+            return;
+        }
 
         PowerManager.WakeLock wl = pm.newWakeLock(WAKE_LOCK_SCREEN_BRIGHT, "ScrcpyApps:KeepUnlocked");
         wl.setReferenceCounted(false);
@@ -808,10 +821,7 @@ public final class IconHelper {
                     break;
                 }
                 Thread.sleep(Math.min(1000L, remainingMs));
-                boolean lockedNow = isDeviceLockedOrAsleep(pm, km);
-                if (!lockedNow) {
-                    seenUnlocked = true;
-                } else if (seenUnlocked) {
+                if (isDeviceLockedOrAsleep(pm, km)) {
                     lockedRelease = true;
                     break;
                 }

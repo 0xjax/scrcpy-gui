@@ -48,6 +48,9 @@ func TestBuildAppArgsAndFlexClamping(t *testing.T) {
 	if !slices.Contains(normal, "--start-app=com.example.test") || !slices.Contains(normal, "--window-title=Test") {
 		t.Fatalf("missing start-app/window-title: %v", normal)
 	}
+	if !slices.Contains(normal, "--keyboard=uhid") || !slices.Contains(normal, "--display-ime-policy=local") {
+		t.Fatalf("expected default physical keyboard + local IME flags on normal args, got %v", normal)
+	}
 
 	fs := BuildAppArgs(d, config.AppEntry{Name: "FS", Package: "com.example.test", ExtraArgs: "--fullscreen"}, false)
 	if !slices.Contains(fs, "--new-display="+config.DefaultDisplay) {
@@ -71,15 +74,19 @@ func TestBuildAppArgsAndFlexClamping(t *testing.T) {
 	}
 
 	mirror := BuildMirrorArgs(d)
-	if !slices.Contains(mirror, "-b16M") || !slices.Contains(mirror, "--keep-active") || !slices.Contains(mirror, "--window-title=手机主屏") {
+	if !slices.Contains(mirror, "-b16M") || !slices.Contains(mirror, "--keep-active") || !slices.Contains(mirror, "--keyboard=uhid") || !slices.Contains(mirror, "--window-title=手机主屏") {
 		t.Fatalf("mirror args mismatch: %v", mirror)
+	}
+	for _, tok := range mirror {
+		if strings.HasPrefix(tok, "--display-ime-policy") {
+			t.Fatalf("mirror args must never emit --display-ime-policy, got %v", mirror)
+		}
 	}
 }
 
 func TestBuildArgsWithScreenOffAndSerial(t *testing.T) {
 	d := config.DefaultDefaults()
 	d.TurnScreenOff = true
-	d.PowerOffOnClose = true
 
 	args := BuildAppArgsWithOptions(d, config.AppEntry{Name: "App", Package: "com.example.app"}, LaunchOptions{
 		Serial: "DEMO0001",
@@ -87,8 +94,17 @@ func TestBuildArgsWithScreenOffAndSerial(t *testing.T) {
 	if len(args) < 2 || args[0] != "-s" || args[1] != "DEMO0001" {
 		t.Fatalf("expected leading -s DEMO0001, got %v", args)
 	}
-	if !slices.Contains(args, "--turn-screen-off") || !slices.Contains(args, "--power-off-on-close") || !slices.Contains(args, "--keep-active") {
-		t.Fatalf("expected screen-off and keep-active flags, got %v", args)
+	if !slices.Contains(args, "--turn-screen-off") || !slices.Contains(args, "--keep-active") || slices.Contains(args, "--power-off-on-close") {
+		t.Fatalf("expected screen-off and keep-active without power-off-on-close, got %v", args)
+	}
+
+	manualCloseOff := BuildAppArgsWithOptions(d, config.AppEntry{
+		Name:      "App",
+		Package:   "com.example.app",
+		ExtraArgs: "--power-off-on-close",
+	}, LaunchOptions{Serial: "DEMO0001"})
+	if !slices.Contains(manualCloseOff, "--power-off-on-close") {
+		t.Fatalf("expected manual ExtraArgs --power-off-on-close preserved, got %v", manualCloseOff)
 	}
 
 	// ExtraArgs overriding -s and -S should not emit duplicates.
@@ -133,13 +149,27 @@ func TestBuildArgsWithScreenOffAndSerial(t *testing.T) {
 		t.Fatalf("expected ForceColdStart to emit +pkg cold start, got %v", forcedCold)
 	}
 
-	// KeyboardMode=uhid and DisplayIMEPolicy=local|hide emit expected flags cleanly and honor ExtraArgs overrides.
+	// Input mode presets (uhid+local, sdk+local, sdk+fallback), manual hide, and ExtraArgs overrides.
 	dUHID := config.DefaultDefaults()
-	dUHID.KeyboardMode = "uhid"
-	dUHID.DisplayIMEPolicy = "local"
 	uhidApp := BuildAppArgsWithOptions(dUHID, config.AppEntry{Name: "WeChat", Package: "com.tencent.mm"}, LaunchOptions{Serial: "SER01"})
 	if !slices.Contains(uhidApp, "--keyboard=uhid") || !slices.Contains(uhidApp, "--display-ime-policy=local") {
-		t.Fatalf("expected --keyboard=uhid and --display-ime-policy=local on app args, got %v", uhidApp)
+		t.Fatalf("expected --keyboard=uhid and --display-ime-policy=local on default app args, got %v", uhidApp)
+	}
+
+	dWindowIME := config.DefaultDefaults()
+	dWindowIME.KeyboardMode = "sdk"
+	dWindowIME.DisplayIMEPolicy = "local"
+	windowIMEApp := BuildAppArgsWithOptions(dWindowIME, config.AppEntry{Name: "App", Package: "com.example.app"}, LaunchOptions{})
+	if slices.Contains(windowIMEApp, "--keyboard=uhid") || !slices.Contains(windowIMEApp, "--display-ime-policy=local") {
+		t.Fatalf("expected sdk keyboard (no --keyboard=uhid) and --display-ime-policy=local, got %v", windowIMEApp)
+	}
+
+	dPhoneIME := config.DefaultDefaults()
+	dPhoneIME.KeyboardMode = "sdk"
+	dPhoneIME.DisplayIMEPolicy = "fallback"
+	phoneIMEApp := BuildAppArgsWithOptions(dPhoneIME, config.AppEntry{Name: "App", Package: "com.example.app"}, LaunchOptions{})
+	if slices.Contains(phoneIMEApp, "--keyboard=uhid") || !slices.Contains(phoneIMEApp, "--display-ime-policy=fallback") {
+		t.Fatalf("expected sdk keyboard and --display-ime-policy=fallback, got %v", phoneIMEApp)
 	}
 
 	dHide := config.DefaultDefaults()
@@ -611,5 +641,29 @@ func TestBuildMirrorNoAudioAndRelayArgs(t *testing.T) {
 	relayDefault := BuildAudioRelayArgs("")
 	if !slices.Equal(relayDefault, []string{"--no-video", "--no-control", "--no-window"}) {
 		t.Fatalf("BuildAudioRelayArgs(\"\") = %v", relayDefault)
+	}
+}
+
+func TestBuildAppArgsDisableFlexCompat(t *testing.T) {
+	d := config.DefaultDefaults()
+	app := config.AppEntry{
+		Name:    "Weather",
+		Package: "com.vivo.weather",
+		Display: "1920x1080/200",
+	}
+	wantDisp := "--new-display=" + ClampDisplayForFlex("1920x1080/200")
+	compatArgs := BuildAppArgsWithOptions(d, app, LaunchOptions{
+		DisableFlexDisplay: true,
+	})
+	if !slices.Contains(compatArgs, wantDisp) {
+		t.Fatalf("expected clamped display %q preserved when DisableFlexDisplay=true, got %v", wantDisp, compatArgs)
+	}
+	if slices.Contains(compatArgs, "-x") {
+		t.Fatalf("did not expect -x flag when DisableFlexDisplay=true, got %v", compatArgs)
+	}
+
+	normalArgs := BuildAppArgsWithOptions(d, app, LaunchOptions{})
+	if !slices.Contains(normalArgs, "-x") {
+		t.Fatalf("expected -x flag when DisableFlexDisplay=false, got %v", normalArgs)
 	}
 }

@@ -134,7 +134,44 @@ func TestComputeTitleBarDockRect(t *testing.T) {
 		t.Fatalf("unexpected left-clamped dock placement: %+v", leftClamped)
 	}
 
-	// 7. Ultra-narrow window where even compact width cannot fit -> OK=false.
+	// 7. Three-tier narrow fallback with MinWidthDIP: fits ultra-compact (hides secondary button), rejects below MinWidthDIP.
+	ultraCompact := ComputeTitleBarDockRect(TitleBarDockRectInput{
+		VisRect:         ScreenRect{Left: 0, Top: 0, Right: 420, Bottom: 900},
+		ClientTop:       32,
+		HasCaption:      true,
+		HasCaptionBtns:  true,
+		CaptionBtns:     ScreenRect{Left: 282, Top: 0, Right: 420, Bottom: 32},
+		DPI:             96,
+		TitleRuneLen:    4,
+		FullWidthDIP:    250,
+		CompactWidthDIP: 180,
+		MinWidthDIP:     140,
+		BarHeightDIP:    26,
+	})
+	if !ultraCompact.OK || !ultraCompact.Compact || !ultraCompact.HideSecondary {
+		t.Fatalf("expected ultra-compact 3rd-tier dock, got %+v", ultraCompact)
+	}
+	if gotW := ultraCompact.Rect.Right - ultraCompact.Rect.Left; gotW != 140 {
+		t.Fatalf("expected ultra-compact width 140, got %d (%+v)", gotW, ultraCompact.Rect)
+	}
+	tooNarrowForMin := ComputeTitleBarDockRect(TitleBarDockRectInput{
+		VisRect:         ScreenRect{Left: 0, Top: 0, Right: 420, Bottom: 900},
+		ClientTop:       32,
+		HasCaption:      true,
+		HasCaptionBtns:  true,
+		CaptionBtns:     ScreenRect{Left: 240, Top: 0, Right: 420, Bottom: 32},
+		DPI:             96,
+		TitleRuneLen:    4,
+		FullWidthDIP:    250,
+		CompactWidthDIP: 180,
+		MinWidthDIP:     140,
+		BarHeightDIP:    26,
+	})
+	if tooNarrowForMin.OK {
+		t.Fatalf("expected window narrower than MinWidthDIP to reject docking, got %+v", tooNarrowForMin)
+	}
+
+	// 8. Ultra-narrow window where even compact width cannot fit -> OK=false.
 	tiny := ComputeTitleBarDockRect(TitleBarDockRectInput{
 		VisRect:         ScreenRect{Left: 0, Top: 0, Right: 300, Bottom: 600},
 		ClientTop:       32,

@@ -43,6 +43,16 @@ type DeviceQuickState struct {
 	AudioRemoteSubmix   bool
 	PhysicalScreenKnown bool
 	PhysicalScreenOff   bool
+	DeviceLockedKnown   bool
+	DeviceLocked        bool
+}
+
+// DevicePowerLockState captures physical display power and keyguard lock status.
+type DevicePowerLockState struct {
+	PhysicalScreenKnown bool
+	PhysicalScreenOff   bool
+	DeviceLockedKnown   bool
+	DeviceLocked        bool
 }
 
 // NotificationAction represents a quick action button declared by an Android notification.
@@ -88,6 +98,14 @@ func DeviceNotificationsEqual(x, y []DeviceNotification) bool {
 	return slices.EqualFunc(x, y, DeviceNotificationEqual)
 }
 
+const deviceDispPowerShellCmd = `echo ---DISP---; dumpsys SurfaceFlinger 2>/dev/null | grep -E '^(Virtual )?Display [0-9]+$|^[[:space:]]*powerMode=' | head -n 10; ` +
+	`dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='`
+
+const deviceTrustWinShellCmd = `echo ---TRUST---; dumpsys trust 2>/dev/null | grep -m 4 'deviceLocked='; ` +
+	`echo ---WIN---; dumpsys window policy 2>/dev/null | grep -E 'isStatusBarKeyguard|mShowingLockscreen|mInputRestricted|mKeyguardOccluded' | head -n 8`
+
+const devicePowerLockStateShellCmd = deviceDispPowerShellCmd + `; ` + deviceTrustWinShellCmd
+
 const quickStateShellCmd = `echo BT=$(settings get global bluetooth_on 2>/dev/null); ` +
 	`echo LP=$(settings get global low_power 2>/dev/null); ` +
 	`echo DND=$(settings get global zen_mode 2>/dev/null); ` +
@@ -98,8 +116,8 @@ const quickStateShellCmd = `echo BT=$(settings get global bluetooth_on 2>/dev/nu
 	`echo ---BAT---; dumpsys battery; ` +
 	`echo ---VOL---; cmd media_session volume --stream 3 --get 2>/dev/null; ` +
 	`echo ---AUD---; dumpsys audio 2>/dev/null | sed -n '/- STREAM_MUSIC:/,/^$/p'; ` +
-	`echo ---DISP---; dumpsys SurfaceFlinger 2>/dev/null | grep -E '^(Virtual )?Display [0-9]+$|^[[:space:]]*powerMode=' | head -n 10; ` +
-	`dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='`
+	deviceDispPowerShellCmd + `; ` +
+	deviceTrustWinShellCmd
 
 // QueryDeviceQuickState fetches battery, DND, Bluetooth, power saver, rotation, brightness, and volume in one ADB call.
 func QueryDeviceQuickState(ctx context.Context, p *paths.Paths, serial string) (DeviceQuickState, error) {
@@ -145,10 +163,8 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 		audMax          int
 		hasAudVol       bool
 		audVol          int
-		dispKind        string
-		hasSFPower      bool
-		hasWakefulness  bool
-		wakefulnessOff  bool
+		disp            dispPowerTracker
+		lock            lockStateTracker
 	)
 
 	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
@@ -169,6 +185,15 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 			continue
 		case "---DISP---":
 			section = "disp"
+			continue
+		case "---TRUST---":
+			section = "trust"
+			continue
+		case "---WIN---":
+			section = "win"
+			continue
+		case "---PWR---":
+			section = "pwr"
 			continue
 		}
 
@@ -287,42 +312,23 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 			}
 
 		case "disp":
-			if strings.HasPrefix(line, "Virtual Display ") {
-				dispKind = "virtual"
-				continue
-			}
-			if strings.HasPrefix(line, "Display ") {
-				dispKind = "physical"
-				continue
-			}
-			if val, ok := strings.CutPrefix(line, "powerMode="); ok {
-				if dispKind == "physical" && !hasSFPower {
-					hasSFPower = true
-					st.PhysicalScreenKnown = true
-					m := strings.ToLower(strings.TrimSpace(val))
-					st.PhysicalScreenOff = !(m == "on" || m == "normal" || m == "2")
-				}
-				continue
-			}
-			if idx := strings.Index(line, "mWakefulness="); idx >= 0 {
-				fields := strings.Fields(line[idx+len("mWakefulness="):])
-				if len(fields) > 0 {
-					w := strings.ToLower(fields[0])
-					if w == "asleep" || w == "dozing" {
-						hasWakefulness = true
-						wakefulnessOff = true
-					} else if w == "awake" {
-						hasWakefulness = true
-						wakefulnessOff = false
-					}
-				}
-			}
+			disp.feed(line)
+		case "trust":
+			lock.feedTrust(line)
+		case "win":
+			lock.feedWin(line)
+		case "pwr":
+			disp.feedWakefulness(line)
 		}
 	}
 
-	if !hasSFPower && hasWakefulness {
+	if off, known := disp.physicalScreen(); known {
 		st.PhysicalScreenKnown = true
-		st.PhysicalScreenOff = wakefulnessOff
+		st.PhysicalScreenOff = off
+	}
+	if locked, known := lock.resolve(disp.hasWakefulness, disp.wakefulnessOff); known {
+		st.DeviceLockedKnown = true
+		st.DeviceLocked = locked
 	}
 
 	if !st.HasFloatBright && hasIntBri {
@@ -949,31 +955,58 @@ func SetBrightnessPct(ctx context.Context, p *paths.Paths, serial string, pct in
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "调节屏幕亮度失败。", cmd)
 }
 
-// ParseCmdDisplayPowerOutput reports whether `cmd display power-off/power-reset` completed cleanly.
-func ParseCmdDisplayPowerOutput(output string) bool {
+const displayPowerUnlockGuardShell = `w=$(dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='); ` +
+	`case "$w" in *Asleep*|*Dozing*) echo ERR:DEVICE_LOCKED; exit 0 ;; esac; ` +
+	`t=$(dumpsys trust 2>/dev/null | grep -m 4 'deviceLocked='); ` +
+	`tline=$(printf '%s\n' "$t" | grep -F -m 1 '(current)'); ` +
+	`if [ -z "$tline" ]; then tline=$(printf '%s\n' "$t" | grep -F -m 1 '(id=0,'); fi; ` +
+	`if [ -z "$tline" ]; then tline=$(printf '%s\n' "$t" | grep -F -m 1 'User '); fi; ` +
+	`if [ -z "$tline" ]; then tline=$(printf '%s\n' "$t" | grep -F -m 1 'deviceLocked='); fi; ` +
+	`case "$tline" in *'deviceLocked=1'*|*'deviceLocked=true'*) echo ERR:DEVICE_LOCKED; exit 0 ;; esac; ` +
+	`win=$(dumpsys window policy 2>/dev/null | grep -E 'isStatusBarKeyguard|mShowingLockscreen|mInputRestricted|mKeyguardOccluded' | head -n 8); ` +
+	`case "$win" in *'mInputRestricted=true'*) echo ERR:DEVICE_LOCKED; exit 0 ;; esac; ` +
+	`case "$win" in *'mKeyguardOccluded=true'*) ;; *'mShowingLockscreen=true'*|*'isStatusBarKeyguard=true'*) echo ERR:DEVICE_LOCKED; exit 0 ;; esac; `
+
+func parseCmdDisplayPowerResult(output string) (ok bool, locked bool) {
 	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
 	for _, rawLine := range lines {
-		if strings.HasPrefix(strings.TrimSpace(rawLine), "OK:CMD_DISPLAY:") {
-			return true
+		line := strings.TrimSpace(rawLine)
+		if line == "ERR:DEVICE_LOCKED" {
+			return false, true
+		}
+		if strings.HasPrefix(line, "OK:CMD_DISPLAY:") {
+			return true, false
 		}
 	}
-	return false
+	return false, false
+}
+
+// ParseCmdDisplayPowerOutput reports whether `cmd display power-off/power-reset` completed cleanly.
+func ParseCmdDisplayPowerOutput(output string) bool {
+	ok, locked := parseCmdDisplayPowerResult(output)
+	return ok && !locked
 }
 
 // SetPhysicalDisplayPower turns the phone's physical screen panel off (`screenOff=true`) or on (`screenOff=false`)
 // via `cmd display power-off/power-reset` on Android 15+ (and SurfaceControl/DisplayControl fallback on older OSes)
-// without locking the device, waking via KEYCODE_WAKEUP if asleep when turning on.
+// without locking or waking a locked/asleep device.
 func SetPhysicalDisplayPower(ctx context.Context, p *paths.Paths, serial string, screenOff bool) error {
 	var shellCmd string
 	modeArg := "on"
 	if screenOff {
 		modeArg = "off"
-		shellCmd = `if cmd display help 2>&1 | grep -q 'power-off'; then cmd display power-off 0 >/dev/null 2>&1 && echo OK:CMD_DISPLAY:off || echo ERR:CMD_DISPLAY:off; else echo UNSUPPORTED:CMD_DISPLAY; fi`
+		shellCmd = displayPowerUnlockGuardShell + `if cmd display help 2>&1 | grep -q 'power-off'; then cmd display power-off 0 >/dev/null 2>&1 && echo OK:CMD_DISPLAY:off || echo ERR:CMD_DISPLAY:off; else echo UNSUPPORTED:CMD_DISPLAY; fi`
 	} else {
-		shellCmd = `if cmd display help 2>&1 | grep -q 'power-reset'; then w=$(dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='); case "$w" in *Asleep*|*Dozing*) cmd display power-reset 0 >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1 && echo OK:CMD_DISPLAY:on:woke || echo ERR:CMD_DISPLAY:wake ;; *) cmd display power-off 0 >/dev/null 2>&1; sleep 0.15; cmd display power-reset 0 >/dev/null 2>&1 && echo OK:CMD_DISPLAY:on || echo ERR:CMD_DISPLAY:on ;; esac; else echo UNSUPPORTED:CMD_DISPLAY; fi`
+		shellCmd = displayPowerUnlockGuardShell + `if cmd display help 2>&1 | grep -q 'power-reset'; then cmd display power-off 0 >/dev/null 2>&1; sleep 0.15; cmd display power-reset 0 >/dev/null 2>&1 && echo OK:CMD_DISPLAY:on || echo ERR:CMD_DISPLAY:on; else echo UNSUPPORTED:CMD_DISPLAY; fi`
 	}
-	if cmdRes, cmdErr := runADBCommand(ctx, p, 6*time.Second, adbArgs(serial, "shell", shellCmd)...); cmdErr == nil && ParseCmdDisplayPowerOutput(cmdRes.Output) {
-		return nil
+	if cmdRes, cmdErr := runADBCommand(ctx, p, 6*time.Second, adbArgs(serial, "shell", shellCmd)...); cmdErr == nil {
+		ok, locked := parseCmdDisplayPowerResult(cmdRes.Output)
+		if locked {
+			return ErrDeviceLocked
+		}
+		if ok {
+			return nil
+		}
 	}
 
 	res, err := runIconHelperDex(ctx, p, serial, 8*time.Second, "--display-power", modeArg)
@@ -983,8 +1016,8 @@ func SetPhysicalDisplayPower(ctx context.Context, p *paths.Paths, serial string,
 	for _, rawLine := range strings.FieldsFunc(res.Output, func(r rune) bool { return r == '\r' || r == '\n' }) {
 		line := strings.TrimSpace(rawLine)
 		switch {
-		case line == "OK:DISPLAY_POWER:on:asleep":
-			return runADBShellAction(ctx, p, serial, 4*time.Second, "唤醒手机屏幕失败。", "input", "keyevent", "224")
+		case line == "ERR:DEVICE_LOCKED" || line == "OK:DISPLAY_POWER:on:asleep":
+			return ErrDeviceLocked
 		case strings.HasPrefix(line, "OK:DISPLAY_POWER:"):
 			return nil
 		case strings.HasPrefix(line, "ERR:DISPLAY_POWER:"):
@@ -1552,20 +1585,195 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-const deviceLockStateShellCmd = `echo ---TRUST---; dumpsys trust 2>/dev/null | grep -m 4 'deviceLocked='; ` +
-	`echo ---WIN---; dumpsys window policy 2>/dev/null | grep -E 'isStatusBarKeyguard|mShowingLockscreen|mInputRestricted|mKeyguardOccluded' | head -n 8`
+const deviceLockStateShellCmd = deviceTrustWinShellCmd + `; echo ---PWR---; dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='`
 
-// IsASCIIInjectableText reports whether s is non-empty single-line printable ASCII safe for scrcpy key-event injection.
-func IsASCIIInjectableText(s string) bool {
-	if s == "" {
-		return false
+type dispPowerTracker struct {
+	dispKind       string
+	hasSFPower     bool
+	sfOff          bool
+	hasWakefulness bool
+	wakefulnessOff bool
+}
+
+func (d *dispPowerTracker) feed(line string) {
+	if strings.HasPrefix(line, "Virtual Display ") {
+		d.dispKind = "virtual"
+		return
 	}
-	for _, r := range s {
-		if r < 0x20 || r > 0x7E {
-			return false
+	if strings.HasPrefix(line, "Display ") {
+		d.dispKind = "physical"
+		return
+	}
+	if val, ok := strings.CutPrefix(line, "powerMode="); ok {
+		if d.dispKind == "physical" && !d.hasSFPower {
+			d.hasSFPower = true
+			m := strings.ToLower(strings.TrimSpace(val))
+			d.sfOff = !(m == "on" || m == "normal" || m == "2")
+		}
+		return
+	}
+	d.feedWakefulness(line)
+}
+
+func (d *dispPowerTracker) feedWakefulness(line string) {
+	if idx := strings.Index(line, "mWakefulness="); idx >= 0 {
+		fields := strings.Fields(line[idx+len("mWakefulness="):])
+		if len(fields) > 0 {
+			w := strings.ToLower(fields[0])
+			if w == "asleep" || w == "dozing" {
+				d.hasWakefulness = true
+				d.wakefulnessOff = true
+			} else if w == "awake" {
+				d.hasWakefulness = true
+				d.wakefulnessOff = false
+			}
 		}
 	}
-	return true
+}
+
+func (d *dispPowerTracker) physicalScreen() (off bool, known bool) {
+	if d.hasSFPower {
+		return d.sfOff, true
+	}
+	if d.hasWakefulness {
+		return d.wakefulnessOff, true
+	}
+	return false, false
+}
+
+type lockStateTracker struct {
+	hasCurrent, currentLocked bool
+	hasID0, id0Locked         bool
+	hasUser, userLocked       bool
+	hasAnyTrust, anyTrustLock bool
+
+	hasShowing, showingLockscreen bool
+	hasKeyguard, statusKeyguard   bool
+	hasOccluded, keyguardOccluded bool
+	hasInputRestr, inputRestr     bool
+}
+
+func (l *lockStateTracker) feedTrust(line string) {
+	if val, ok := extractDeviceLockedFlag(line); ok {
+		if !l.hasCurrent && strings.Contains(line, "(current)") {
+			l.hasCurrent, l.currentLocked = true, val
+		}
+		if !l.hasID0 && strings.Contains(line, "(id=0,") {
+			l.hasID0, l.id0Locked = true, val
+		}
+		if !l.hasUser && strings.HasPrefix(line, "User ") {
+			l.hasUser, l.userLocked = true, val
+		}
+		if !l.hasAnyTrust {
+			l.hasAnyTrust, l.anyTrustLock = true, val
+		}
+	}
+}
+
+func (l *lockStateTracker) feedWin(line string) {
+	if v, ok := extractBoolAttr(line, "mShowingLockscreen"); ok {
+		l.hasShowing, l.showingLockscreen = true, v
+	}
+	if v, ok := extractBoolAttr(line, "isStatusBarKeyguard"); ok {
+		l.hasKeyguard, l.statusKeyguard = true, v
+	}
+	if v, ok := extractBoolAttr(line, "mKeyguardOccluded"); ok {
+		l.hasOccluded, l.keyguardOccluded = true, v
+	}
+	if v, ok := extractBoolAttr(line, "mInputRestricted"); ok {
+		l.hasInputRestr, l.inputRestr = true, v
+	}
+}
+
+func (l *lockStateTracker) resolve(hasWakefulness, wakefulnessOff bool) (locked bool, known bool) {
+	var trustLocked, trustKnown bool
+	switch {
+	case l.hasCurrent:
+		trustLocked, trustKnown = l.currentLocked, true
+	case l.hasID0:
+		trustLocked, trustKnown = l.id0Locked, true
+	case l.hasUser:
+		trustLocked, trustKnown = l.userLocked, true
+	case l.hasAnyTrust:
+		trustLocked, trustKnown = l.anyTrustLock, true
+	}
+
+	var winLocked, winKnown bool
+	occluded := l.hasOccluded && l.keyguardOccluded
+	switch {
+	case l.hasShowing:
+		winLocked, winKnown = l.showingLockscreen && !occluded, true
+	case l.hasKeyguard:
+		winLocked, winKnown = l.statusKeyguard && !occluded, true
+	case l.hasInputRestr:
+		winLocked, winKnown = l.inputRestr, true
+	}
+
+	locked = (trustKnown && trustLocked) || (winKnown && winLocked) || (hasWakefulness && wakefulnessOff)
+	known = trustKnown || winKnown || (hasWakefulness && wakefulnessOff)
+	return locked, known
+}
+
+// QueryDevicePowerLockState fetches physical display power and keyguard lock status in a single lightweight ADB call.
+func QueryDevicePowerLockState(ctx context.Context, p *paths.Paths, serial string) DevicePowerLockState {
+	res, err := runADBCommand(ctx, p, 3*time.Second, adbArgs(serial, "shell", devicePowerLockStateShellCmd)...)
+	if err != nil {
+		return DevicePowerLockState{}
+	}
+	if res.ExitCode != 0 && strings.TrimSpace(res.Output) == "" {
+		return DevicePowerLockState{}
+	}
+	return ParseDevicePowerLockStateOutput(res.Output)
+}
+
+// ParseDevicePowerLockStateOutput parses combined SurfaceFlinger/PowerManager/Trust/WindowPolicy stdout.
+func ParseDevicePowerLockStateOutput(output string) DevicePowerLockState {
+	var (
+		section string
+		disp    dispPowerTracker
+		lock    lockStateTracker
+		out     DevicePowerLockState
+	)
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		switch line {
+		case "---DISP---":
+			section = "disp"
+			continue
+		case "---TRUST---":
+			section = "trust"
+			continue
+		case "---WIN---":
+			section = "win"
+			continue
+		case "---PWR---":
+			section = "pwr"
+			continue
+		}
+		switch section {
+		case "disp":
+			disp.feed(line)
+		case "trust":
+			lock.feedTrust(line)
+		case "win":
+			lock.feedWin(line)
+		case "pwr":
+			disp.feedWakefulness(line)
+		}
+	}
+	if off, known := disp.physicalScreen(); known {
+		out.PhysicalScreenKnown = true
+		out.PhysicalScreenOff = off
+	}
+	if locked, known := lock.resolve(disp.hasWakefulness, disp.wakefulnessOff); known {
+		out.DeviceLockedKnown = true
+		out.DeviceLocked = locked
+	}
+	return out
 }
 
 // QueryDeviceLockState queries whether the target Android device's main lock/keyguard is currently locked.
@@ -1616,19 +1824,12 @@ func extractBoolAttr(line, key string) (val bool, ok bool) {
 	}
 }
 
-// ParseDeviceLockStateOutput parses combined `dumpsys trust` and `dumpsys window policy` stdout into (locked, known).
+// ParseDeviceLockStateOutput parses combined `dumpsys trust`, `dumpsys window policy`, and wakefulness stdout into (locked, known).
 func ParseDeviceLockStateOutput(output string) (locked bool, known bool) {
 	var (
 		section string
-
-		hasID0, id0Locked         bool
-		hasUser, userLocked       bool
-		hasAnyTrust, anyTrustLock bool
-
-		hasShowing, showingLockscreen bool
-		hasKeyguard, statusKeyguard   bool
-		hasOccluded, keyguardOccluded bool
-		hasInputRestr, inputRestr     bool
+		disp    dispPowerTracker
+		lock    lockStateTracker
 	)
 
 	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
@@ -1644,59 +1845,24 @@ func ParseDeviceLockStateOutput(output string) (locked bool, known bool) {
 		case "---WIN---":
 			section = "win"
 			continue
+		case "---PWR---":
+			section = "pwr"
+			continue
 		}
 
 		if section == "trust" || section == "" {
-			if val, ok := extractDeviceLockedFlag(line); ok {
-				if strings.Contains(line, "(current)") {
-					return val, true
-				}
-				if !hasID0 && strings.Contains(line, "(id=0,") {
-					hasID0, id0Locked = true, val
-				}
-				if !hasUser && strings.HasPrefix(line, "User ") {
-					hasUser, userLocked = true, val
-				}
-				if !hasAnyTrust {
-					hasAnyTrust, anyTrustLock = true, val
-				}
+			lock.feedTrust(line)
+			if section == "trust" {
 				continue
 			}
 		}
 		if section == "win" || section == "" {
-			if v, ok := extractBoolAttr(line, "mShowingLockscreen"); ok {
-				hasShowing, showingLockscreen = true, v
-			}
-			if v, ok := extractBoolAttr(line, "isStatusBarKeyguard"); ok {
-				hasKeyguard, statusKeyguard = true, v
-			}
-			if v, ok := extractBoolAttr(line, "mKeyguardOccluded"); ok {
-				hasOccluded, keyguardOccluded = true, v
-			}
-			if v, ok := extractBoolAttr(line, "mInputRestricted"); ok {
-				hasInputRestr, inputRestr = true, v
-			}
+			lock.feedWin(line)
+		}
+		if section == "pwr" || section == "" {
+			disp.feedWakefulness(line)
 		}
 	}
 
-	switch {
-	case hasID0:
-		return id0Locked, true
-	case hasUser:
-		return userLocked, true
-	case hasAnyTrust:
-		return anyTrustLock, true
-	}
-
-	occluded := hasOccluded && keyguardOccluded
-	switch {
-	case hasShowing:
-		return showingLockscreen && !occluded, true
-	case hasKeyguard:
-		return statusKeyguard && !occluded, true
-	case hasInputRestr:
-		return inputRestr, true
-	default:
-		return false, false
-	}
+	return lock.resolve(disp.hasWakefulness, disp.wakefulnessOff)
 }

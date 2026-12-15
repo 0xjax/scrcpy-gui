@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"image/png"
 	"testing"
+	"time"
 
 	"github.com/0xjax/scrcpy-gui/internal/config"
 )
@@ -356,5 +357,53 @@ func TestEncodeBGRAToPNG(t *testing.T) {
 	r, g, b, a := img.At(0, 0).RGBA()
 	if r != 0 || g != 0 || b != 0xffff || a != 0xffff {
 		t.Fatalf("expected opaque blue pixel at (0,0), got (%x,%x,%x,%x)", r, g, b, a)
+	}
+}
+
+func TestLandscapeCompatGuard(t *testing.T) {
+	t0 := time.Unix(1700000000, 0)
+
+	// 1. Portrait launch never enables landscape compatibility guard.
+	gPortrait := NewLandscapeCompatGuard(WindowAdjustOptions{TargetWidth: 696, TargetHeight: 1040}, t0)
+	if gPortrait.Enabled || gPortrait.OnTexture(1040, 696, t0.Add(time.Second)) {
+		t.Fatalf("expected portrait launch guard disabled, got %+v", gPortrait)
+	}
+
+	// 2. Landscape launch with portrait-lock ping-pong triggers on FlipCount >= 2.
+	gPingPong := NewLandscapeCompatGuard(WindowAdjustOptions{TargetWidth: 1600, TargetHeight: 900}, t0)
+	if !gPingPong.Enabled {
+		t.Fatal("expected landscape compat guard enabled")
+	}
+	if gPingPong.OnTexture(1600, 900, t0.Add(100*time.Millisecond)) {
+		t.Fatal("initial landscape texture should not trigger")
+	}
+	if gPingPong.OnTexture(900, 1600, t0.Add(350*time.Millisecond)) {
+		t.Fatal("first portrait flip should not trigger immediately")
+	}
+	if !gPingPong.OnTexture(1600, 900, t0.Add(600*time.Millisecond)) || !gPingPong.Triggered || gPingPong.FlipCount != 2 {
+		t.Fatalf("expected second orientation flip (ping-pong) to trigger, state=%+v", gPingPong)
+	}
+
+	// 3. Sustained forced portrait without ping-pong triggers after SustainedDelay (1500ms).
+	gSustained := NewLandscapeCompatGuard(WindowAdjustOptions{TargetWidth: 1600, TargetHeight: 900}, t0)
+	_ = gSustained.OnTexture(1600, 900, t0.Add(100*time.Millisecond))
+	_ = gSustained.OnTexture(600, 1000, t0.Add(400*time.Millisecond))
+	if gSustained.CheckSustainedPortrait(t0.Add(1200 * time.Millisecond)) {
+		t.Fatal("should not trigger before SustainedDelay elapses")
+	}
+	if !gSustained.CheckSustainedPortrait(t0.Add(2000*time.Millisecond)) || !gSustained.Triggered {
+		t.Fatalf("expected sustained forced portrait to trigger after 1.5s, state=%+v", gSustained)
+	}
+
+	// 4. Brief portrait splash before settling into landscape never triggers.
+	gSplash := NewLandscapeCompatGuard(WindowAdjustOptions{TargetWidth: 1600, TargetHeight: 900}, t0)
+	if gSplash.OnTexture(600, 1000, t0.Add(100*time.Millisecond)) {
+		t.Fatal("brief portrait splash should not trigger")
+	}
+	if gSplash.OnTexture(1600, 900, t0.Add(700*time.Millisecond)) {
+		t.Fatal("settling into landscape after portrait splash should not trigger")
+	}
+	if gSplash.CheckSustainedPortrait(t0.Add(3*time.Second)) || gSplash.Triggered {
+		t.Fatalf("expected settled landscape after splash not to trigger, state=%+v", gSplash)
 	}
 }

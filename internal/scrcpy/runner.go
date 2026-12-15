@@ -45,6 +45,7 @@ type LaunchOptions struct {
 	ForceNoAudio       bool
 	ForceTurnScreenOff bool
 	ForceColdStart     bool
+	DisableFlexDisplay bool
 	Serial             string
 	WindowTitle        string
 }
@@ -154,7 +155,7 @@ func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts 
 		parts = append(parts, "--new-display")
 	}
 
-	if d.FlexDisplay {
+	if d.FlexDisplay && !opts.DisableFlexDisplay {
 		parts = append(parts, "-x")
 	}
 	if bitrate := strings.TrimSpace(d.Bitrate); bitrate != "" {
@@ -168,9 +169,6 @@ func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts 
 	}
 	if (d.TurnScreenOff || opts.ForceTurnScreenOff) && !hasArgFlag(extra, "-S", "--turn-screen-off") {
 		parts = append(parts, "--turn-screen-off")
-	}
-	if d.PowerOffOnClose && !hasArgFlag(extra, "--power-off-on-close") {
-		parts = append(parts, "--power-off-on-close")
 	}
 	if d.NoSystemDecorations {
 		parts = append(parts, "--no-vd-system-decorations")
@@ -233,9 +231,6 @@ func BuildMirrorArgsWithOptions(d config.DefaultsConfig, opts LaunchOptions) []s
 	}
 	if d.TurnScreenOff || opts.ForceTurnScreenOff {
 		parts = append(parts, "--turn-screen-off")
-	}
-	if d.PowerOffOnClose {
-		parts = append(parts, "--power-off-on-close")
 	}
 	if strings.EqualFold(strings.TrimSpace(d.KeyboardMode), "uhid") {
 		parts = append(parts, "--keyboard=uhid")
@@ -311,10 +306,11 @@ func (r *rollingTailBuffer) String() string {
 
 // ProcessCallbacks receives lifecycle events for a launched scrcpy process.
 type ProcessCallbacks struct {
-	OnWindowReady   func(hwnd uintptr)
-	OnTitleBarStyle func(hwnd uintptr, style TitleBarStyle)
-	OnExit          func(exitCode int, logTail string)
-	OnError         func(errMsg string)
+	OnWindowReady      func(hwnd uintptr)
+	OnTitleBarStyle    func(hwnd uintptr, style TitleBarStyle)
+	OnPortraitConflict func()
+	OnExit             func(exitCode int, logTail string)
+	OnError            func(errMsg string)
 }
 
 // ManagedProcess represents a running scrcpy child process.
@@ -419,7 +415,7 @@ func LaunchScrcpyManaged(p *paths.Paths, args []string, label string, winOpts Wi
 	pid := 0
 	if proc != nil {
 		pid = proc.Pid
-		go applyLaunchedWindowAdjustments(pid, winOpts, procDone, texCh, cb.OnWindowReady, cb.OnTitleBarStyle)
+		go applyLaunchedWindowAdjustments(pid, winOpts, procDone, texCh, cb.OnWindowReady, cb.OnTitleBarStyle, cb.OnPortraitConflict)
 	}
 
 	go func() {

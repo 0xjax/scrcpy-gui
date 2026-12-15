@@ -106,6 +106,9 @@ func TestOrthogonalRatioWindowScaleAndDPI(t *testing.T) {
 	if got := ApplyDisplayRatioInBounds("跟随全局默认", 960, 1200, maxW, maxH, 0.80, 280); got != "640x808/280" {
 		t.Fatalf("ApplyDisplayRatioInBounds follow-global failed: got %q, want %q", got, "640x808/280")
 	}
+	if got := ApplyDisplayRatioInBounds("跟随全局默认", 960, 1200, maxW, maxH, 0, 280); got != "720x904/280" {
+		t.Fatalf("ApplyDisplayRatioInBounds default scale failed: got %q, want %q", got, "720x904/280")
+	}
 
 	// Changing window scale keeps DPI untouched and avoids drift across repeated cycles.
 	cur := "520x656/280"
@@ -139,18 +142,24 @@ func TestOrthogonalRatioWindowScaleAndDPI(t *testing.T) {
 		t.Fatalf("StepDisplayDPI min clamp failed: got %q", got)
 	}
 
-	// RecommendedDefaultDisplay computes 4:5 full-height 200-DPI sizes capped for 4K+.
-	if got := RecommendedDefaultDisplay(1790, 1010, true); got != "808x1008/200" {
-		t.Fatalf("RecommendedDefaultDisplay 1080p = %q, want %q", got, "808x1008/200")
+	// RecommendedDefaultDisplay computes 2:3 90%-height 200-DPI sizes capped at MaxDefaultDisplayHeight on 4K+.
+	if got := RecommendedDefaultDisplay(1790, 1010, true); got != "600x904/200" || !DisplayMatchesWindowScale(got, DefaultWindowScale, 1790, 1010) {
+		t.Fatalf("RecommendedDefaultDisplay 1080p = %q, want %q (~90%%)", got, "600x904/200")
 	}
-	if got := RecommendedDefaultDisplay(2556, 1356, true); got != "1080x1352/200" {
-		t.Fatalf("RecommendedDefaultDisplay 1440p = %q, want %q", got, "1080x1352/200")
+	if got := RecommendedDefaultDisplay(1856, 1160, true); got != "696x1040/200" || !DisplayMatchesWindowScale(got, DefaultWindowScale, 1856, 1160) {
+		t.Fatalf("RecommendedDefaultDisplay desktop = %q, want %q (~90%%)", got, "696x1040/200")
 	}
-	if got := RecommendedDefaultDisplay(3836, 2040, true); got != "1152x1440/200" {
-		t.Fatalf("RecommendedDefaultDisplay 4K cap = %q, want %q", got, "1152x1440/200")
+	if got := RecommendedDefaultDisplay(2556, 1356, true); got != "808x1216/200" || !DisplayMatchesWindowScale(got, DefaultWindowScale, 2556, 1356) {
+		t.Fatalf("RecommendedDefaultDisplay 1440p = %q, want %q (~90%%)", got, "808x1216/200")
 	}
-	if got := RecommendedDefaultDisplay(0, 0, false); got != "1152x1440/200" {
-		t.Fatalf("RecommendedDefaultDisplay fallback = %q, want %q", got, "1152x1440/200")
+	if got := RecommendedDefaultDisplay(3836, 2040, true); got != "960x1440/200" {
+		t.Fatalf("RecommendedDefaultDisplay 4K cap = %q, want %q", got, "960x1440/200")
+	}
+	if got := RecommendedDefaultDisplay(0, 0, false); got != "864x1296/200" {
+		t.Fatalf("RecommendedDefaultDisplay fallback = %q, want %q", got, "864x1296/200")
+	}
+	if !IsLandscapeDisplay("1600x900/200") || IsLandscapeDisplay("696x1040/200") || IsLandscapeDisplay("1080x1080/200") {
+		t.Fatal("unexpected IsLandscapeDisplay classification")
 	}
 
 	// ClampDisplayToBounds shrinks oversized pixels while preserving DPI.

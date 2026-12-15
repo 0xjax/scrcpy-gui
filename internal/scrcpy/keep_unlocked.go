@@ -26,7 +26,12 @@ const (
 	DefaultKeepUnlockedMinutes = 180
 )
 
-var keepUnlockedDexMu sync.Mutex
+var (
+	keepUnlockedDexMu sync.Mutex
+
+	// ErrDeviceLocked is returned when an operation requires an unlocked phone screen.
+	ErrDeviceLocked = errors.New("手机已锁屏，请先解锁手机")
+)
 
 // FormatKeepUnlockedRemaining formats remaining keep-unlocked minutes cleanly for compact UI badges.
 func FormatKeepUnlockedRemaining(mins int) string {
@@ -141,6 +146,7 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 	}()
 
 	acquired := false
+	deviceLocked := false
 	var helperErr string
 	scanner := bufio.NewScanner(stdout)
 	for scanner.Scan() {
@@ -155,6 +161,8 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 			}
 		case line == "OK:LOCKED_RELEASED":
 			endedByLock = true
+		case line == "ERR:DEVICE_LOCKED":
+			deviceLocked = true
 		case strings.HasPrefix(line, "ERR:") && helperErr == "":
 			helperErr = strings.TrimSpace(strings.TrimPrefix(line, "ERR:"))
 		}
@@ -165,6 +173,9 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 
 	if ctx.Err() != nil {
 		return false, nil
+	}
+	if deviceLocked {
+		return false, ErrDeviceLocked
 	}
 	if helperErr != "" {
 		return false, errors.New(helperErr)

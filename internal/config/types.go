@@ -2,8 +2,9 @@ package config
 
 import "strings"
 
-// DefaultDisplay is the factory default virtual display spec (4:5 full-height capped at 1440px, 200 DPI).
-const DefaultDisplay = "1152x1440/200"
+// DefaultDisplay is the factory fallback virtual display spec (2:3 wide-portrait at 90% of 1440px cap, 200 DPI)
+// when screen bounds are unavailable.
+const DefaultDisplay = "864x1296/200"
 
 // DefaultTitleBarTheme is the default scrcpy window title bar theme on Windows 11+.
 const DefaultTitleBarTheme = "auto"
@@ -11,11 +12,11 @@ const DefaultTitleBarTheme = "auto"
 // DefaultFloatingBarMode is the default control bar display mode ("titlebar", "floating", or "off").
 const DefaultFloatingBarMode = "titlebar"
 
-// DefaultKeyboardMode is the default scrcpy keyboard injection backend ("sdk" or "uhid").
-const DefaultKeyboardMode = "sdk"
+// DefaultKeyboardMode is the default scrcpy keyboard injection backend ("uhid" or "sdk").
+const DefaultKeyboardMode = "uhid"
 
-// DefaultDisplayIMEPolicy is the default virtual display IME policy ("", "local", "fallback", or "hide").
-const DefaultDisplayIMEPolicy = ""
+// DefaultDisplayIMEPolicy is the default virtual display IME policy ("local", "fallback", or "hide").
+const DefaultDisplayIMEPolicy = "local"
 
 // DefaultsConfig stores global launcher and scrcpy defaults matching data/apps.json.
 type DefaultsConfig struct {
@@ -25,7 +26,6 @@ type DefaultsConfig struct {
 	StayAwake            bool   `json:"stayAwake"`
 	KeepActive           bool   `json:"keepActive"`
 	TurnScreenOff        bool   `json:"turnScreenOff"`
-	PowerOffOnClose      bool   `json:"powerOffOnClose"`
 	NoSystemDecorations  bool   `json:"noSystemDecorations"`
 	AfterLaunch          string `json:"afterLaunch"`
 	CloseToTray          bool   `json:"closeToTray"`
@@ -66,7 +66,6 @@ func DefaultDefaults() DefaultsConfig {
 		StayAwake:            true,
 		KeepActive:           true,
 		TurnScreenOff:        false,
-		PowerOffOnClose:      false,
 		NoSystemDecorations:  true,
 		AfterLaunch:          "keep",
 		CloseToTray:          true,

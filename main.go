@@ -12,6 +12,7 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/app"
 	"github.com/0xjax/scrcpy-gui/internal/config"
 	"github.com/0xjax/scrcpy-gui/internal/paths"
+	"github.com/0xjax/scrcpy-gui/internal/scrcpy"
 	"github.com/0xjax/scrcpy-gui/internal/selftest"
 )
 
@@ -30,7 +31,8 @@ func main() {
 	}
 
 	p := paths.Resolve()
-	cfg, err := config.Load(p)
+	safeW, safeH, _, hasBounds := scrcpy.TryGetSafeFlexBounds()
+	cfg, err := config.LoadWithDefaultDisplay(p, scrcpy.RecommendedDefaultDisplay(safeW, safeH, hasBounds))
 	if err != nil {
 		log.Println("config load warning:", err)
 	}
@@ -63,13 +65,13 @@ func main() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:          "ScrcpyApps",
 			Width:          900,
-			Height:         680,
+			Height:         760,
 			MinWidth:       680,
-			MinHeight:      540,
+			MinHeight:      580,
 			TitleBarStyle:  mygo.TitleBarHidden,
 			TitleBarHeight: 44,
 			Vibrancy:       mygo.VibrancyMica,
-			StateKey:       "main-v2",
+			StateKey:       "main-v3",
 			Content:        ui.View(a.View),
 		})
 

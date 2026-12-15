@@ -10,7 +10,10 @@ import (
 const (
 	// DefaultDisplayDPI is the factory default virtual display density.
 	DefaultDisplayDPI = 200
-	// MaxDefaultDisplayHeight caps the automatic 4:5 full-height default on 4K+ monitors so 200 DPI stays legible.
+	// DefaultWindowScale is the recommended initial virtual display fill fraction (90% of work area height)
+	// so rounded window borders/shadows stay intact and multi-window staggering has vertical headroom.
+	DefaultWindowScale = 0.90
+	// MaxDefaultDisplayHeight caps the automatic 4:5 default height on 4K+ monitors so 200 DPI stays legible.
 	MaxDefaultDisplayHeight = 1440
 	// MinDisplayDim is the lower bound (px) when scaling virtual display dimensions.
 	MinDisplayDim = 320
@@ -102,18 +105,20 @@ func (s DisplaySpec) Format() string {
 }
 
 func defaultBaseSpec() DisplaySpec {
-	return DisplaySpec{Width: 1152, Height: 1440, DPI: DefaultDisplayDPI}
+	return DisplaySpec{Width: 864, Height: 1296, DPI: DefaultDisplayDPI}
 }
 
-// RecommendedDefaultDisplay returns a 4:5 full-height 200-DPI spec fitted to maxW×maxH
-// (capped at MaxDefaultDisplayHeight to keep 200 DPI legible on 4K screens), falling back
-// to 1152x1440/200 when screen bounds are unavailable.
+// RecommendedDefaultDisplay returns a 2:3 200-DPI spec sized to DefaultWindowScale (90%) of maxW×maxH
+// (and capped at MaxDefaultDisplayHeight on 4K+ screens), falling back to 864x1296/200 when screen bounds
+// are unavailable.
 func RecommendedDefaultDisplay(maxW, maxH int, hasBounds bool) string {
 	if !hasBounds || maxW <= 0 || maxH <= 0 {
 		return defaultBaseSpec().Format()
 	}
-	cappedH := min(maxH, MaxDefaultDisplayHeight)
-	nw, nh := SizeForRatioInBounds(4, 5, maxW, cappedH, 1.00)
+	nw, nh := SizeForRatioInBounds(2, 3, maxW, maxH, DefaultWindowScale)
+	if nh > MaxDefaultDisplayHeight {
+		nw, nh = SizeForRatioInBounds(2, 3, maxW, MaxDefaultDisplayHeight, 1.00)
+	}
 	return DisplaySpec{Width: nw, Height: nh, DPI: DefaultDisplayDPI}.Format()
 }
 
@@ -211,7 +216,7 @@ func DisplayMatchesWindowScale(raw string, targetFrac float64, maxW, maxH int) b
 func ApplyDisplayRatioInBounds(raw string, baseW, baseH, maxW, maxH int, defaultFrac float64, fallbackDPI int) string {
 	frac := defaultFrac
 	if frac <= 0 {
-		frac = 1.00
+		frac = DefaultWindowScale
 	}
 	if curFrac, ok := DisplayWindowScale(raw, maxW, maxH); ok {
 		frac = min(max(curFrac, 0.50), 1.00)
@@ -246,7 +251,7 @@ func SetDisplayWindowScale(raw string, frac float64, maxW, maxH int, fallback st
 	return spec.Format()
 }
 
-// SetDisplayDPI applies a clamped DPI value onto raw (falling back to fallback or 1152x1440/200).
+// SetDisplayDPI applies a clamped DPI value onto raw (falling back to fallback or 864x1296/200).
 func SetDisplayDPI(raw string, dpi int, fallback string) string {
 	spec := resolveEditableSpec(raw, fallback, false)
 	spec.DPI = clampInt(dpi, MinDisplayDPI, MaxDisplayDPI)
@@ -281,6 +286,12 @@ func ClampDisplayToBounds(dispSpec string, maxW, maxH int) string {
 	spec.Width = max(160, int(math.Floor(float64(spec.Width)*ratio))&^7)
 	spec.Height = max(160, int(math.Floor(float64(spec.Height)*ratio))&^7)
 	return spec.Format()
+}
+
+// IsLandscapeDisplay reports whether a display spec `WxH[/DPI]` has width > height.
+func IsLandscapeDisplay(disp string) bool {
+	spec, ok := ParseDisplaySpec(disp)
+	return ok && spec.Width > 0 && spec.Height > 0 && spec.Width > spec.Height
 }
 
 // FormatAspectRatio returns a canonical ratio label (e.g. "1:1", "4:5", "16:9") or simplified integer ratio.
