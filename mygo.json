@@ -2,7 +2,7 @@
   "name": "ScrcpyApps",
   "slug": "scrcpy-apps",
   "identifier": "dev.scrcpy.gui",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "icon": "resources/icon.png",
   "out": "build",
   "windows": {
