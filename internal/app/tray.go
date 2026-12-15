@@ -263,7 +263,7 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 		}, mygo.Separator())
 	}
 
-	muteLabel := "静音 / 取消静音"
+	muteLabel := "静音"
 	volDownLabel := "音量 -"
 	volUpLabel := "音量 +"
 	volChecked := qs.VolumeMuted
@@ -375,7 +375,7 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 					},
 				},
 				{
-					Label:    "物理息屏（不锁屏）",
+					Label:    "物理息屏",
 					Icon:     micoMoon,
 					Type:     mygo.MenuItemCheckbox,
 					Checked:  qs.PhysicalScreenOff,
@@ -433,7 +433,7 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 			Icon:  micoLayers,
 			Submenu: []*mygo.MenuItem{
 				{
-					Label:   "嵌入投屏标题栏（推荐）",
+					Label:   "嵌入标题栏",
 					Type:    mygo.MenuItemCheckbox,
 					Checked: floatMode == floatingBarModeTitlebar,
 					Click: func(*mygo.MenuItem, *mygo.Window) {
@@ -441,7 +441,7 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 					},
 				},
 				{
-					Label:   "桌面自由悬浮",
+					Label:   "桌面悬浮",
 					Type:    mygo.MenuItemCheckbox,
 					Checked: floatMode == floatingBarModeFloating,
 					Click: func(*mygo.MenuItem, *mygo.Window) {

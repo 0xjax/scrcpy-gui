@@ -1067,10 +1067,10 @@ func (a *App) buildFloatingBarMenu(m *ui.Menu) {
 		a.ShowAndFocus()
 	})
 	m.Separator()
-	m.Item("嵌入投屏标题栏（推荐）").Checked(mode == floatingBarModeTitlebar).OnClick(func() {
+	m.Item("嵌入标题栏").Checked(mode == floatingBarModeTitlebar).OnClick(func() {
 		_ = a.SetFloatingBarMode(floatingBarModeTitlebar)
 	})
-	m.Item("桌面自由悬浮").Checked(mode == floatingBarModeFloating).OnClick(func() {
+	m.Item("桌面悬浮").Checked(mode == floatingBarModeFloating).OnClick(func() {
 		_ = a.SetFloatingBarMode(floatingBarModeFloating)
 	})
 	m.Item("关闭控制条").Checked(mode == floatingBarModeOff).OnClick(func() {
@@ -1684,9 +1684,9 @@ func (a *App) FloatingTextInputFlyoutView() {
 				Label("固定快捷输入框").
 				Tooltip(func() string {
 					if a.inputPinned.Get() {
-						return "已固定：按 Enter 发送后保持展开并自动聚焦，可连续输入（点此取消固定）"
+						return "取消固定（发送后自动收起）"
 					}
-					return "固定窗口：开启后按 Enter 发送或点击外部不会自动收起，适合连续输入"
+					return "固定窗口，发送后保持展开以便连续输入"
 				}).
 				Style(
 					s.Direction(s.Horizontal),

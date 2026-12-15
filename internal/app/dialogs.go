@@ -53,27 +53,27 @@ type displayEditorOptions struct {
 
 var (
 	displayRatioPresets = []displayRatioPreset{
-		{label: "1:1 方形", baseW: 1080, baseH: 1080, tooltip: "切换为 1:1 比例（保留当前窗口档位与 DPI）"},
-		{label: "4:5 平板", baseW: 960, baseH: 1200, tooltip: "切换为 4:5 比例（保留当前窗口档位与 DPI）"},
-		{label: "3:4 平板", baseW: 864, baseH: 1152, tooltip: "切换为 3:4 比例（保留当前窗口档位与 DPI）"},
-		{label: "2:3 竖屏", baseW: 720, baseH: 1080, tooltip: "切换为 2:3 比例（保留当前窗口档位与 DPI）"},
-		{label: "5:9 手机", baseW: 600, baseH: 1080, tooltip: "切换为 5:9 比例（保留当前窗口档位与 DPI）"},
-		{label: "4:3 横屏", baseW: 1280, baseH: 960, tooltip: "切换为 4:3 比例（保留当前窗口档位与 DPI）"},
-		{label: "16:10 宽屏", baseW: 1920, baseH: 1200, tooltip: "切换为 16:10 比例（保留当前窗口档位与 DPI）"},
-		{label: "16:9 影音", baseW: 1920, baseH: 1080, tooltip: "切换为 16:9 比例（保留当前窗口档位与 DPI）"},
+		{label: "1:1 方形", baseW: 1080, baseH: 1080, tooltip: "1:1 比例"},
+		{label: "4:5 平板", baseW: 960, baseH: 1200, tooltip: "4:5 比例"},
+		{label: "3:4 平板", baseW: 864, baseH: 1152, tooltip: "3:4 比例"},
+		{label: "2:3 竖屏", baseW: 720, baseH: 1080, tooltip: "2:3 比例"},
+		{label: "5:9 手机", baseW: 600, baseH: 1080, tooltip: "5:9 比例"},
+		{label: "4:3 横屏", baseW: 1280, baseH: 960, tooltip: "4:3 比例"},
+		{label: "16:10 宽屏", baseW: 1920, baseH: 1200, tooltip: "16:10 比例"},
+		{label: "16:9 影音", baseW: 1920, baseH: 1080, tooltip: "16:9 比例"},
 	}
 	windowScalePresets = []windowScalePreset{
-		{frac: 0.65, label: "小 65%", tooltip: "窗口占当前桌面安全区 65%（仅调窗口大小，不改 DPI）"},
-		{frac: 0.80, label: "中 80%", tooltip: "窗口占当前桌面安全区 80%（仅调窗口大小，不改 DPI）"},
-		{frac: 0.90, label: "大 90%", tooltip: "窗口占当前桌面安全区 90%（仅调窗口大小，不改 DPI）"},
-		{frac: 1.00, label: "满高 100%", tooltip: "窗口贴合当前桌面安全区上限（仅调窗口大小，不改 DPI）"},
+		{frac: 0.65, label: "小 65%", tooltip: "占桌面安全区 65%"},
+		{frac: 0.80, label: "中 80%", tooltip: "占桌面安全区 80%"},
+		{frac: 0.90, label: "大 90%", tooltip: "占桌面安全区 90%"},
+		{frac: 1.00, label: "满高 100%", tooltip: "贴合桌面安全区上限"},
 	}
 	dpiPresets = []dpiPreset{
-		{dpi: 160, label: "160", tooltip: "160 DPI · 极小字号（仅调内容与字号缩放，不改窗口物理大小）"},
-		{dpi: 200, label: "200", tooltip: "200 DPI · 紧凑排版（仅调内容与字号缩放，不改窗口物理大小）"},
-		{dpi: 240, label: "240", tooltip: "240 DPI · 标准均衡（仅调内容与字号缩放，不改窗口物理大小）"},
-		{dpi: 280, label: "280", tooltip: "280 DPI · 舒适放大（仅调内容与字号缩放，不改窗口物理大小）"},
-		{dpi: 320, label: "320", tooltip: "320 DPI · 偏大清晰（仅调内容与字号缩放，不改窗口物理大小）"},
+		{dpi: 160, label: "160", tooltip: "160 DPI · 极小字号"},
+		{dpi: 200, label: "200", tooltip: "200 DPI · 紧凑排版"},
+		{dpi: 240, label: "240", tooltip: "240 DPI · 标准均衡"},
+		{dpi: 280, label: "280", tooltip: "280 DPI · 舒适放大"},
+		{dpi: 320, label: "320", tooltip: "320 DPI · 偏大清晰"},
 	}
 	defaultDisplayPresets = buildDisplayPresets(displayRatioPresets)
 	editDisplayPresets    = append([]string{"跟随全局默认"}, defaultDisplayPresets...)
@@ -129,7 +129,11 @@ func dialogHeader(icon *ui.SVG, title, closeLabel string, onClose func()) {
 }
 
 func settingToggleRow(sig *ui.Signal[bool], title, desc string) {
-	ui.Row().Style(
+	settingToggleRowDisabled(sig, title, desc, nil)
+}
+
+func settingToggleRowDisabled(sig *ui.Signal[bool], title, desc string, disabled func() bool) {
+	row := ui.Row().Style(
 		s.Width(s.Fill),
 		s.Align(s.Center),
 		s.Gap(10),
@@ -137,7 +141,11 @@ func settingToggleRow(sig *ui.Signal[bool], title, desc string) {
 		s.Radius(7),
 		ui.Animate(subtleTransition),
 		s.Hover(s.Background(listRowHoverBg)),
-	).Children(func() {
+	)
+	if disabled != nil {
+		row.Disabled(disabled)
+	}
+	row.Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Text(title).Style(s.FontSize(13), s.FontWeight(s.Medium))
 			if desc != "" {
@@ -326,25 +334,23 @@ func renderDisplayEditor(dispSig *ui.Signal[string], opts displayEditorOptions) 
 				},
 			)
 		}
-		resetTarget := scrcpy.RecommendedDefaultDisplay(safeW, safeH, hasSafeBounds)
-		resetTip := "恢复推荐默认（4:5 · 满高 · 200 DPI，" + resetTarget + "）"
-		if opts.allowFollow {
-			resetTarget = "跟随全局默认"
-			resetTip = "清除单应用覆盖，恢复跟随全局默认"
+		if !opts.allowFollow {
+			resetTarget := scrcpy.RecommendedDefaultDisplay(safeW, safeH, hasSafeBounds)
+			resetTip := "恢复推荐默认（4:5 · 满高 · 200 DPI，" + resetTarget + "）"
+			quickChipBtn(
+				"恢复默认",
+				resetTip,
+				nil,
+				nil,
+				func() { dispSig.Set(resetTarget) },
+			)
 		}
-		quickChipBtn(
-			"恢复默认",
-			resetTip,
-			nil,
-			nil,
-			func() { dispSig.Set(resetTarget) },
-		)
 	})
 
 	displayControlRow("DPI", func() {
 		quickChipBtn(
 			"-20",
-			"DPI 减少 20（仅调内容与字号缩放，不改窗口物理大小）",
+			"DPI 减少 20",
 			nil,
 			nil,
 			func() { dispSig.Set(scrcpy.StepDisplayDPI(dispSig.Peek(), -20, fallbackSpec)) },
@@ -367,7 +373,7 @@ func renderDisplayEditor(dispSig *ui.Signal[string], opts displayEditorOptions) 
 		}
 		quickChipBtn(
 			"+20",
-			"DPI 增加 20（仅调内容与字号缩放，不改窗口物理大小）",
+			"DPI 增加 20",
 			nil,
 			nil,
 			func() { dispSig.Set(scrcpy.StepDisplayDPI(dispSig.Peek(), 20, fallbackSpec)) },
@@ -690,7 +696,7 @@ func (a *App) renderAddDialog() {
 						itemName, itemPkg := it.Name, it.Package
 						ui.ButtonBase().
 							Label("快速添加 " + itemName).
-							Tooltip("添加到启动器（保持此窗口打开，方便连续添加）").
+							Tooltip("添加到启动器（保持窗口打开）").
 							Style(listQuickAddBtnStyle).
 							OnClick(func() {
 								if err := a.AddApp(itemName, itemPkg); err != nil {
@@ -733,7 +739,7 @@ func (a *App) renderAddDialog() {
 		// Manual inputs
 		ui.Row().Style(sectionBoxStyle, s.Gap(10), s.Align(s.Start)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-				ui.Text("显示名称（可修改）").Style(mutedLabelStyle)
+				ui.Text("显示名称").Style(mutedLabelStyle)
 				ui.TextInput(manualName).
 					Placeholder("例如：WeChat").
 					OnSubmit(func() { submit(manualName.Peek(), manualPkg.Peek()) }).
@@ -741,7 +747,7 @@ func (a *App) renderAddDialog() {
 					Style(s.Width(s.Fill))
 			})
 			ui.Column().Style(s.Grow(1.2), s.MinWidth(0), s.Gap(4)).Children(func() {
-				ui.Text("应用包名（也可手动填写）").Style(mutedLabelStyle)
+				ui.Text("应用包名").Style(mutedLabelStyle)
 				ui.TextInput(manualPkg).
 					Placeholder("com.tencent.mm").
 					OnSubmit(func() { submit(manualName.Peek(), manualPkg.Peek()) }).
@@ -758,7 +764,9 @@ func (a *App) renderAddDialog() {
 				}
 				return "取消"
 			}).OnClick(func() { a.showAdd.Set(false) })
-			ui.PrimaryButton("添加").OnClick(func() { submit(manualName.Peek(), manualPkg.Peek()) })
+			ui.PrimaryButton("添加").
+				Disabled(func() bool { return strings.TrimSpace(manualPkg.Get()) == "" }).
+				OnClick(func() { submit(manualName.Peek(), manualPkg.Peek()) })
 		})
 	})
 }
@@ -897,7 +905,7 @@ func (a *App) renderEditDialog() {
 
 				// Display size presets
 				ui.Column().Style(sectionBoxStyle, s.Padding(8, 12), s.Gap(6)).Children(func() {
-					ui.Text("初始窗口尺寸 / DPI（留空或选默认即跟随全局）").Style(mutedLabelStyle)
+					ui.Text("初始窗口尺寸 / DPI").Style(mutedLabelStyle)
 					renderDisplayEditor(dispSig, displayEditorOptions{
 						label:        "初始窗口尺寸",
 						presets:      editDisplayPresets,
@@ -909,16 +917,16 @@ func (a *App) renderEditDialog() {
 
 				// Launch flags
 				ui.Column().Style(sectionBoxStyle, s.Padding(8, 12), s.Gap(5)).Children(func() {
-					settingToggleRow(noAudioSig, "静音启动 (--no-audio，多开不抢声音)", "禁止转发此窗口音频到电脑扬声器")
+					settingToggleRow(noAudioSig, "静音启动", "不转发此应用声音到电脑")
 					ui.Divider()
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 						ui.Text("关闭窗口时").Style(s.Width(76), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
 						ui.Segmented(stopIdx, "跟随默认", "停止后台", "保持后台").FillEqually().Label("关闭窗口时后台策略").Style(s.Grow(1), s.MinWidth(0))
 					})
-					ui.Text("视频/阅读类推荐「停止后台」防下次打开卡在旧页；微信等聊天类保持后台收消息").Style(mutedLabelStyle, s.FontSize(11))
+					ui.Text("视频/阅读类建议停止后台，聊天类建议保持后台").Style(mutedLabelStyle, s.FontSize(11))
 					ui.Divider()
 					ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
-						ui.Text("附加 scrcpy 参数（可选，如 --max-fps=60）").Style(mutedLabelStyle)
+						ui.Text("附加 scrcpy 参数").Style(mutedLabelStyle)
 						ui.TextInput(extraSig).Placeholder("例如：--max-fps=60 --fullscreen").OnSubmit(save).Label("附加参数").Style(s.Width(s.Fill))
 					})
 				})
@@ -1132,7 +1140,7 @@ func (a *App) renderSettingsDialog() {
 			a.showSettings.Set(false)
 		})
 
-		ui.Segmented(tab, "通用", "显示与投屏", "息屏与保活").FillEqually().Label("设置分组")
+		ui.Segmented(tab, "通用", "画面与窗口", "电源与输入").FillEqually().Label("设置分组")
 
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 			ui.TabPanels(tab,
@@ -1149,21 +1157,21 @@ func (a *App) renderSettingsDialog() {
 								ui.Segmented(afterIdx, "保持打开", "最小化", "自动退出").FillEqually().Label("启动应用后").Style(s.Grow(1), s.MinWidth(0))
 							})
 							ui.Divider()
-							settingToggleRow(traySig, "关闭窗口时最小化到系统托盘", "关闭主窗口时常驻系统托盘，随时快速启动")
+							settingToggleRow(traySig, "关闭主窗口时最小化到托盘", "")
 						})
 
 						ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-								ui.Text("上游 scrcpy 内核版本").Style(mutedLabelStyle)
+								ui.Text("scrcpy 内核版本").Style(mutedLabelStyle)
 								ui.Text(func() string {
 									v := a.activeVersion.Get()
 									if v == "" {
-										return "未安装（点击右侧下载）"
+										return "未安装"
 									}
 									return "当前启用：" + v
 								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 							})
-							ui.Button("管理上游版本...").OnClick(func() {
+							ui.Button("管理版本...").OnClick(func() {
 								a.showRuntime.Set(true)
 							})
 						})
@@ -1171,12 +1179,12 @@ func (a *App) renderSettingsDialog() {
 						if startMenuShortcutSupported() {
 							ui.Row().Style(sectionBoxStyle, s.Align(s.Center)).Children(func() {
 								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-									ui.Text("开始菜单快捷方式（Windows 搜索）").Style(mutedLabelStyle)
+									ui.Text("开始菜单快捷方式").Style(mutedLabelStyle)
 									ui.Text(func() string {
 										if shortcutExists.Get() {
-											return "已添加到开始菜单（支持 Windows 搜索）"
+											return "已添加"
 										}
-										return "未添加（添加后可在 Windows 搜索启动）"
+										return "未添加 · 支持 Windows 搜索"
 									}).Style(s.FontSize(12.5), s.FontWeight(s.Medium))
 								})
 								ui.Button(func() string {
@@ -1192,29 +1200,25 @@ func (a *App) renderSettingsDialog() {
 						}
 
 						ui.Column().Style(sectionBoxStyle, s.Gap(6)).Children(func() {
-							settingToggleRow(forwardNotifSig, "新通知流转到桌面通知与角标", "实时推送手机非常驻新通知并显示任务栏/托盘角标，点击按适配配置打开")
+							settingToggleRow(forwardNotifSig, "转发新通知到桌面与角标", "点击通知直接以虚拟屏打开对应应用")
 							ui.Divider()
-							settingToggleRow(silentNotifSig, "桌面通知静音推送", "弹出桌面通知与角标但不播提示音（手机开启勿扰时自动静音）")
+							settingToggleRowDisabled(silentNotifSig, "桌面通知静音推送", "手机勿扰时自动静音", func() bool {
+								return !forwardNotifSig.Get()
+							})
 						})
 
 						ui.Column().Style(sectionBoxStyle, s.Gap(6)).Children(func() {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-								ui.Text("投屏控制条").Style(s.Width(84), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
-								ui.Segmented(floatingBarIdx, "嵌入标题栏", "桌面悬浮", "关闭").FillEqually().Label("投屏控制条模式").Style(s.Grow(1), s.MinWidth(0))
-							})
-							ui.Text("「嵌入标题栏」居中贴合当前投屏窗口标题栏，左右保留可拖动区、不遮挡画面；无边框投屏时自动回退悬浮").Style(mutedLabelStyle, s.FontSize(11))
-							ui.Divider()
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 								ui.Text("全局热键").Style(s.Width(84), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
 								ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 									presetChips(hotkeySig, globalHotkeyChips)
 								})
 							})
-							ui.Text("任意桌面窗口按下可一键呼出快捷打开应用").Style(mutedLabelStyle, s.FontSize(11))
+							ui.Text("任意桌面窗口按下可呼出快捷打开应用").Style(mutedLabelStyle, s.FontSize(11))
 						})
 					})
 				},
-				// Tab 1: 显示与投屏
+				// Tab 1: 画面与窗口
 				func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0)).Children(func() {
 						ui.Column().Style(sectionBoxStyle, s.Gap(6)).Children(func() {
@@ -1226,11 +1230,11 @@ func (a *App) renderSettingsDialog() {
 								fallbackSpec: config.DefaultDisplay,
 								flexEnabled:  flexSig.Get,
 							})
-							ui.Text("比例改形状 · 窗口改桌面大小 · DPI 改内容字号，三项互不干扰").Style(mutedLabelStyle, s.FontSize(11.5))
+							ui.Text("比例改形状 · 窗口改大小 · DPI 改字号").Style(mutedLabelStyle, s.FontSize(11.5))
 						})
 
 						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
-							ui.Text("默认视频码率（如 16M、8M）").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+							ui.Text("默认视频码率").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 							ui.TextInput(bitrateSig).Label("默认码率").Style(s.Width(s.Fill))
 							presetChips(bitrateSig, bitrateChips)
 						})
@@ -1240,11 +1244,37 @@ func (a *App) renderSettingsDialog() {
 								ui.Text("窗口标题栏").Style(s.Width(76), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
 								ui.Segmented(titleBarIdx, "自动适配", "深色", "浅色", "系统默认").FillEqually().Label("投屏窗口标题栏").Style(s.Grow(1), s.MinWidth(0))
 							})
-							ui.Text("「自动适配」实时匹配投屏画面顶部配色与浅/深色图标（Win11 生效）；「系统默认」保留原样").Style(mutedLabelStyle, s.FontSize(11.5))
+							ui.Text("自动适配按画面顶部配色切换标题栏（仅 Win11）").Style(mutedLabelStyle, s.FontSize(11.5))
 							ui.Divider()
-							settingToggleRow(flexSig, "随窗口实时缩放 (-x)", "自动适配桌面可用工作区，拖动窗体实时调整分辨率")
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+								ui.Text("投屏控制条").Style(s.Width(76), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
+								ui.Segmented(floatingBarIdx, "嵌入标题栏", "桌面悬浮", "关闭").FillEqually().Label("投屏控制条模式").Style(s.Grow(1), s.MinWidth(0))
+							})
+							ui.Text("无边框或全屏窗口自动回退桌面悬浮").Style(mutedLabelStyle, s.FontSize(11.5))
 							ui.Divider()
-							settingToggleRow(noDecorSig, "禁用虚拟屏系统装饰 (--no-vd-system-decorations)", "隐藏 Android 虚拟屏自带状态/导航装饰栏")
+							settingToggleRow(flexSig, "随窗口实时缩放", "拖动窗口时同步调整虚拟屏分辨率")
+							ui.Divider()
+							settingToggleRow(noDecorSig, "隐藏虚拟屏系统栏", "隐藏 Android 虚拟屏自带状态栏与导航栏")
+						})
+					})
+				},
+				// Tab 2: 电源与输入
+				func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0)).Children(func() {
+						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
+							ui.Text("息屏与防休眠").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+							settingToggleRow(keepActiveSig, "虚拟屏保持活跃", "仅防止投屏虚拟屏休眠，不影响主屏自动锁屏")
+							ui.Divider()
+							settingToggleRow(awakeSig, "充电或 USB 连接时保持常亮", "")
+							ui.Divider()
+							settingToggleRow(turnOffSig, "启动投屏时自动息屏", "仅熄灭物理屏幕，不锁屏")
+							ui.Divider()
+							settingToggleRow(powerOffSig, "关闭窗口时熄灭手机屏幕", "")
+						})
+
+						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
+							ui.Text("应用后台").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+							settingToggleRow(stopOnCloseSig, "关闭窗口时停止手机后台", "默认关闭以避免错过消息；可在单个应用编辑页单独覆盖")
 						})
 
 						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
@@ -1253,44 +1283,13 @@ func (a *App) renderSettingsDialog() {
 								ui.Text("键盘输入").Style(s.Width(76), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
 								ui.Segmented(keyboardIdx, "标准 (SDK)", "物理键盘 (UHID)").FillEqually().Label("键盘输入模式").Style(s.Grow(1), s.MinWidth(0))
 							})
-							ui.Text("「物理键盘」将按键交给手机输入法打中文（电脑需切英文状态，首次按 Alt+K 设布局）；「标准」适合游戏键位").Style(mutedLabelStyle, s.FontSize(11))
+							ui.Text("物理键盘将按键交给手机输入法（电脑需英文状态，首次 Alt+K 设布局）；标准适合游戏键位").Style(mutedLabelStyle, s.FontSize(11))
 							ui.Divider()
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 								ui.Text("虚拟屏输入法").Style(s.Width(76), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
 								ui.Segmented(imeIdx, "窗口内显示", "跟随系统", "隐藏").FillEqually().Label("虚拟屏输入法位置").Style(s.Grow(1), s.MinWidth(0))
 							})
-							ui.Text("控制独立应用窗口聚焦输入框时，手机软键盘或候选栏的显示位置；也可点控制条键盘图标直接粘贴中文").Style(mutedLabelStyle, s.FontSize(11))
-						})
-					})
-				},
-				// Tab 2: 息屏与保活
-				func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0)).Children(func() {
-						ui.Column().Style(sectionBoxStyle, s.Gap(5)).Children(func() {
-							settingToggleRow(keepActiveSig, "保持活跃防休眠 (--keep-active)", "保持投屏虚拟屏持续活跃（无线防主屏锁屏请点顶部或控制中心「防锁屏」）")
-							ui.Divider()
-							settingToggleRow(awakeSig, "插线保持常亮 (--stay-awake)", "仅 USB 连接或充电状态下保持设备不休眠")
-							ui.Divider()
-							settingToggleRow(turnOffSig, "启动时熄灭手机屏幕 (-S / --turn-screen-off)", "投屏窗口打开后自动关闭手机物理屏幕")
-							ui.Divider()
-							settingToggleRow(powerOffSig, "关闭窗口时熄灭屏幕 (--power-off-on-close)", "退出投屏窗口时让手机物理屏幕保持熄灭")
-							ui.Divider()
-							settingToggleRow(stopOnCloseSig, "关闭窗口时自动停止手机后台 (am force-stop)", "默认关闭避免误杀微信等消息推送；可在单个应用编辑页单独开启")
-						})
-
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.Padding(8, 10),
-							s.Gap(8),
-							s.Align(s.Center),
-							s.Radius(10),
-							s.Background(accentSoftBg),
-							s.BorderWidth(1),
-							s.BorderColor(accentSoftBorder),
-						).Children(func() {
-							ui.Icon(icoInfo).Style(s.Width(15), s.Height(15), s.TextColor(accentSoftText), s.NoShrink(true))
-							ui.Text("无需启动应用也可在顶部栏或控制中心随时开关「息屏」与「防锁屏」（防锁屏兜底 3 小时，手动锁屏后自动失效）；窗口内快捷键：Alt+O 息屏、Alt+Shift+O 亮屏、Alt+N 通知。").
-								Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(accentSoftText))
+							ui.Text("控制独立窗口聚焦输入框时软键盘的显示位置").Style(mutedLabelStyle, s.FontSize(11))
 						})
 					})
 				},
@@ -2021,7 +2020,7 @@ func (a *App) renderWirelessDialog() {
 				// 1. mDNS discovery & USB tcpip
 				ui.Column().Style(sectionBoxStyle).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Text("局域网发现 (mDNS)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.Grow(1))
+						ui.Text("局域网发现").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.Grow(1))
 						ui.Button("").
 							Label("扫描无线设备").
 							Style(smallBtnStyle).
@@ -2082,7 +2081,7 @@ func (a *App) renderWirelessDialog() {
 
 				// 2. Manual connect
 				ui.Column().Style(sectionBoxStyle).Children(func() {
-					ui.Text("手动连接 (adb connect)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+					ui.Text("手动连接").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 						ui.TextInput(connectAddr).
 							Keyboard(ui.KeyboardASCII).
@@ -2098,7 +2097,7 @@ func (a *App) renderWirelessDialog() {
 
 				// 3. Wireless pairing
 				ui.Column().Style(sectionBoxStyle).Children(func() {
-					ui.Text("无线配对 (Android 11+ 使用配对码)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+					ui.Text("配对码配对 (Android 11+)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 						ui.TextInput(pairAddr).
 							Keyboard(ui.KeyboardASCII).
@@ -2127,7 +2126,7 @@ func (a *App) renderWirelessDialog() {
 					s.BorderColor(accentSoftBorder),
 				).Children(func() {
 					ui.Icon(icoInfo).Style(s.Width(15), s.Height(15), s.TextColor(accentSoftText), s.NoShrink(true))
-					ui.Text("手机重启或切换 Wi-Fi 时系统会自动关闭无线调试。建议开启「休眠保持 WLAN」并将「无线调试」加入下拉快捷开关。").
+					ui.Text("手机重启或切换 Wi-Fi 会自动关闭无线调试，建议开启「休眠保持 WLAN」并添加快捷开关。").
 						Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(accentSoftText))
 				})
 			})
@@ -2419,8 +2418,10 @@ func (a *App) renderPhoneFilesDialog() {
 
 		// Footer hint + close
 		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text("拖入电脑文件到此处或主界面，可直接发送到手机（默认 /sdcard/Download）").
-				Style(mutedLabelStyle, s.FontSize(11), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+			ui.Text(func() string {
+				cat := scrcpy.PhoneCategoryByID(a.phoneFileCategory.Get())
+				return "拖入文件可直接发送到 " + cat.PushDir
+			}).Style(mutedLabelStyle, s.FontSize(11), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 			ui.Button("关闭").OnClick(func() { a.showPhoneFiles.Set(false) })
 		})
 	})

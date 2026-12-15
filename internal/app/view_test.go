@@ -86,6 +86,9 @@ func TestNativeViewLightAndDark(t *testing.T) {
 		if !tt.HasText("scrcpy v5.1") {
 			t.Fatalf("dark=%v: missing active version button in %q", dark, tt.Texts())
 		}
+		if tt.HasText("拖入图片换图标") || !tt.HasText("拖入文件发往手机") {
+			t.Fatalf("dark=%v: expected updated default footer tip, got %q", dark, tt.Texts())
+		}
 		if err := tt.Click("WeChat"); err != nil {
 			t.Fatalf("dark=%v: click WeChat failed: %v", dark, err)
 		}
@@ -105,7 +108,7 @@ func TestCardContextMenuAndEditPersist(t *testing.T) {
 	if err := tt.RightClick("WeChat"); err != nil {
 		t.Fatalf("RightClick WeChat failed: %v", err)
 	}
-	if err := tt.ChooseMenuItem("编辑名称与参数..."); err != nil {
+	if err := tt.ChooseMenuItem("编辑应用..."); err != nil {
 		t.Fatalf("ChooseMenuItem failed: %v", err)
 	}
 	if !tt.HasText("编辑应用 - WeChat") {
@@ -158,7 +161,7 @@ func TestSettingsAndAddDialogsAndRuntimeView(t *testing.T) {
 	if !tt.HasText("全局默认设置") {
 		t.Fatalf("expected settings dialog, got %q", tt.Texts())
 	}
-	if err := tt.Click("显示与投屏"); err != nil {
+	if err := tt.Click("画面与窗口"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("4:5 平板"); err != nil {
@@ -208,6 +211,11 @@ func TestSettingsAndAddDialogsAndRuntimeView(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type("Alipay")
+	// Add button stays disabled until package name is entered
+	_ = tt.Click("添加")
+	if !tt.HasText("添加手机应用") {
+		t.Fatal("expected Add dialog to remain open while package is empty")
+	}
 	if err := tt.Click("应用包名"); err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +260,7 @@ func TestDisplayQuickControlsComposition(t *testing.T) {
 		if err := tt.Click("设置"); err != nil {
 			t.Fatal(err)
 		}
-		if err := tt.Click("显示与投屏"); err != nil {
+		if err := tt.Click("画面与窗口"); err != nil {
 			t.Fatal(err)
 		}
 		if !tt.HasText("逻辑") || !tt.HasText("dp") || (!tt.HasText("占桌面") && !tt.HasText("超屏将缩至")) {
@@ -325,13 +333,16 @@ func TestDisplayQuickControlsComposition(t *testing.T) {
 	if err := tt.RightClick("WeChat"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.ChooseMenuItem("编辑名称与参数..."); err != nil {
+	if err := tt.ChooseMenuItem("编辑应用..."); err != nil {
 		t.Fatal(err)
+	}
+	if _, hasReset := tt.Find("恢复默认"); hasReset {
+		t.Fatal("did not expect duplicate 恢复默认 button in Edit dialog")
 	}
 	if err := tt.Click("3:4 平板"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("恢复默认"); err != nil {
+	if err := tt.Click("跟随全局"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("保存"); err != nil {
@@ -342,7 +353,7 @@ func TestDisplayQuickControlsComposition(t *testing.T) {
 		t.Fatal(err)
 	}
 	if loaded.Apps[1].Display != "" {
-		t.Fatalf("expected Edit dialog 恢复默认 to persist empty follow-global Display, got %q", loaded.Apps[1].Display)
+		t.Fatalf("expected Edit dialog 跟随全局 to persist empty follow-global Display, got %q", loaded.Apps[1].Display)
 	}
 
 	assertNoViewBugs(t, tt)
@@ -356,13 +367,16 @@ func TestSettingsScreenOffAndKeepActivePersist(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("息屏与保活"); err != nil {
+	if err := tt.Click("电源与输入"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("启动时熄灭手机屏幕 (-S / --turn-screen-off)"); err != nil {
+	if tt.HasText("防锁屏兜底 3 小时") {
+		t.Fatalf("expected redundant settings info banner removed, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("启动投屏时自动息屏"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("关闭窗口时熄灭屏幕 (--power-off-on-close)"); err != nil {
+	if err := tt.Click("关闭窗口时熄灭手机屏幕"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("保存"); err != nil {
@@ -422,20 +436,25 @@ func TestDeviceMenuAndQuickActions(t *testing.T) {
 	if err := tt.Click("设备连接与快捷控制"); err != nil {
 		t.Fatal(err)
 	}
+	if _, hasMainNotif := tt.Find("主屏通知"); hasMainNotif {
+		t.Fatalf("did not expect duplicate 主屏通知 button on Control Center Tab 0, texts=%q", tt.Texts())
+	}
+	tt.Scroll(ui.Point{X: 220, Y: 280}, 0, 200)
 	if err := tt.Click("勿扰模式"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("已开启手机勿扰模式") || !tt.HasText("已开启 · 点击关闭") {
+	if !tt.HasText("已开启手机勿扰模式") || !tt.HasText("已开启") {
 		t.Fatalf("expected DND on feedback and open popover, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("勿扰模式"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("已关闭手机勿扰模式") || !tt.HasText("已关闭 · 点击开启") {
+	if !tt.HasText("已关闭手机勿扰模式") || !tt.HasText("已关闭") {
 		t.Fatalf("expected DND off feedback, texts=%q", tt.Texts())
 	}
 
 	// Sleep device (keeps popover open)
+	tt.Scroll(ui.Point{X: 220, Y: 280}, 0, -200)
 	if err := tt.Click("立即锁屏休眠"); err != nil {
 		t.Fatal(err)
 	}
@@ -443,8 +462,11 @@ func TestDeviceMenuAndQuickActions(t *testing.T) {
 		t.Fatalf("expected sleep footer, texts=%q", tt.Texts())
 	}
 
-	// Notifications (closes popover)
-	if err := tt.Click("查看通知"); err != nil {
+	// Notifications via Tab 1 "主屏展开通知" (closes popover)
+	if err := tt.Click("通知"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("主屏展开通知"); err != nil {
 		t.Fatal(err)
 	}
 	if !tt.HasText("已打开主屏并展开通知栏") {
@@ -454,10 +476,14 @@ func TestDeviceMenuAndQuickActions(t *testing.T) {
 		t.Fatal("expected popover closed after launching notifications")
 	}
 
-	// Quick Settings (reopen popover first)
+	// Quick Settings (reopen popover and switch back to Tab 0)
 	if err := tt.Click("设备连接与快捷控制"); err != nil {
 		t.Fatal(err)
 	}
+	if err := tt.Click("快捷控制"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Scroll(ui.Point{X: 220, Y: 280}, 0, 120)
 	if err := tt.Click("快捷设置"); err != nil {
 		t.Fatal(err)
 	}
@@ -592,7 +618,7 @@ func TestMirrorSplitMenuAndCardScreenOffLaunch(t *testing.T) {
 	if err := tt.Click("主屏与通知快捷操作"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.ChooseMenuItem("息屏镜像主屏 (-S)"); err != nil {
+	if err := tt.ChooseMenuItem("息屏镜像主屏"); err != nil {
 		t.Fatal(err)
 	}
 	if !tt.HasText("已启动 手机主屏") {
@@ -602,7 +628,7 @@ func TestMirrorSplitMenuAndCardScreenOffLaunch(t *testing.T) {
 	if err := tt.RightClick("WeChat"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.ChooseMenuItem("息屏启动 (-S)"); err != nil {
+	if err := tt.ChooseMenuItem("息屏启动"); err != nil {
 		t.Fatal(err)
 	}
 	if !tt.HasText("已启动 WeChat") {
@@ -620,13 +646,13 @@ func TestSettingsStartMenuShortcutToggle(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("未添加（添加后可在 Windows 搜索启动）") {
+	if !tt.HasText("未添加 · 支持 Windows 搜索") {
 		t.Fatalf("expected shortcut missing text, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("添加到开始菜单"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("已添加到开始菜单（支持 Windows 搜索）") || !tt.HasText("更新快捷方式") {
+	if !tt.HasText("已添加") || !tt.HasText("更新快捷方式") {
 		t.Fatalf("expected shortcut installed state, texts=%q", tt.Texts())
 	}
 	if !a.StartMenuShortcutExists() {
@@ -636,7 +662,7 @@ func TestSettingsStartMenuShortcutToggle(t *testing.T) {
 	if err := tt.Click("移除"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("未添加（添加后可在 Windows 搜索启动）") {
+	if !tt.HasText("未添加 · 支持 Windows 搜索") {
 		t.Fatalf("expected shortcut removed state, texts=%q", tt.Texts())
 	}
 	if a.StartMenuShortcutExists() {
@@ -670,21 +696,47 @@ func TestTitleBarVibrancyAndThemeCycle(t *testing.T) {
 	}
 
 	tt.SetVibrancy(false)
+	if _, hasThemeBtn := tt.Find("切换主题"); hasThemeBtn {
+		t.Fatal("did not expect 切换主题 button on titlebar")
+	}
 
-	wantSeq := []string{"light", "dark", "system"}
-	for _, want := range wantSeq {
-		if err := tt.Click("切换主题"); err != nil {
+	wantSeq := []struct {
+		label string
+		want  string
+	}{
+		{"浅色", "light"},
+		{"深色", "dark"},
+		{"跟随系统", "system"},
+	}
+	for _, tc := range wantSeq {
+		if err := tt.Click("设置"); err != nil {
 			t.Fatal(err)
 		}
-		if got := a.themeMode.Peek(); got != want {
-			t.Fatalf("expected themeMode %q, got %q", want, got)
+		if err := tt.Click(tc.label); err != nil {
+			t.Fatalf("click theme %q failed: %v", tc.label, err)
+		}
+		if err := tt.Click("保存"); err != nil {
+			t.Fatal(err)
+		}
+		if got := a.themeMode.Peek(); got != tc.want {
+			t.Fatalf("expected themeMode %q, got %q", tc.want, got)
 		}
 		loaded, err := config.Load(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if loaded.Defaults.Theme != want {
-			t.Fatalf("expected persisted theme %q, got %q", want, loaded.Defaults.Theme)
+		if loaded.Defaults.Theme != tc.want {
+			t.Fatalf("expected persisted theme %q, got %q", tc.want, loaded.Defaults.Theme)
+		}
+	}
+
+	for _, want := range []string{"light", "dark", "system"} {
+		if err := a.CycleTheme(); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if got := a.themeMode.Peek(); got != want {
+			t.Fatalf("expected CycleTheme themeMode %q, got %q", want, got)
 		}
 	}
 
@@ -1276,7 +1328,7 @@ func TestVisualSnapshots(t *testing.T) {
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
 		_ = tt.Click("设置")
 		saveSnapshot(t, tt, dir, "05-settings-general-light.png")
-		_ = tt.Click("显示与投屏")
+		_ = tt.Click("画面与窗口")
 		saveSnapshot(t, tt, dir, "05b-settings-display-light.png")
 		tt.Close()
 	}
@@ -1285,7 +1337,7 @@ func TestVisualSnapshots(t *testing.T) {
 		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: true})
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
 		_ = tt.Click("设置")
-		_ = tt.Click("息屏与保活")
+		_ = tt.Click("电源与输入")
 		saveSnapshot(t, tt, dir, "06-settings-screenoff-dark.png")
 		tt.Close()
 	}
@@ -1296,7 +1348,7 @@ func TestVisualSnapshots(t *testing.T) {
 		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: true})
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
 		_ = tt.RightClick("微信")
-		_ = tt.ChooseMenuItem("编辑名称与参数...")
+		_ = tt.ChooseMenuItem("编辑应用...")
 		saveSnapshot(t, tt, dir, "07-edit-dialog-dark.png")
 		tt.Close()
 	}
@@ -1365,7 +1417,7 @@ func TestSettingsTitleBarThemePersist(t *testing.T) {
 		if err := tt.Click("设置"); err != nil {
 			t.Fatal(err)
 		}
-		if err := tt.Click("显示与投屏"); err != nil {
+		if err := tt.Click("画面与窗口"); err != nil {
 			t.Fatal(err)
 		}
 		tt.Scroll(ui.Point{X: 380, Y: 300}, 0, 260)
@@ -1426,6 +1478,17 @@ func TestTaskManagerUIAndBackgroundStopPolicy(t *testing.T) {
 		t.Fatalf("expected 2 running sessions, got %d", len(a.runningSessions.Peek()))
 	}
 
+	// Running app context menu dedups cold restart and groups icon/reorder actions into submenus
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("冷启动重启 (+)"); err == nil {
+		t.Fatal("expected legacy duplicate 冷启动重启 (+) menu item to be absent")
+	}
+	if err := tt.ChooseMenuItem("冷启动重启"); err != nil {
+		t.Fatalf("expected consolidated 冷启动重启 menu item, got %v", err)
+	}
+
 	// Open Control Center Tasks tab via titlebar button
 	if err := tt.Click("任务与后台"); err != nil {
 		t.Fatal(err)
@@ -1476,7 +1539,7 @@ func TestTaskManagerUIAndBackgroundStopPolicy(t *testing.T) {
 		if err := tt.RightClick("WeChat"); err != nil {
 			t.Fatal(err)
 		}
-		if err := tt.ChooseMenuItem("编辑名称与参数..."); err != nil {
+		if err := tt.ChooseMenuItem("编辑应用..."); err != nil {
 			t.Fatal(err)
 		}
 		tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 180)
@@ -1495,22 +1558,41 @@ func TestTaskManagerUIAndBackgroundStopPolicy(t *testing.T) {
 		}
 	}
 
-	// Global Settings toggles for notification forwarding, silence, and stop-on-close
+	// Card reorder submenu works cleanly
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("排序", "前移"); err != nil {
+		t.Fatalf("expected 排序 -> 前移 submenu item, got %v", err)
+	}
+	if cards := a.cards.Peek(); len(cards) < 2 || cards[0].Entry.Package != "com.tencent.mm" {
+		t.Fatalf("expected WeChat moved to index 0 via submenu, got %+v", cards)
+	}
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("排序", "后移"); err != nil {
+		t.Fatalf("expected 排序 -> 后移 submenu item, got %v", err)
+	}
+
+	// Global Settings toggles for notification forwarding, silence (disabled when forwarding off), and stop-on-close
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 260)
-	if err := tt.Click("新通知流转到桌面通知与角标"); err != nil {
-		t.Fatal(err)
-	}
 	if err := tt.Click("桌面通知静音推送"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("息屏与保活"); err != nil {
+	if err := tt.Click("转发新通知到桌面与角标"); err != nil {
+		t.Fatal(err)
+	}
+	// Clicking silent notifications while forwarding is disabled must be a no-op
+	_ = tt.Click("桌面通知静音推送")
+	if err := tt.Click("电源与输入"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 140)
-	if err := tt.Click("关闭窗口时自动停止手机后台 (am force-stop)"); err != nil {
+	if err := tt.Click("关闭窗口时停止手机后台"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("保存"); err != nil {
@@ -1894,7 +1976,7 @@ func TestSettingsDialogStableHeightAcrossTabs(t *testing.T) {
 		t.Fatalf("expected Settings panel found, got ok=%v rect=%+v", ok, h0)
 	}
 
-	if err := tt.Click("显示与投屏"); err != nil {
+	if err := tt.Click("画面与窗口"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(250 * time.Millisecond)
@@ -1904,7 +1986,7 @@ func TestSettingsDialogStableHeightAcrossTabs(t *testing.T) {
 		t.Fatal("expected Settings panel found on Tab 1")
 	}
 
-	if err := tt.Click("息屏与保活"); err != nil {
+	if err := tt.Click("电源与输入"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(250 * time.Millisecond)
@@ -2598,9 +2680,9 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 			hasModeMenu = true
 			for _, sub := range it.Submenu {
 				switch sub.Label {
-				case "嵌入投屏标题栏（推荐）":
+				case "嵌入标题栏":
 					hasTitlebarOption = true
-				case "桌面自由悬浮":
+				case "桌面悬浮":
 					hasFloatingOption = true
 				case "关闭":
 					hasOffOption = true
@@ -2640,31 +2722,46 @@ func TestSettingsFloatingBarAndGlobalHotkeyPersist(t *testing.T) {
 	if !ok {
 		t.Fatal("expected Settings dialog found")
 	}
-	if !tt.HasText("投屏控制条") || !tt.HasText("嵌入标题栏") || !tt.HasText("桌面悬浮") || !tt.HasText("全局热键") {
-		t.Fatalf("expected 3-mode control bar and hotkey settings in Tab 0, texts=%q", tt.Texts())
+	if tt.HasText("投屏控制条") || !tt.HasText("全局热键") {
+		t.Fatalf("expected hotkey settings without 投屏控制条 in Tab 0, texts=%q", tt.Texts())
 	}
 
 	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 400)
-	if err := tt.Click("桌面悬浮"); err != nil {
-		t.Fatal(err)
-	}
 	if err := tt.Click("Alt+Shift+S"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Switch tabs to verify fixed height stays stable
-	if err := tt.Click("显示与投屏"); err != nil {
+	// Switch to Tab 1 (画面与窗口) to set 投屏控制条 and verify fixed height stays stable
+	if err := tt.Click("画面与窗口"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
 	h1, _ := tt.Find("全局默认设置")
 	if d := h0.H - h1.H; d < -1 || d > 1 {
-		t.Fatalf("expected Settings dialog height stable across tabs (%.1f vs %.1f)", h0.H, h1.H)
+		t.Fatalf("expected Settings dialog height stable across Tab 0 and Tab 1 (%.1f vs %.1f)", h0.H, h1.H)
+	}
+	if !tt.HasText("投屏控制条") || !tt.HasText("嵌入标题栏") || !tt.HasText("桌面悬浮") {
+		t.Fatalf("expected 3-mode control bar settings in Tab 1, texts=%q", tt.Texts())
+	}
+	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 500)
+	if err := tt.Click("桌面悬浮"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to Tab 2 (电源与输入) to set 键盘与输入法 and verify fixed height stays stable
+	if err := tt.Click("电源与输入"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	h2, _ := tt.Find("全局默认设置")
+	if d := h0.H - h2.H; d < -1 || d > 1 {
+		t.Fatalf("expected Settings dialog height stable across Tab 0 and Tab 2 (%.1f vs %.1f)", h0.H, h2.H)
 	}
 	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 500)
 	if !tt.HasText("键盘与输入法") {
-		t.Fatalf("expected 键盘与输入法 section in Display & Mirroring tab, texts=%q", tt.Texts())
+		t.Fatalf("expected 键盘与输入法 section in Power & Input tab, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("物理键盘 (UHID)"); err != nil {
 		t.Fatal(err)
@@ -2695,12 +2792,15 @@ func TestSettingsFloatingBarAndGlobalHotkeyPersist(t *testing.T) {
 		t.Fatalf("expected FloatingBarMode=floating, GlobalHotkey=Alt+Shift+S, KeyboardMode=uhid, DisplayIMEPolicy=local persisted, got %+v", loaded.Defaults)
 	}
 
-	// Switch back to 嵌入标题栏 and verify persistence
+	// Switch back to 嵌入标题栏 in Tab 1 and verify persistence
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(250 * time.Millisecond)
-	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 400)
+	if err := tt.Click("画面与窗口"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 500)
 	if err := tt.Click("嵌入标题栏"); err != nil {
 		t.Fatal(err)
 	}
@@ -2895,6 +2995,10 @@ func TestPhoneFilesDialogBrowseCopyImageSaveAndPush(t *testing.T) {
 		t.Fatalf("expected saved invoice.pdf in %s, err=%v", savedFile, err)
 	}
 
+	if !tt.HasText("拖入文件可直接发送到 /sdcard/Download") {
+		t.Fatalf("expected initial drag-drop push hint for /sdcard/Download, texts=%q", tt.Texts())
+	}
+
 	// Filter by category chip "下载"
 	if err := tt.Click("下载"); err != nil {
 		t.Fatal(err)
@@ -2909,6 +3013,15 @@ func TestPhoneFilesDialogBrowseCopyImageSaveAndPush(t *testing.T) {
 	}
 	if tt.HasText("screenshot_01.png") || !tt.HasText("invoice.pdf") {
 		t.Fatalf("expected category filter to show only Download items, texts=%q", tt.Texts())
+	}
+
+	// Switching category updates drag-drop push hint to that category's PushDir
+	if err := tt.Click("截屏"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("拖入文件可直接发送到 /sdcard/Pictures/Screenshots") {
+		t.Fatalf("expected updated drag-drop push hint for Screenshots, texts=%q", tt.Texts())
 	}
 
 	// Push local file to phone
@@ -3521,14 +3634,14 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("息屏与保活"); err != nil {
+	if err := tt.Click("电源与输入"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Scroll(ui.Point{X: 450, Y: 360}, 0, 220)
 	if tt.HasText("15分钟") || tt.HasText("30分钟") || tt.HasText("60分钟") {
 		t.Fatalf("expected legacy keep-unlocked duration presets removed from settings, texts=%q", tt.Texts())
 	}
-	if err := tt.Click("启动时熄灭手机屏幕 (-S / --turn-screen-off)"); err != nil {
+	if err := tt.Click("启动投屏时自动息屏"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("保存"); err != nil {
@@ -3616,21 +3729,21 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	if err := tt.Click("设备连接与快捷控制"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("已熄灭 · 点击亮屏") {
+	if !tt.HasText("已熄灭") {
 		t.Fatalf("expected Control Center physical screen tile to show screen off, texts=%q", tt.Texts())
 	}
 	if err := tt.Click("物理息屏"); err != nil {
 		t.Fatal(err)
 	}
 	waitPowerIdle(tt)
-	if a.physicalScreenOff.Peek() || !tt.HasText("立即熄灭 · 不锁屏") {
+	if a.physicalScreenOff.Peek() || !tt.HasText("息屏不锁屏") {
 		t.Fatalf("expected physical screen turned back on, off=%v texts=%q", a.physicalScreenOff.Peek(), tt.Texts())
 	}
 	if err := tt.Click("物理息屏"); err != nil {
 		t.Fatal(err)
 	}
 	waitPowerIdle(tt)
-	if !a.physicalScreenOff.Peek() || !tt.HasText("已熄灭 · 点击亮屏") {
+	if !a.physicalScreenOff.Peek() || !tt.HasText("已熄灭") {
 		t.Fatalf("expected physical screen turned off again, off=%v texts=%q", a.physicalScreenOff.Peek(), tt.Texts())
 	}
 	powerMu.Lock()
@@ -3652,7 +3765,7 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 		t.Fatal("expected keepUnlockedHook started from Control Center")
 	}
 	waitKeepActive(tt, true)
-	if !tt.HasText("剩 3h · 锁屏失效") {
+	if !tt.HasText("剩余 3h") {
 		t.Fatalf("expected remaining 3h text in Control Center, texts=%q", tt.Texts())
 	}
 	if tt.HasText("+1h") {
@@ -3841,7 +3954,7 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	if !tt.HasText("12/15") || tt.HasExactText("投屏") {
 		t.Fatalf("expected phone volume bar 12/15 without cast badge before audio launch, texts=%q", tt.Texts())
 	}
-	if !trayHasLabel("静音 / 取消静音") || trayHasLabel("投屏静音") {
+	if !trayHasLabel("静音") || trayHasLabel("投屏静音") {
 		t.Fatal("expected phone mute label in tray before casting audio")
 	}
 
@@ -3944,7 +4057,7 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	if _, ok := tt.Find("投屏音量 70%"); ok {
 		t.Fatal("did not expect cast volume bar after all sessions closed")
 	}
-	if !trayHasLabel("静音 / 取消静音") || trayHasLabel("投屏静音") {
+	if !trayHasLabel("静音") || trayHasLabel("投屏静音") {
 		t.Fatal("expected tray volume items reverted to phone controls after sessions closed")
 	}
 

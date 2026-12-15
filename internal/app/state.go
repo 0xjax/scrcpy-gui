@@ -25,7 +25,7 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/scrcpy"
 )
 
-const defaultFooterTip = "左键启动 · 拖动排序 · 右键菜单 · Ctrl+K 搜索 · 拖入图片换图标"
+const defaultFooterTip = "拖动排序 · Ctrl+K 搜索 · 拖入文件发往手机"
 
 // AppCard pairs a persisted config entry with its decoded UI bitmap and fallback badge metadata.
 type AppCard struct {
@@ -2610,9 +2610,9 @@ func (a *App) TogglePhysicalScreenOffAsync() {
 		})
 		if wantOff {
 			if a.keepUnlockedActive.Peek() {
-				a.setFooter("info", "已熄灭手机屏幕（未锁屏，再点可亮屏）")
+				a.setFooter("info", "已熄灭手机屏幕")
 			} else {
-				a.setFooter("info", "已熄灭手机屏幕（未开防锁屏时仍按系统时间自动锁屏）")
+				a.setFooter("info", "已熄灭手机屏幕（未开防锁屏，将按系统超时锁屏）")
 			}
 		} else {
 			a.setFooter("info", "已点亮手机屏幕")
@@ -2652,9 +2652,9 @@ func (a *App) TogglePhysicalScreenOffAsync() {
 		})
 		if wantOff {
 			if a.keepUnlockedActive.Peek() {
-				a.setFooter("info", "已熄灭手机屏幕（未锁屏，再点可亮屏）")
+				a.setFooter("info", "已熄灭手机屏幕")
 			} else {
-				a.setFooter("info", "已熄灭手机屏幕（未开防锁屏时仍按系统时间自动锁屏）")
+				a.setFooter("info", "已熄灭手机屏幕（未开防锁屏，将按系统超时锁屏）")
 			}
 		} else {
 			a.setFooter("info", "已点亮手机屏幕")

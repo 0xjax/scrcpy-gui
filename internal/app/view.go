@@ -543,7 +543,7 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 
 			devicePill := ui.ButtonBase().
 				Label("设备连接与快捷控制").
-				Tooltip("点击打开设备控制中心：多设备切换、电量、通知、快捷控制与运行中任务").
+				Tooltip("设备控制中心").
 				Style(devicePillStyle).
 				OnClick(func() {
 					a.ToggleMainControlCenter(0, false)
@@ -650,7 +650,7 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 
 				ui.ButtonBase().
 					Label("手机通知").
-					Tooltip("手机通知（实时桌面流转，Ctrl+I）").
+					Tooltip("手机通知 (Ctrl+I)").
 					Style(chromeIconBtnStyle).
 					OnPointer(func(ev ui.PointerEvent) {
 						if ev.Kind == ui.PointerPress && ev.Button == 0 {
@@ -679,7 +679,7 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 
 				ui.ButtonBase().
 					Label("手机文件").
-					Tooltip("手机高频文件速取与发送 (Ctrl+D)").
+					Tooltip("手机文件 (Ctrl+D)").
 					Style(chromeIconBtnStyle).
 					OnClick(func() { a.OpenPhoneFilesDialog() }).
 					Children(func() {
@@ -687,35 +687,8 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 					})
 
 				ui.ButtonBase().
-					Label("切换主题").
-					Tooltip(func() string {
-						switch a.themeMode.Get() {
-						case "light":
-							return "当前主题：浅色（点击切换为深色）"
-						case "dark":
-							return "当前主题：深色（点击切换为跟随系统）"
-						default:
-							return "当前主题：跟随系统（点击切换为浅色）"
-						}
-					}).
-					Style(chromeIconBtnStyle).
-					OnClick(func() { _ = a.CycleTheme() }).
-					Children(func() {
-						ui.Icon(func() *ui.SVG {
-							switch a.themeMode.Get() {
-							case "light":
-								return icoSun
-							case "dark":
-								return icoMoon
-							default:
-								return icoLaptop
-							}
-						}).Style(s.Width(15), s.Height(15))
-					})
-
-				ui.ButtonBase().
 					Label("无线连接").
-					Tooltip("无线连接与配对...").
+					Tooltip("无线连接").
 					Style(chromeIconBtnStyle).
 					OnClick(func() { a.showWireless.Set(true) }).
 					Children(func() {
@@ -724,7 +697,7 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 
 				ui.ButtonBase().
 					Label("设置").
-					Tooltip("全局默认设置 (Ctrl+,)").
+					Tooltip("设置 (Ctrl+,)").
 					Style(chromeIconBtnStyle).
 					OnClick(func() { a.showSettings.Set(true) }).
 					Children(func() {
@@ -1176,58 +1149,88 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 						})
 					})
 
-					// 2x2 Direct Non-Main-Screen Toggles (popover remains open)
-					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(7)).Children(func() {
-						renderQuickTile(icoDND, "勿扰模式", "",
+					// Group 1 (Top — Screen & Power): Physical Screen Off/On + Keep-Unlocked + Sleep / Screenshot / Screen-off Mirror
+					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(6)).Children(func() {
+						renderQuickTile(icoMoon, "物理息屏", "",
 							func() string {
-								if a.dndEnabled.Get() {
-									return "已开启 · 点击关闭"
+								if a.physicalScreenOff.Get() {
+									return "已熄灭"
 								}
-								return "已关闭 · 点击开启"
+								return "息屏不锁屏"
 							},
-							func() bool { return !isConnected() },
-							func() bool { return a.dndEnabled.Get() },
-							func() { a.ToggleDNDAsync() },
+							func() bool { return !isConnected() || a.physicalScreenPending.Get() },
+							func() bool { return a.physicalScreenOff.Get() },
+							func() { a.TogglePhysicalScreenOffAsync() },
 						)
 
-						renderQuickTile(icoBluetooth, "蓝牙", "",
-							func() string {
-								if a.quickState.Get().BluetoothEnabled {
-									return "已开启 · 点击关闭"
+						ui.ButtonBase().
+							Label("切换防锁屏").
+							Tooltip(func() string {
+								if a.keepUnlockedActive.Get() {
+									return "关闭防锁屏（手动锁屏也会失效）"
 								}
-								return "已关闭 · 点击开启"
-							},
-							func() bool { return !isConnected() },
-							func() bool { return a.quickState.Get().BluetoothEnabled },
-							func() { a.ToggleBluetoothAsync() },
-						)
-
-						renderQuickTile(icoZap, "省电模式", "",
-							func() string {
-								if a.quickState.Get().PowerSaverEnabled {
-									return "已开启 · 点击关闭"
+								return "保持手机不自动锁屏（最长 3 小时，手动锁屏即失效）"
+							}).
+							Disabled(func() bool { return !isConnected() }).
+							Style(s.Dynamic(func() s.Attr {
+								if a.keepUnlockedActive.Get() {
+									return quickTileActiveStyle
 								}
-								return "已关闭 · 点击开启"
-							},
-							func() bool { return !isConnected() },
-							func() bool { return a.quickState.Get().PowerSaverEnabled },
-							func() { a.TogglePowerSaverAsync() },
-						)
-
-						renderQuickTile(icoRotateCw, "自动旋转", "",
-							func() string {
-								if a.quickState.Get().AutoRotateEnabled {
-									return "已开启 · 点击锁定"
-								}
-								return "已锁定 · 点击开启"
-							},
-							func() bool { return !isConnected() },
-							func() bool { return a.quickState.Get().AutoRotateEnabled },
-							func() { a.ToggleAutoRotateAsync() },
-						)
+								return quickTileStyle
+							})).
+							OnClick(func() { a.ToggleKeepUnlockedAsync() }).
+							Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Icon(icoUnlock).Style(s.Width(14), s.Height(14), s.NoShrink(true))
+									ui.Text("防锁屏").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+								})
+								ui.Text(func() string {
+									if a.keepUnlockedActive.Get() {
+										return fmt.Sprintf("剩余 %s", scrcpy.FormatKeepUnlockedRemaining(a.keepUnlockedRemainMin.Get()))
+									}
+									return "最长 3h · 锁屏失效"
+								}).Style(s.FontSize(11), s.Opacity(0.78), s.SingleLine(true))
+							})
 					})
 
-					// Single-row symmetrical 10-step Brightness bar + Auto chip (non-main-screen)
+					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(3, s.Fr(1))), s.Gap(6)).Children(func() {
+						ui.ButtonBase().
+							Label("立即锁屏休眠").
+							Tooltip("锁屏并休眠手机").
+							Disabled(func() bool { return !isConnected() }).
+							Style(popoverSubBtnStyle).
+							OnClick(func() { a.SleepDeviceAsync() }).
+							Children(func() {
+								ui.Icon(icoPower).Style(s.Width(13), s.Height(13))
+								ui.Text("锁屏休眠").Style(s.FontSize(11.5), s.SingleLine(true))
+							})
+
+						ui.ButtonBase().
+							Label("截屏复制到剪贴板").
+							Tooltip("截屏并复制到剪贴板").
+							Disabled(func() bool { return !isConnected() || a.capturingShotSig.Get() }).
+							Style(popoverSubBtnStyle).
+							OnClick(func() { a.CaptureScreenshotToClipboardAsync() }).
+							Children(func() {
+								ui.Icon(icoCamera).Style(s.Width(13), s.Height(13))
+								ui.Text("截屏复制").Style(s.FontSize(11.5), s.SingleLine(true))
+							})
+
+						ui.ButtonBase().
+							Label("息屏镜像").
+							Tooltip("息屏启动手机主屏").
+							Style(popoverSubBtnStyle).
+							OnClick(func() {
+								dismiss()
+								a.LaunchMainDisplayWithOptions(true)
+							}).
+							Children(func() {
+								ui.Icon(icoMonitor).Style(s.Width(12), s.Height(12))
+								ui.Text("息屏镜像").Style(s.FontSize(11.5), s.SingleLine(true))
+							})
+					})
+
+					// Group 2 (Middle — Brightness, Volume & Media)
 					curBright := func() int {
 						pct := a.quickState.Get().BrightnessPct
 						if pct < 0 {
@@ -1256,7 +1259,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 
 						ui.ButtonBase().
 							Label("自动亮度").
-							Tooltip("切换手机自动调节亮度").
+							Tooltip("自动亮度").
 							Disabled(func() bool { return !isConnected() }).
 							Style(s.Dynamic(func() s.Attr {
 								if a.quickState.Get().AutoBrightness {
@@ -1315,7 +1318,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							return icoVolumeUp
 						}).Tooltip(func() string {
 							if a.castAudioActive.Get() {
-								return "投屏窗口音量（手机投屏通道已自动 100% 直通，不影响外放）"
+								return "投屏窗口独立音量（手机通道已 100% 直通）"
 							}
 							return "媒体音量"
 						}).Style(s.Width(14), s.Height(14), s.TextColor(func() s.Color {
@@ -1327,7 +1330,6 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 
 						ui.Show(a.castAudioActive, func() {
 							ui.Box().
-								Tooltip("手机投屏通道自动 100% 直通（不影响外放），此处仅调节投屏窗口音量").
 								Style(
 									s.Padding(1, 5),
 									s.Radius(4),
@@ -1398,14 +1400,14 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							Tooltip(func() string {
 								if a.castAudioActive.Get() {
 									if isVolZeroOrMuted() {
-										return "点击取消投屏静音"
+										return "取消投屏静音"
 									}
-									return "点击静音投屏窗口"
+									return "静音投屏窗口"
 								}
 								if isVolZeroOrMuted() {
-									return "点击取消静音"
+									return "取消静音"
 								}
-								return "点击静音"
+								return "静音"
 							}).
 							Disabled(func() bool { return !a.castAudioActive.Get() && !isConnected() }).
 							Style(s.Dynamic(func() s.Attr {
@@ -1420,8 +1422,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							})
 					})
 
-					// Media Play/Pause, Screenshot & Sleep strip
-					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(3, s.Fr(1))), s.Gap(6)).Children(func() {
+					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(6)).Children(func() {
 						ui.ButtonBase().
 							Label("播放 / 暂停").
 							Tooltip("媒体播放 / 暂停").
@@ -1431,58 +1432,6 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							Children(func() {
 								ui.Icon(icoPlayPause).Style(s.Width(13), s.Height(13))
 								ui.Text("播放/暂停").Style(s.FontSize(11.5), s.SingleLine(true))
-							})
-
-						ui.ButtonBase().
-							Label("截屏复制到剪贴板").
-							Tooltip("截取手机屏幕并直接复制到电脑剪贴板 (Ctrl+V 粘贴)").
-							Disabled(func() bool { return !isConnected() || a.capturingShotSig.Get() }).
-							Style(popoverSubBtnStyle).
-							OnClick(func() { a.CaptureScreenshotToClipboardAsync() }).
-							Children(func() {
-								ui.Icon(icoCamera).Style(s.Width(13), s.Height(13))
-								ui.Text("截屏复制").Style(s.FontSize(11.5), s.SingleLine(true))
-							})
-
-						ui.ButtonBase().
-							Label("立即锁屏休眠").
-							Tooltip("立即锁屏休眠").
-							Disabled(func() bool { return !isConnected() }).
-							Style(popoverSubBtnStyle).
-							OnClick(func() { a.SleepDeviceAsync() }).
-							Children(func() {
-								ui.Icon(icoPower).Style(s.Width(13), s.Height(13))
-								ui.Text("锁屏休眠").Style(s.FontSize(11.5), s.SingleLine(true))
-							})
-					})
-
-					// Main-screen mirror fallback strip (3 columns)
-					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(3, s.Fr(1))), s.Gap(6)).Children(func() {
-						ui.ButtonBase().
-							Label("息屏镜像").
-							Tooltip("息屏启动手机主屏 (-S)").
-							Style(popoverSubBtnStyle).
-							OnClick(func() {
-								dismiss()
-								a.LaunchMainDisplayWithOptions(true)
-							}).
-							Children(func() {
-								ui.Icon(icoMoon).Style(s.Width(12), s.Height(12))
-								ui.Text("息屏镜像").Style(s.FontSize(11.5), s.SingleLine(true))
-							})
-
-						ui.ButtonBase().
-							Label("查看通知").
-							Tooltip("打开主屏并展开原生通知栏").
-							Disabled(func() bool { return !isConnected() }).
-							Style(popoverSubBtnStyle).
-							OnClick(func() {
-								dismiss()
-								a.LaunchNotifications()
-							}).
-							Children(func() {
-								ui.Icon(icoMonitor).Style(s.Width(12), s.Height(12))
-								ui.Text("主屏通知").Style(s.FontSize(11.5), s.SingleLine(true))
 							})
 
 						ui.ButtonBase().
@@ -1500,48 +1449,55 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							})
 					})
 
-					// Immediate Physical Screen Off/On + One-Shot Keep-Unlocked strip
-					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(6)).Children(func() {
-						renderQuickTile(icoMoon, "物理息屏", "",
+					// Group 3 (Bottom — 2x2 Device Toggles)
+					ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(7)).Children(func() {
+						renderQuickTile(icoDND, "勿扰模式", "",
 							func() string {
-								if a.physicalScreenOff.Get() {
-									return "已熄灭 · 点击亮屏"
+								if a.dndEnabled.Get() {
+									return "已开启"
 								}
-								return "立即熄灭 · 不锁屏"
+								return "已关闭"
 							},
-							func() bool { return !isConnected() || a.physicalScreenPending.Get() },
-							func() bool { return a.physicalScreenOff.Get() },
-							func() { a.TogglePhysicalScreenOffAsync() },
+							func() bool { return !isConnected() },
+							func() bool { return a.dndEnabled.Get() },
+							func() { a.ToggleDNDAsync() },
 						)
 
-						ui.ButtonBase().
-							Label("切换防锁屏").
-							Tooltip(func() string {
-								if a.keepUnlockedActive.Get() {
-									return "点击关闭防锁屏（手机手动锁屏一次也会自动失效）"
+						renderQuickTile(icoBluetooth, "蓝牙", "",
+							func() string {
+								if a.quickState.Get().BluetoothEnabled {
+									return "已开启"
 								}
-								return "开启防锁屏（兜底 3 小时，手机手动锁屏一次后自动失效）"
-							}).
-							Disabled(func() bool { return !isConnected() }).
-							Style(s.Dynamic(func() s.Attr {
-								if a.keepUnlockedActive.Get() {
-									return quickTileActiveStyle
+								return "已关闭"
+							},
+							func() bool { return !isConnected() },
+							func() bool { return a.quickState.Get().BluetoothEnabled },
+							func() { a.ToggleBluetoothAsync() },
+						)
+
+						renderQuickTile(icoZap, "省电模式", "",
+							func() string {
+								if a.quickState.Get().PowerSaverEnabled {
+									return "已开启"
 								}
-								return quickTileStyle
-							})).
-							OnClick(func() { a.ToggleKeepUnlockedAsync() }).
-							Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-									ui.Icon(icoUnlock).Style(s.Width(14), s.Height(14), s.NoShrink(true))
-									ui.Text("防锁屏").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
-								})
-								ui.Text(func() string {
-									if a.keepUnlockedActive.Get() {
-										return fmt.Sprintf("剩 %s · 锁屏失效", scrcpy.FormatKeepUnlockedRemaining(a.keepUnlockedRemainMin.Get()))
-									}
-									return "3h 兜底 · 锁屏失效"
-								}).Style(s.FontSize(11), s.Opacity(0.78), s.SingleLine(true))
-							})
+								return "已关闭"
+							},
+							func() bool { return !isConnected() },
+							func() bool { return a.quickState.Get().PowerSaverEnabled },
+							func() { a.TogglePowerSaverAsync() },
+						)
+
+						renderQuickTile(icoRotateCw, "自动旋转", "",
+							func() string {
+								if a.quickState.Get().AutoRotateEnabled {
+									return "已开启"
+								}
+								return "已锁定"
+							},
+							func() bool { return !isConnected() },
+							func() bool { return a.quickState.Get().AutoRotateEnabled },
+							func() { a.ToggleAutoRotateAsync() },
+						)
 					})
 
 					ui.Text("投屏快捷键：Alt+V 粘贴 · Alt+O 息屏 · Alt+N 通知").
@@ -1610,7 +1566,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 						ui.Column().Style(sectionBoxStyle, s.Align(s.Center), s.Padding(20, 12), s.Gap(6)).Children(func() {
 							ui.Icon(icoWifiOff).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.TextMuted))
 							ui.Text("未连接手机").Style(s.FontSize(13), s.FontWeight(s.Semibold))
-							ui.Text("连接 USB 或无线 ADB 后可免 APK 读取通知").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+							ui.Text("连接手机后可查看通知").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 						})
 					}, func() {
 						ui.Show(a.loadingNotifs, func() {
@@ -1632,7 +1588,6 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 											a.showOngoingNotifs.Set(true)
 										})
 									})
-									ui.Text("免装手机端 APK · 通过 ADB 只读桥接").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 								})
 							}, func() {
 								ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
@@ -1646,9 +1601,9 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 													Label(it.Label).
 													Tooltip(func() string {
 														if notif.IsSystem {
-															return "系统通知，点击打开主屏通知栏"
+															return "打开主屏通知栏"
 														}
-														return "点击以虚拟屏打开 " + it.AppName
+														return "打开 " + it.AppName
 													}).
 													Style(notifMainClickStyle).
 													OnClick(func() {
@@ -1702,7 +1657,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 													if it.Expandable {
 														ui.ButtonBase().
 															Label("展开或收起 " + it.TitleLine).
-															Tooltip("展开/收起完整通知与快捷操作").
+															Tooltip("展开或收起").
 															Style(notifMiniActionBtnStyle).
 															OnClick(func() { expanded.Set(!expanded.Peek()) }).
 															Children(func() {
@@ -1717,7 +1672,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 													if !notif.IsOngoing {
 														ui.ButtonBase().
 															Label("清除通知 " + it.TitleLine).
-															Tooltip("清除这条手机通知").
+															Tooltip("清除通知").
 															Style(notifMiniActionBtnStyle).
 															OnClick(func() { a.DismissNotificationAsync(notif) }).
 															Children(func() {
@@ -1789,7 +1744,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 						})
 					})
 
-					ui.Text("点击打开应用 · × 清除通知 · 快捷回复请点「主屏展开」").
+					ui.Text("回复消息请使用「主屏展开」").
 						Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill), s.TextAlign(s.Center))
 				})
 			},
@@ -1840,7 +1795,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 						ui.Column().Style(sectionBoxStyle, s.Align(s.Center), s.Padding(18, 12), s.Gap(6)).Children(func() {
 							ui.Icon(icoLayers).Style(s.Width(18), s.Height(18), s.TextColor(s.Palette.TextMuted))
 							ui.Text("暂无运行中的投屏窗口").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
-							ui.Text("打开应用或主屏后，可在此切换窗口、关闭或管理手机后台").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+							ui.Text("打开应用后可在此切换窗口或管理后台").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 						})
 					})
 
@@ -1930,7 +1885,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 									if !rs.IsMirror && rs.Package != "" {
 										ui.ButtonBase().
 											Label("关闭并停止后台 " + label).
-											Tooltip("关闭窗口并停止手机后台 (am force-stop)").
+											Tooltip("关闭窗口并停止手机后台").
 											Style(taskIconBtnStyle).
 											OnClick(func() { a.CloseSession(sessID, true) }).
 											Children(func() {
@@ -1951,7 +1906,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 
 								ui.ButtonBase().
 									Label("清理后台").
-									Tooltip("停止列表中的手机后台应用 (am force-stop)").
+									Tooltip("停止列表中的手机后台应用").
 									Disabled(func() bool { return len(bgAppsMemo.Get()) == 0 }).
 									Style(presetChipStyle).
 									OnClick(func() {
@@ -2014,7 +1969,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 
 									ui.ButtonBase().
 										Label("停止后台 " + appName).
-										Tooltip("停止手机后台 (am force-stop)").
+										Tooltip("停止手机后台").
 										Style(taskIconBtnStyle).
 										OnClick(func() { a.ForceStopPackageAsync("", pkg, appName) }).
 										Children(func() {
@@ -2092,9 +2047,9 @@ func (a *App) renderActionBar(filteredCards *ui.Memo[[]AppCard]) {
 			Label("手机息屏").
 			Tooltip(func() string {
 				if a.physicalScreenOff.Get() {
-					return "物理屏幕已熄灭，点击立即亮屏（未锁屏）"
+					return "点亮手机物理屏幕"
 				}
-				return "立即熄灭手机物理屏幕，再点亮屏（不锁屏）"
+				return "熄灭手机物理屏幕（不锁屏）"
 			}).
 			Disabled(func() bool {
 				return a.device.Get().State != scrcpy.StateConnected || a.physicalScreenPending.Get()
@@ -2115,9 +2070,9 @@ func (a *App) renderActionBar(filteredCards *ui.Memo[[]AppCard]) {
 			Label("防锁屏").
 			Tooltip(func() string {
 				if a.keepUnlockedActive.Get() {
-					return "点击关闭防锁屏（手机手动锁屏一次也会自动失效）"
+					return "关闭防锁屏"
 				}
-				return "开启防锁屏（兜底 3 小时，手机手动锁屏一次后自动失效）"
+				return "保持手机不自动锁屏（最长 3 小时，手动锁屏即失效）"
 			}).
 			Disabled(func() bool {
 				return a.device.Get().State != scrcpy.StateConnected
@@ -2141,12 +2096,12 @@ func (a *App) renderActionBar(filteredCards *ui.Memo[[]AppCard]) {
 
 		split := ui.SplitButton("镜像主屏")
 		split.Button.
-			Tooltip("镜像手机当前屏幕；右键查看更多快捷操作").
+			Tooltip("镜像手机当前主屏").
 			ContextMenu(a.buildMirrorMenu).
 			OnClick(func() { a.LaunchMainDisplay() })
 		split.Arrow.
 			Label("主屏与通知快捷操作").
-			Tooltip("息屏镜像、查看通知与快捷设置").
+			Tooltip("更多主屏操作").
 			Menu(a.buildMirrorMenu)
 
 		ui.PrimaryButton("").
@@ -2525,61 +2480,71 @@ func (a *App) buildCardMenu(m *ui.Menu, card AppCard) {
 		m.Item("切换至窗口").Icon(micoWindow).OnClick(func() {
 			a.FocusSession(sessID)
 		})
-		m.Item("截取窗口画面到剪贴板").Icon(micoCamera).OnClick(func() {
+		m.Item("截取窗口画面").Icon(micoCamera).OnClick(func() {
 			a.CaptureSessionScreenshotAsync(sessID)
 		})
 		m.Item("关闭窗口").Icon(micoClose).OnClick(func() {
 			a.CloseSession(sessID, false)
 		})
-		m.Item("关闭并停止手机后台").Icon(micoPower).OnClick(func() {
+		m.Item("关闭并停止后台").Icon(micoPower).OnClick(func() {
 			a.CloseSession(sessID, true)
 		})
-		m.Item("冷启动重启 (+)").Icon(micoReset).OnClick(func() {
+		m.Separator()
+		m.Item("冷启动重启").Icon(micoReset).OnClick(func() {
 			a.RestartAppCold(idx)
 		})
-		m.Separator()
-	}
-
-	m.Item("启动").Icon(micoPlay).OnClick(func() {
-		a.LaunchApp(idx, false)
-	})
-	m.Item("静音启动 (无音频)").Icon(micoMute).OnClick(func() {
-		a.LaunchApp(idx, true)
-	})
-	m.Item("息屏启动 (-S)").Icon(micoMoon).OnClick(func() {
-		a.LaunchAppWithOptions(idx, false, true)
-	})
-	m.Item("冷启动 (清后台重启)").Icon(micoReset).OnClick(func() {
-		a.RestartAppCold(idx)
-	})
-	if scrcpy.IsValidPackageName(pkg) {
-		m.Item("停止手机后台").Icon(micoPower).OnClick(func() {
-			a.ForceStopPackageAsync("", pkg, label)
+		m.Item("静音启动").Icon(micoMute).OnClick(func() {
+			a.LaunchApp(idx, true)
 		})
+		m.Item("息屏启动").Icon(micoMoon).OnClick(func() {
+			a.LaunchAppWithOptions(idx, false, true)
+		})
+	} else {
+		m.Item("启动").Icon(micoPlay).OnClick(func() {
+			a.LaunchApp(idx, false)
+		})
+		m.Item("静音启动").Icon(micoMute).OnClick(func() {
+			a.LaunchApp(idx, true)
+		})
+		m.Item("息屏启动").Icon(micoMoon).OnClick(func() {
+			a.LaunchAppWithOptions(idx, false, true)
+		})
+		m.Item("冷启动").Icon(micoReset).OnClick(func() {
+			a.RestartAppCold(idx)
+		})
+		if scrcpy.IsValidPackageName(pkg) {
+			m.Item("停止手机后台").Icon(micoPower).OnClick(func() {
+				a.ForceStopPackageAsync("", pkg, label)
+			})
+		}
 	}
 	m.Separator()
-	m.Item("编辑名称与参数...").Icon(micoEdit).OnClick(func() {
+	m.Item("编辑应用...").Icon(micoEdit).OnClick(func() {
 		copyCard := card
 		a.editingCard.Set(&copyCard)
 	})
-	m.Item("从手机获取图标").Icon(micoDownload).OnClick(func() {
-		a.FetchAppIconAsync(idx)
-	})
-	m.Item("更换本地图标...").Icon(micoImage).OnClick(func() {
-		a.PickAppIconAsync(idx)
-	})
-	m.Item("恢复默认徽章").Icon(micoReset).Disabled(!card.HasIcon).OnClick(func() {
-		a.ResetAppIcon(idx)
-	})
-	m.Item("移至首位").Icon(micoLeft).Disabled(idx <= 0).OnClick(func() {
-		_ = a.MoveAppTo(idx, 0)
-	})
-	m.Item("前移").Icon(micoLeft).Disabled(idx <= 0).OnClick(func() {
-		_ = a.MoveApp(idx, -1)
-	})
-	m.Item("后移").Icon(micoRight).Disabled(idx >= total-1).OnClick(func() {
-		_ = a.MoveApp(idx, 1)
-	})
+	m.Submenu("图标", func(sub *ui.Menu) {
+		sub.Item("从手机获取图标").Icon(micoDownload).OnClick(func() {
+			a.FetchAppIconAsync(idx)
+		})
+		sub.Item("更换本地图标...").Icon(micoImage).OnClick(func() {
+			a.PickAppIconAsync(idx)
+		})
+		sub.Item("恢复默认徽章").Icon(micoReset).Disabled(!card.HasIcon).OnClick(func() {
+			a.ResetAppIcon(idx)
+		})
+	}).Icon(micoImage)
+	m.Submenu("排序", func(sub *ui.Menu) {
+		sub.Item("移至首位").Icon(micoLeft).Disabled(idx <= 0).OnClick(func() {
+			_ = a.MoveAppTo(idx, 0)
+		})
+		sub.Item("前移").Icon(micoLeft).Disabled(idx <= 0).OnClick(func() {
+			_ = a.MoveApp(idx, -1)
+		})
+		sub.Item("后移").Icon(micoRight).Disabled(idx >= total-1).OnClick(func() {
+			_ = a.MoveApp(idx, 1)
+		})
+	}).Icon(micoLayers)
 	m.Separator()
 	m.Item("删除").Icon(micoTrash).Danger().OnClick(func() {
 		_ = a.DeleteApp(idx)
@@ -2590,14 +2555,14 @@ func (a *App) buildMirrorMenu(m *ui.Menu) {
 	m.Item("镜像主屏").Icon(micoMonitor).OnClick(func() {
 		a.LaunchMainDisplay()
 	})
-	m.Item("息屏镜像主屏 (-S)").Icon(micoMoon).Trailing("Alt+O").OnClick(func() {
+	m.Item("息屏镜像主屏").Icon(micoMoon).Trailing("Alt+O").OnClick(func() {
 		a.LaunchMainDisplayWithOptions(true)
 	})
 	m.Separator()
-	m.Item("查看通知（主屏展开）").Icon(micoBell).Trailing("Alt+N").OnClick(func() {
+	m.Item("展开通知栏").Icon(micoBell).Trailing("Alt+N").OnClick(func() {
 		a.LaunchNotifications()
 	})
-	m.Item("快捷设置（主屏展开）").Icon(micoSliders).OnClick(func() {
+	m.Item("展开快捷设置").Icon(micoSliders).OnClick(func() {
 		a.LaunchQuickSettings()
 	})
 }
