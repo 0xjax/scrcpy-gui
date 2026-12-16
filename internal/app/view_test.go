@@ -4618,3 +4618,286 @@ func TestNarrowWindowActionBarNoClip(t *testing.T) {
 		assertNoViewBugs(t, tt)
 	}
 }
+
+func TestKeepBackgroundAppsExemptFromTasksCleanup(t *testing.T) {
+	a, _ := newTestApp(t)
+	a.trackMockSessions = true
+	var stoppedMu sync.Mutex
+	var stopped []string
+	a.forceStopHook = func(serial, pkg string) {
+		stoppedMu.Lock()
+		stopped = append(stopped, serial+":"+pkg)
+		stoppedMu.Unlock()
+	}
+	takeStopped := func() []string {
+		stoppedMu.Lock()
+		defer stoppedMu.Unlock()
+		out := slices.Clone(stopped)
+		stopped = nil
+		return out
+	}
+
+	mockSt := scrcpy.DeviceStatus{
+		State: scrcpy.StateConnected,
+		Text:  "Phone A · 无线",
+		Devices: []scrcpy.ConnectedDevice{
+			{Serial: "SER001", State: "device", Model: "Phone A", IsWireless: true, Label: "Phone A · 无线"},
+		},
+		SelectedSerial: "SER001",
+	}
+	a.mu.Lock()
+	resolved := a.resolveDeviceStatusLocked(mockSt)
+	a.mu.Unlock()
+	a.device.Set(resolved)
+
+	if err := a.UpdateApp(1, "WeChat", "com.tencent.mm", "", true, "never", ""); err != nil {
+		t.Fatalf("UpdateApp WeChat never failed: %v", err)
+	}
+	a.setAppCatalog([]scrcpy.DeviceAppItem{
+		{Name: "Bilibili", Package: "tv.danmaku.bili", IsSystem: false},
+	}, "SER001", false)
+	a.backgroundApps.Set([]scrcpy.DeviceBackgroundApp{
+		{Package: "com.tencent.mm", ActiveProc: true, FromRecent: true},
+		{Package: "tv.danmaku.bili", ActiveProc: true, FromRecent: true},
+	})
+
+	tt := ui.NewTester(a.View, 760, 560)
+	t.Cleanup(tt.Close)
+
+	// Launch and close both WeChat (StopOnClose="never") and Settings (StopOnClose="") without force-stop.
+	if err := tt.Click("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Settings"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.runningSessions.Peek()) != 2 {
+		t.Fatalf("expected 2 running sessions, got %d", len(a.runningSessions.Peek()))
+	}
+	a.CloseAllSessions(false)
+	tt.Frame()
+
+	regularOnly := a.buildBackgroundAppDisplays(
+		a.backgroundApps.Peek(),
+		a.recentClosedBg.Peek(),
+		a.runningSessions.Peek(),
+		a.cards.Peek(),
+		a.appCatalog.Peek(),
+		false,
+		false,
+	)
+	for _, it := range regularOnly {
+		if strings.EqualFold(it.Package, "com.tencent.mm") {
+			t.Fatalf("did not expect keep-background WeChat in regular-only count, got %+v", regularOnly)
+		}
+	}
+	withKeepBg := a.buildBackgroundAppDisplays(
+		a.backgroundApps.Peek(),
+		a.recentClosedBg.Peek(),
+		a.runningSessions.Peek(),
+		a.cards.Peek(),
+		a.appCatalog.Peek(),
+		false,
+		true,
+	)
+	foundWeChatKeep := false
+	for _, it := range withKeepBg {
+		if strings.EqualFold(it.Package, "com.tencent.mm") && it.KeepBg {
+			foundWeChatKeep = true
+		}
+	}
+	if !foundWeChatKeep {
+		t.Fatalf("expected keep-background WeChat classified as KeepBg=true when includeKeepBg=true, got %+v", withKeepBg)
+	}
+
+	// Open Tasks tab: sees Settings + Bilibili, while WeChat is collapsed into 常驻 (1).
+	if err := tt.Click("任务与后台"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("手机后台运行 (2)") || !tt.HasText("Settings") || !tt.HasText("Bilibili") {
+		t.Fatalf("expected Settings and Bilibili in background section, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("显示或隐藏常驻后台"); !ok || !tt.HasText("常驻 (1)") {
+		t.Fatalf("expected 常驻 (1) toggle chip in Tasks tab, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("打开后台应用 WeChat"); ok || tt.HasText("停止后台 WeChat") {
+		t.Fatalf("expected keep-background WeChat collapsed by default in Tasks background list, texts=%q", tt.Texts())
+	}
+
+	// Bulk "清理后台" stops Settings and Bilibili, never WeChat, and reveals empty state + "显示 1 个常驻后台".
+	if err := tt.Click("清理后台"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	gotStopped := takeStopped()
+	if !slices.Contains(gotStopped, "SER001:com.android.settings") || !slices.Contains(gotStopped, "SER001:tv.danmaku.bili") {
+		t.Fatalf("expected Settings and Bilibili stopped by 清理后台, got %v", gotStopped)
+	}
+	if slices.Contains(gotStopped, "SER001:com.tencent.mm") {
+		t.Fatalf("did not expect 清理后台 to stop keep-background WeChat, got %v", gotStopped)
+	}
+	if !tt.HasText("暂无运行中的投屏窗口") || !tt.HasText("显示 1 个常驻后台") {
+		t.Fatalf("expected empty task state + 显示 1 个常驻后台 button, texts=%q", tt.Texts())
+	}
+
+	// Expand resident background apps via empty-state button: read-only row (clickable to open, no stop or bulk clear).
+	if err := tt.Click("显示 1 个常驻后台"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("常驻后台 (1)") || !tt.HasText("常驻") {
+		t.Fatalf("expected 常驻后台 (1) header and 常驻 pill when expanded, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("打开后台应用 WeChat"); !ok {
+		t.Fatalf("expected 打开后台应用 WeChat visible when 常驻后台 expanded, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("停止后台 WeChat"); ok {
+		t.Fatalf("did not expect 停止后台 WeChat button on read-only resident row, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("清理后台"); ok {
+		t.Fatalf("did not expect 清理后台 button when only 常驻后台 items are present, texts=%q", tt.Texts())
+	}
+
+	// Clicking resident row opens WeChat in a virtual display.
+	if err := tt.Click("打开后台应用 WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if len(a.runningSessions.Peek()) != 1 {
+		t.Fatalf("expected WeChat launched from resident list, sessions=%d texts=%q", len(a.runningSessions.Peek()), tt.Texts())
+	}
+
+	// Closing WeChat keeps it out of recentClosedBg and still visible read-only under 常驻后台 (1); collapsing via chip restores empty state.
+	a.CloseAllSessions(false)
+	tt.Frame()
+	if err := tt.Click("任务与后台"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("常驻后台 (1)") {
+		t.Fatalf("expected 常驻后台 (1) still shown when expanded after closing WeChat, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("停止后台 WeChat"); ok {
+		t.Fatalf("did not expect 停止后台 WeChat after reopening Tasks, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("显示或隐藏常驻后台"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("暂无运行中的投屏窗口") || !tt.HasText("显示 1 个常驻后台") {
+		t.Fatalf("expected Tasks collapsed back to empty state + 显示 1 个常驻后台, texts=%q", tt.Texts())
+	}
+
+	// Direct ForceStopAllBackgroundApps defense-in-depth skips WeChat while stopping Bilibili.
+	a.ForceStopAllBackgroundApps([]string{"com.tencent.mm", "tv.danmaku.bili"})
+	tt.Frame()
+	gotStopped = takeStopped()
+	if len(gotStopped) != 1 || gotStopped[0] != "SER001:tv.danmaku.bili" {
+		t.Fatalf("expected ForceStopAllBackgroundApps to skip com.tencent.mm and stop only tv.danmaku.bili, got %v", gotStopped)
+	}
+
+	// Close Tasks popover, then verify card context menu "停止手机后台" still explicitly stops WeChat.
+	tt.Key(ui.Cmd, ui.KeyT)
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("停止手机后台"); err != nil {
+		t.Fatalf("expected explicit 停止手机后台 menu item on WeChat card, got %v", err)
+	}
+	tt.Frame()
+	gotStopped = takeStopped()
+	if len(gotStopped) != 1 || gotStopped[0] != "SER001:com.tencent.mm" {
+		t.Fatalf("expected explicit card stop to invoke force-stop on com.tencent.mm, got %v", gotStopped)
+	}
+
+	// Re-seed cached ADB background snapshot with WeChat, expand resident view, and verify toggling Edit dialog between 跟随默认 and 保持后台 updates rows/actions reactively.
+	a.backgroundApps.Set([]scrcpy.DeviceBackgroundApp{
+		{Package: "com.tencent.mm", ActiveProc: true, FromRecent: true},
+	})
+	a.showKeepBgApps.Set(true)
+	tt.Frame()
+
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("编辑应用..."); err != nil {
+		t.Fatal(err)
+	}
+	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 180)
+	if err := tt.Click("跟随默认"); err != nil {
+		t.Fatalf("click 跟随默认 failed: %v", err)
+	}
+	if err := tt.Click("保存"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tt.Click("任务与后台"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("手机后台运行 (1)") {
+		t.Fatalf("expected WeChat to appear in background list after switching to 跟随默认, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("打开后台应用 WeChat"); !ok {
+		t.Fatalf("expected 打开后台应用 WeChat button when WeChat follows default, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("停止后台 WeChat"); !ok {
+		t.Fatalf("expected 停止后台 WeChat restored when WeChat follows default, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("清理后台"); !ok {
+		t.Fatalf("expected 清理后台 restored when WeChat follows default, texts=%q", tt.Texts())
+	}
+
+	tt.Key(ui.Cmd, ui.KeyT)
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("编辑应用..."); err != nil {
+		t.Fatal(err)
+	}
+	tt.Scroll(ui.Point{X: 380, Y: 320}, 0, 180)
+	if err := tt.Click("保持后台"); err != nil {
+		t.Fatalf("click 保持后台 failed: %v", err)
+	}
+	if err := tt.Click("保存"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tt.Click("任务与后台"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("常驻后台 (1)") || !tt.HasText("常驻") {
+		t.Fatalf("expected 常驻后台 (1) and 常驻 pill after restoring 保持后台 while expanded, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("停止后台 WeChat"); ok {
+		t.Fatalf("expected 停止后台 WeChat removed after restoring 保持后台, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("清理后台"); ok {
+		t.Fatalf("expected 清理后台 removed after restoring 保持后台, texts=%q", tt.Texts())
+	}
+
+	// Collapsing back hides the resident list and shows the empty state + toggle button.
+	if err := tt.Click("显示或隐藏常驻后台"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("暂无运行中的投屏窗口") || !tt.HasText("显示 1 个常驻后台") {
+		t.Fatalf("expected empty state + 显示 1 个常驻后台 after collapsing, texts=%q", tt.Texts())
+	}
+	if _, ok := tt.Find("打开后台应用 WeChat"); ok {
+		t.Fatalf("expected 打开后台应用 WeChat hidden when collapsed, texts=%q", tt.Texts())
+	}
+
+	assertNoViewBugs(t, tt)
+}

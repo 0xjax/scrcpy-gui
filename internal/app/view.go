@@ -10,6 +10,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/0xjax/scrcpy-gui/internal/config"
 	"github.com/0xjax/scrcpy-gui/internal/scrcpy"
 )
 
@@ -33,6 +34,11 @@ type notifCounts struct {
 	Ongoing int
 }
 
+type bgAppCounts struct {
+	Regular int
+	KeepBg  int
+}
+
 type bgAppDisplayItem struct {
 	Key        string
 	Package    string
@@ -41,6 +47,7 @@ type bgAppDisplayItem struct {
 	Bitmap     *ui.Bitmap
 	BadgeText  string
 	BadgeColor s.Color
+	KeepBg     bool
 }
 
 func bgAppDisplayEqual(x, y []bgAppDisplayItem) bool {
@@ -55,7 +62,8 @@ func bgAppDisplayEqual(x, y []bgAppDisplayItem) bool {
 			a.Subtitle != b.Subtitle ||
 			a.Bitmap != b.Bitmap ||
 			a.BadgeText != b.BadgeText ||
-			a.BadgeColor != b.BadgeColor {
+			a.BadgeColor != b.BadgeColor ||
+			a.KeepBg != b.KeepBg {
 			return false
 		}
 	}
@@ -69,6 +77,7 @@ func (a *App) buildBackgroundAppDisplays(
 	cards []AppCard,
 	catalog []scrcpy.DeviceAppItem,
 	loadIcons bool,
+	includeKeepBg bool,
 ) []bgAppDisplayItem {
 	runningSet := make(map[string]bool, len(running))
 	for _, rs := range running {
@@ -81,10 +90,14 @@ func (a *App) buildBackgroundAppDisplays(
 	}
 
 	cardByPkg := make(map[string]AppCard, len(cards))
+	keepBgSet := make(map[string]bool, len(cards))
 	for _, card := range cards {
 		if k := strings.ToLower(strings.TrimSpace(card.Entry.Package)); k != "" {
 			if _, exists := cardByPkg[k]; !exists {
 				cardByPkg[k] = card
+			}
+			if config.IsKeepBackground(card.Entry) {
+				keepBgSet[k] = true
 			}
 		}
 	}
@@ -110,7 +123,7 @@ func (a *App) buildBackgroundAppDisplays(
 	seen := make(map[string]bool, len(recentClosed)+len(raw))
 	var out []bgAppDisplayItem
 
-	appendPkg := func(pkg, subtitle string) {
+	appendPkg := func(pkg, subtitle string, keepBg bool) {
 		cleanPkg := strings.TrimSpace(pkg)
 		if !scrcpy.IsValidPackageName(cleanPkg) {
 			return
@@ -144,23 +157,47 @@ func (a *App) buildBackgroundAppDisplays(
 			badgeColor = card.BadgeColor
 		}
 
+		rowKey := pkgKey
+		if keepBg {
+			rowKey = "keep:" + pkgKey
+		}
+
 		out = append(out, bgAppDisplayItem{
-			Key:        pkgKey,
+			Key:        rowKey,
 			Package:    cleanPkg,
 			AppName:    appName,
 			Subtitle:   subtitle,
 			Bitmap:     bmp,
 			BadgeText:  badgeText,
 			BadgeColor: badgeColor,
+			KeepBg:     keepBg,
 		})
 	}
 
+	var keepBgRecent []string
+	var keepBgRaw []scrcpy.DeviceBackgroundApp
 	for _, pkg := range recentClosed {
-		appendPkg(pkg, "已关窗 · 后台保活")
+		pkgKey := strings.ToLower(strings.TrimSpace(pkg))
+		if pkgKey == "" {
+			continue
+		}
+		if keepBgSet[pkgKey] {
+			if includeKeepBg {
+				keepBgRecent = append(keepBgRecent, pkg)
+			}
+			continue
+		}
+		appendPkg(pkg, "已关窗 · 后台保活", false)
 	}
 	for _, it := range raw {
 		pkgKey := strings.ToLower(strings.TrimSpace(it.Package))
 		if pkgKey == "" || runningSet[pkgKey] || seen[pkgKey] {
+			continue
+		}
+		if keepBgSet[pkgKey] {
+			if includeKeepBg {
+				keepBgRaw = append(keepBgRaw, it)
+			}
 			continue
 		}
 		if !it.FromRecent && len(catalogNameByPkg) > 0 {
@@ -174,7 +211,19 @@ func (a *App) buildBackgroundAppDisplays(
 		if recentSet[pkgKey] {
 			sub = "已关窗 · 后台保活"
 		}
-		appendPkg(it.Package, sub)
+		appendPkg(it.Package, sub, false)
+	}
+	if includeKeepBg {
+		for _, pkg := range keepBgRecent {
+			appendPkg(pkg, "已关窗 · 后台保活", true)
+		}
+		for _, it := range keepBgRaw {
+			sub := it.Package
+			if recentSet[strings.ToLower(strings.TrimSpace(it.Package))] {
+				sub = "已关窗 · 后台保活"
+			}
+			appendPkg(it.Package, sub, true)
+		}
 	}
 	return out
 }
@@ -578,6 +627,7 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 					a.cards.Get(),
 					a.appCatalog.Get(),
 					false,
+					false,
 				))
 			})
 
@@ -942,7 +992,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 		return cnt
 	})
 
-	bgAppsMemo := ui.NewMemoFunc(func() []bgAppDisplayItem {
+	bgAllMemo := ui.NewMemoFunc(func() []bgAppDisplayItem {
 		return a.buildBackgroundAppDisplays(
 			a.backgroundApps.Get(),
 			a.recentClosedBg.Get(),
@@ -950,7 +1000,35 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 			a.cards.Get(),
 			a.appCatalog.Get(),
 			true,
+			true,
 		)
+	}, bgAppDisplayEqual)
+
+	bgCountsMemo := ui.NewMemo(func() bgAppCounts {
+		var cnt bgAppCounts
+		for _, it := range bgAllMemo.Get() {
+			if it.KeepBg {
+				cnt.KeepBg++
+			} else {
+				cnt.Regular++
+			}
+		}
+		return cnt
+	})
+
+	bgAppsMemo := ui.NewMemoFunc(func() []bgAppDisplayItem {
+		showKeep := a.showKeepBgApps.Get()
+		all := bgAllMemo.Get()
+		if showKeep {
+			return all
+		}
+		var out []bgAppDisplayItem
+		for _, it := range all {
+			if !it.KeepBg {
+				out = append(out, it)
+			}
+		}
+		return out
 	}, bgAppDisplayEqual)
 
 	// Header zone: title, live battery pill, refresh & navigation control
@@ -1907,7 +1985,19 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
 							ui.Text(func() string {
 								rc := len(a.runningSessions.Get())
-								bc := len(bgAppsMemo.Get())
+								cnt := bgCountsMemo.Get()
+								showKeep := a.showKeepBgApps.Get()
+								if showKeep && cnt.KeepBg > 0 {
+									switch {
+									case rc > 0:
+										return fmt.Sprintf("运行中 %d 个 · 后台 %d（常驻 %d）", rc, cnt.Regular+cnt.KeepBg, cnt.KeepBg)
+									case cnt.Regular > 0:
+										return fmt.Sprintf("手机后台 %d 个（常驻 %d）", cnt.Regular+cnt.KeepBg, cnt.KeepBg)
+									default:
+										return fmt.Sprintf("常驻后台 %d 个", cnt.KeepBg)
+									}
+								}
+								bc := cnt.Regular
 								switch {
 								case rc == 0 && bc == 0:
 									return "当前无运行中窗口"
@@ -1919,6 +2009,24 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 									return fmt.Sprintf("手机后台运行 %d 个应用", bc)
 								}
 							}).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true), tabularNumStyle)
+
+							ui.Show(func() bool { return bgCountsMemo.Get().KeepBg > 0 }, func() {
+								ui.ButtonBase().
+									Label("显示或隐藏常驻后台").
+									Tooltip("查看设为「保持后台」的常驻应用（只读，不参与清理）").
+									Style(s.Dynamic(func() s.Attr {
+										if a.showKeepBgApps.Get() {
+											return presetChipActiveStyle
+										}
+										return presetChipStyle
+									})).
+									OnClick(func() { a.showKeepBgApps.Set(!a.showKeepBgApps.Peek()) }).
+									Children(func() {
+										ui.Text(func() string {
+											return fmt.Sprintf("常驻 (%d)", bgCountsMemo.Get().KeepBg)
+										}).Style(tabularNumStyle)
+									})
+							})
 
 							ui.ButtonBase().
 								Label("并排窗口").
@@ -1951,6 +2059,15 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 								})
 								ui.Text("暂无运行中的投屏窗口").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
 								ui.Text("打开应用后可在此切换窗口或管理后台").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+								ui.Show(func() bool {
+									return bgCountsMemo.Get().KeepBg > 0 && !a.showKeepBgApps.Get()
+								}, func() {
+									ui.Button(func() string {
+										return fmt.Sprintf("显示 %d 个常驻后台", bgCountsMemo.Get().KeepBg)
+									}).Style(secondarySmallBtnStyle).OnClick(func() {
+										a.showKeepBgApps.Set(true)
+									})
+								})
 							})
 						})
 
@@ -2062,25 +2179,35 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Margin(4, 0, 0, 0)).Children(func() {
 									ui.Text(func() string {
-										return fmt.Sprintf("手机后台运行 (%d)", len(bgAppsMemo.Get()))
+										cnt := bgCountsMemo.Get()
+										if a.showKeepBgApps.Get() && cnt.KeepBg > 0 {
+											if cnt.Regular == 0 {
+												return fmt.Sprintf("常驻后台 (%d)", cnt.KeepBg)
+											}
+											return fmt.Sprintf("手机后台运行 (%d · 常驻 %d)", cnt.Regular+cnt.KeepBg, cnt.KeepBg)
+										}
+										return fmt.Sprintf("手机后台运行 (%d)", cnt.Regular)
 									}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true), tabularNumStyle)
 
-									ui.ButtonBase().
-										Label("清理后台").
-										Tooltip("停止列表中的手机后台应用").
-										Disabled(func() bool { return len(bgAppsMemo.Get()) == 0 }).
-										Style(presetChipStyle).
-										OnClick(func() {
-											items := bgAppsMemo.Peek()
-											pkgs := make([]string, len(items))
-											for i, it := range items {
-												pkgs[i] = it.Package
-											}
-											a.ForceStopAllBackgroundApps(pkgs)
-										}).
-										Children(func() {
-											ui.Text("清理后台")
-										})
+									ui.Show(func() bool { return bgCountsMemo.Get().Regular > 0 }, func() {
+										ui.ButtonBase().
+											Label("清理后台").
+											Tooltip("停止列表中的手机后台应用").
+											Style(presetChipStyle).
+											OnClick(func() {
+												items := bgAppsMemo.Peek()
+												pkgs := make([]string, 0, len(items))
+												for _, it := range items {
+													if !it.KeepBg {
+														pkgs = append(pkgs, it.Package)
+													}
+												}
+												a.ForceStopAllBackgroundApps(pkgs)
+											}).
+											Children(func() {
+												ui.Text("清理后台")
+											})
+									})
 								})
 
 								ui.Show(func() bool { return a.loadingBgApps.Get() && len(bgAppsMemo.Get()) == 0 }, func() {
@@ -2093,6 +2220,7 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 								ui.For(bgAppsMemo, func(it bgAppDisplayItem) string { return it.Key }, func(it bgAppDisplayItem) {
 									pkg := it.Package
 									appName := it.AppName
+									keepBg := it.KeepBg
 									ui.Row().Style(taskRowStyle).Children(func() {
 										ui.ButtonBase().
 											Label("打开后台应用 " + appName).
@@ -2105,21 +2233,28 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 											Children(func() {
 												renderAppIconWell(it.Bitmap, it.BadgeText, it.BadgeColor, 28, 7, 11)
 												ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-													ui.Text(appName).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+													ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5)).Children(func() {
+														ui.Text(appName).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+														if keepBg {
+															ui.Text("常驻").Style(pillBaseStyle, s.Background(sysBg), s.TextColor(sysTxt), s.NoShrink(true))
+														}
+													})
 													if it.Subtitle != "" {
 														ui.Text(it.Subtitle).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 													}
 												})
 											})
 
-										ui.ButtonBase().
-											Label("停止后台 " + appName).
-											Tooltip("停止手机后台").
-											Style(taskDangerIconBtnStyle).
-											OnClick(func() { a.ForceStopPackageAsync("", pkg, appName) }).
-											Children(func() {
-												ui.Icon(icoPower).Style(s.Width(13), s.Height(13))
-											})
+										if !keepBg {
+											ui.ButtonBase().
+												Label("停止后台 " + appName).
+												Tooltip("停止手机后台").
+												Style(taskDangerIconBtnStyle).
+												OnClick(func() { a.ForceStopPackageAsync("", pkg, appName) }).
+												Children(func() {
+													ui.Icon(icoPower).Style(s.Width(13), s.Height(13))
+												})
+										}
 									})
 								})
 							})

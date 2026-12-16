@@ -69,6 +69,12 @@ func TestDefaultDisplayAndNormalize(t *testing.T) {
 	if ResolveStopOnClose(DefaultsConfig{StopAppOnClose: true}, AppEntry{StopOnClose: "never"}) {
 		t.Fatal("expected StopOnClose=never to override global true")
 	}
+	if !IsKeepBackground(AppEntry{StopOnClose: "never"}) || !IsKeepBackground(AppEntry{StopOnClose: " NEVER "}) {
+		t.Fatal("expected IsKeepBackground to return true for never")
+	}
+	if IsKeepBackground(AppEntry{StopOnClose: ""}) || IsKeepBackground(AppEntry{StopOnClose: "always"}) {
+		t.Fatal("expected IsKeepBackground to return false for empty and always")
+	}
 
 	invalid := &AppConfig{Defaults: DefaultsConfig{TitleBarTheme: "neon"}}
 	Normalize(invalid)

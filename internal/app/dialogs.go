@@ -1054,7 +1054,7 @@ func (a *App) renderEditDialog() {
 						ui.Text("关闭窗口时").Style(s.Width(80), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
 						renderSegmentedLabels(stopIdx, "关闭窗口时后台策略", "跟随默认", "停止后台", "保持后台").Style(s.Grow(1), s.MinWidth(0))
 					})
-					ui.Text("视频/阅读类建议停止后台，聊天类建议保持后台").Style(mutedLabelStyle, s.FontSize(11))
+					ui.Text("视频/阅读建议停止后台；「保持后台」将归入常驻后台且不参与清理").Style(mutedLabelStyle, s.FontSize(11))
 					ui.Divider()
 					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 						ui.Text("附加 scrcpy 参数").Style(mutedLabelStyle, s.FontSize(11.5), s.FontWeight(s.Medium))

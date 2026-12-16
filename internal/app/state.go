@@ -239,6 +239,7 @@ type App struct {
 	backgroundApps     *ui.Signal[[]scrcpy.DeviceBackgroundApp]
 	recentClosedBg     *ui.Signal[[]string]
 	loadingBgApps      *ui.Signal[bool]
+	showKeepBgApps     *ui.Signal[bool]
 	device             *ui.Signal[scrcpy.DeviceStatus]
 	mdnsServices       *ui.Signal[[]scrcpy.MDNSService]
 	activeVersion      *ui.Signal[string]
@@ -391,6 +392,7 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 		backgroundApps:       ui.NewSignalFunc([]scrcpy.DeviceBackgroundApp(nil), slices.Equal),
 		recentClosedBg:       ui.NewSignalFunc([]string(nil), slices.Equal),
 		loadingBgApps:        ui.NewSignal(false),
+		showKeepBgApps:       ui.NewSignal(false),
 		device:               ui.NewSignalFunc(initDevice, deviceStatusEqual),
 		mdnsServices:         ui.NewSignalFunc([]scrcpy.MDNSService(nil), slices.Equal),
 		activeVersion:        ui.NewSignal(runtime.ActiveVersion(p)),
@@ -3749,10 +3751,12 @@ func (a *App) ForceStopPackageAsync(serial, pkg, label string) {
 	}()
 }
 
-// ForceStopAllBackgroundApps stops every listed Android package's background process via `am force-stop`.
+// ForceStopAllBackgroundApps stops every listed Android package's background process via `am force-stop`,
+// skipping apps explicitly configured with stopOnClose = "never" ("保持后台").
 func (a *App) ForceStopAllBackgroundApps(pkgs []string) {
 	var cleanPkgs []string
 	seen := make(map[string]struct{}, len(pkgs))
+	a.mu.Lock()
 	for _, raw := range pkgs {
 		p := strings.TrimSpace(raw)
 		if !scrcpy.IsValidPackageName(p) {
@@ -3763,8 +3767,16 @@ func (a *App) ForceStopAllBackgroundApps(pkgs []string) {
 			continue
 		}
 		seen[k] = struct{}{}
+		if a.isKeepBackgroundPackageLocked(p) {
+			continue
+		}
 		cleanPkgs = append(cleanPkgs, p)
 	}
+	serial := a.selectedSerial
+	disable := a.disableDeviceActions
+	hook := a.forceStopHook
+	a.mu.Unlock()
+
 	if len(cleanPkgs) == 0 {
 		return
 	}
@@ -3772,12 +3784,6 @@ func (a *App) ForceStopAllBackgroundApps(pkgs []string) {
 	for _, p := range cleanPkgs {
 		a.removeBackgroundAppLocal(p)
 	}
-
-	a.mu.Lock()
-	serial := a.selectedSerial
-	disable := a.disableDeviceActions
-	hook := a.forceStopHook
-	a.mu.Unlock()
 
 	if hook != nil {
 		for _, p := range cleanPkgs {
@@ -3805,6 +3811,19 @@ func (a *App) ForceStopAllBackgroundApps(pkgs []string) {
 		}
 		a.RefreshBackgroundAppsAsync()
 	}()
+}
+
+func (a *App) isKeepBackgroundPackageLocked(pkg string) bool {
+	clean := strings.TrimSpace(pkg)
+	if clean == "" || a.cfg == nil {
+		return false
+	}
+	for _, entry := range a.cfg.Apps {
+		if strings.EqualFold(strings.TrimSpace(entry.Package), clean) && config.IsKeepBackground(entry) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) recordClosedBackgroundApp(pkg string) {

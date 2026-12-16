@@ -92,3 +92,8 @@ func ResolveStopOnClose(d DefaultsConfig, app AppEntry) bool {
 		return d.StopAppOnClose
 	}
 }
+
+// IsKeepBackground reports whether app explicitly opts into staying alive in background ("never").
+func IsKeepBackground(app AppEntry) bool {
+	return strings.EqualFold(strings.TrimSpace(app.StopOnClose), "never")
+}
