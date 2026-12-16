@@ -118,6 +118,7 @@ func (p *Paths) CacheDir() string          { return filepath.Join(p.dataDir, "ca
 func (p *Paths) CacheIconsDir() string       { return filepath.Join(p.CacheDir(), "icons") }
 func (p *Paths) CacheWindowIconsDir() string { return filepath.Join(p.CacheDir(), "window-icons") }
 func (p *Paths) AppCatalogCachePath() string { return filepath.Join(p.CacheDir(), "catalog.json") }
+func (p *Paths) OrientationCachePath() string { return filepath.Join(p.CacheDir(), "orientation.json") }
 func (p *Paths) ConfigPath() string        { return filepath.Join(p.dataDir, "apps.json") }
 func (p *Paths) RuntimeDir() string        { return filepath.Join(p.rootDir, "runtime") }
 func (p *Paths) ActiveRuntimeFile() string { return filepath.Join(p.RuntimeDir(), "active.txt") }

@@ -1,6 +1,9 @@
 package scrcpy
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseDeviceQuickStateOutput(t *testing.T) {
 	raw := `
@@ -8,9 +11,6 @@ BT=1
 LP=0
 DND=1
 ROT=1
-BM=0
-BF=0.6492
-BI=165
 ---BAT---
 Current Battery Service state:
   AC powered: true
@@ -34,11 +34,8 @@ Current Battery Service state:
    Devices: remote_submix(8000)
 `
 	got := ParseDeviceQuickStateOutput(raw)
-	if !got.BluetoothEnabled || got.PowerSaverEnabled || !got.DNDEnabled || !got.AutoRotateEnabled || got.AutoBrightness {
+	if !got.BluetoothEnabled || got.PowerSaverEnabled || !got.DNDEnabled || !got.AutoRotateEnabled {
 		t.Fatalf("unexpected boolean quick state: %+v", got)
-	}
-	if !got.HasFloatBright || got.BrightnessPct != 65 {
-		t.Fatalf("expected float brightness 65%%, got %+v", got)
 	}
 	if !got.BatteryKnown || got.BatteryLevel != 63 || !got.BatteryCharging {
 		t.Fatalf("expected 63%% charging battery, got %+v", got)
@@ -52,9 +49,6 @@ BT=0
 LP=1
 DND=0
 ROT=0
-BM=1
-BF=null
-BI=128
 ---BAT---
   status: 3
   level: 20
@@ -67,8 +61,8 @@ BI=128
    Muted Internally: false
 `
 	legacy := ParseDeviceQuickStateOutput(legacyRaw)
-	if legacy.HasFloatBright || !legacy.AutoBrightness || !legacy.PowerSaverEnabled || legacy.BrightnessPct != 50 {
-		t.Fatalf("expected legacy 50%% auto brightness & power saver, got %+v", legacy)
+	if !legacy.PowerSaverEnabled {
+		t.Fatalf("expected power saver enabled, got %+v", legacy)
 	}
 	if !legacy.BatteryKnown || legacy.BatteryLevel != 20 || legacy.BatteryCharging {
 		t.Fatalf("expected 20%% discharging battery, got %+v", legacy)
@@ -78,7 +72,6 @@ BI=128
 	}
 
 	oemRaw := `
-BI=2048
 ---BAT---
   level: invalid
 ---AUD---
@@ -90,8 +83,8 @@ BI=2048
    streamVolume:45
 `
 	oem := ParseDeviceQuickStateOutput(oemRaw)
-	if oem.BrightnessPct != 50 || oem.BatteryKnown || oem.BatteryLevel != -1 {
-		t.Fatalf("expected 4095-scale 50%% brightness and unknown battery, got %+v", oem)
+	if oem.BatteryKnown || oem.BatteryLevel != -1 {
+		t.Fatalf("expected unknown battery, got %+v", oem)
 	}
 	if !oem.VolumeKnown || oem.VolumePct != 30 || oem.VolumeIndex != 45 || oem.VolumeMin != 0 || oem.VolumeMax != 150 || oem.VolumeMuted {
 		t.Fatalf("expected dumpsys audio fallback 30%% (45/150) unmuted volume, got %+v", oem)
@@ -175,79 +168,19 @@ func TestParseBackgroundAppsOutput(t *testing.T) {
 	}
 }
 
-func TestVolumeIndexForPct(t *testing.T) {
-	if got := VolumeIndexForPct(80, 0, 150); got != 120 {
-		t.Fatalf("expected 80%% of 0..150 = 120, got %d", got)
+func TestVolumeStepUnit(t *testing.T) {
+	cases := []struct {
+		minV, maxV, want int
+	}{
+		{0, 15, 1},
+		{0, 150, 10},
+		{0, 25, 1},
+		{0, 30, 1},
 	}
-	if got := VolumeIndexForPct(40, 0, 15); got != 6 {
-		t.Fatalf("expected 40%% of 0..15 = 6, got %d", got)
-	}
-	if got := VolumeIndexForPct(-10, 0, 150); got != 0 {
-		t.Fatalf("expected clamped 0, got %d", got)
-	}
-	if got := VolumeIndexForPct(120, 0, 150); got != 150 {
-		t.Fatalf("expected clamped 150, got %d", got)
-	}
-	if got := VolumeIndexForPct(100, 0, 0); got != 15 {
-		t.Fatalf("expected invalid max fallback 15, got %d", got)
-	}
-}
-
-func TestVolumeNativeStepsAndLevelConversion(t *testing.T) {
-	// 1. Standard 0..15 device: 15 native steps, unit=1, tol=0
-	if u, n := VolumeStepUnit(0, 15), VolumeNativeSteps(0, 15); u != 1 || n != 15 {
-		t.Fatalf("0..15 unit=%d steps=%d, want 1, 15", u, n)
-	}
-	if tol := (VolumeStepUnit(0, 15) - 1) / 2; tol != 0 {
-		t.Fatalf("0..15 tolerance = %d, want 0", tol)
-	}
-	if lvl := VolumeLevelForIndex(7, 0, 15); lvl != 7 {
-		t.Fatalf("VolumeLevelForIndex(7, 0, 15) = %d, want 7", lvl)
-	}
-	if idx := VolumeIndexForLevel(8, 0, 15); idx != 8 {
-		t.Fatalf("VolumeIndexForLevel(8, 0, 15) = %d, want 8", idx)
-	}
-
-	// 2. OriginOS 0..150 device: 15 native steps, unit=10, tol=4, exact 7->70, 8->80
-	if u, n := VolumeStepUnit(0, 150), VolumeNativeSteps(0, 150); u != 10 || n != 15 {
-		t.Fatalf("0..150 unit=%d steps=%d, want 10, 15", u, n)
-	}
-	if tol := (VolumeStepUnit(0, 150) - 1) / 2; tol != 4 {
-		t.Fatalf("0..150 tolerance = %d, want 4", tol)
-	}
-	if lvl := VolumeLevelForIndex(70, 0, 150); lvl != 7 {
-		t.Fatalf("VolumeLevelForIndex(70, 0, 150) = %d, want 7", lvl)
-	}
-	if idx := VolumeIndexForLevel(7, 0, 150); idx != 70 {
-		t.Fatalf("VolumeIndexForLevel(7, 0, 150) = %d, want 70", idx)
-	}
-	if idx := VolumeIndexForLevel(8, 0, 150); idx != 80 {
-		t.Fatalf("VolumeIndexForLevel(8, 0, 150) = %d, want 80", idx)
-	}
-	if pct := VolumePctForLevel(7, 0, 150); pct != 47 {
-		t.Fatalf("VolumePctForLevel(7, 0, 150) = %d, want 47", pct)
-	}
-
-	// 3. 25-step and 30-step devices (e.g. Pixel / Samsung fine volume)
-	if u, n := VolumeStepUnit(0, 25), VolumeNativeSteps(0, 25); u != 1 || n != 25 {
-		t.Fatalf("0..25 unit=%d steps=%d, want 1, 25", u, n)
-	}
-	if idx := VolumeIndexForLevel(13, 0, 25); idx != 13 {
-		t.Fatalf("VolumeIndexForLevel(13, 0, 25) = %d, want 13", idx)
-	}
-	if u, n := VolumeStepUnit(0, 30), VolumeNativeSteps(0, 30); u != 1 || n != 30 {
-		t.Fatalf("0..30 unit=%d steps=%d, want 1, 30", u, n)
-	}
-
-	// 4. Invalid range fallback -> 15 steps
-	if n := VolumeNativeSteps(0, 0); n != 15 {
-		t.Fatalf("0..0 fallback steps = %d, want 15", n)
-	}
-	if idx := VolumeIndexForLevel(10, 0, 0); idx != 10 {
-		t.Fatalf("0..0 fallback VolumeIndexForLevel(10) = %d, want 10", idx)
-	}
-	if lvl := VolumeLevelForIndex(12, 0, 0); lvl != 12 {
-		t.Fatalf("0..0 fallback VolumeLevelForIndex(12) = %d, want 12", lvl)
+	for _, tc := range cases {
+		if got := VolumeStepUnit(tc.minV, tc.maxV); got != tc.want {
+			t.Fatalf("VolumeStepUnit(%d, %d) = %d, want %d", tc.minV, tc.maxV, got, tc.want)
+		}
 	}
 }
 
@@ -353,6 +286,114 @@ func TestIsDevicePowerLockEventLine(t *testing.T) {
 	}
 }
 
+func TestParseActivityLaunchBlockedPackage(t *testing.T) {
+	positives := []struct {
+		name string
+		line string
+		want string
+	}{
+		{
+			name: "vivo hongguo ShortSeriesActivity result code=102",
+			line: "12-16 16:22:45.903  2437  4142 I ActivityTaskManager: START u0 {xflg=0x4 cmp=com.phoenix.read/com.dragon.read.component.shortvideo.impl.ShortSeriesActivity (has extras)} with LAUNCH_MULTIPLE from uid 10809 from pid 6479 from realCallingPid 6479 (sr=235282592) (BAL_ALLOW_VISIBLE_WINDOW) result code=102",
+			want: "com.phoenix.read",
+		},
+		{
+			name: "vivo hongguo KmpRootSettingsActivity result code=102",
+			line: "12-16 16:12:33.609  2437  3962 I ActivityTaskManager: START u0 {xflg=0x4 cmp=com.phoenix.read/com.dragon.read.component.biz.impl.mine.settings.KmpRootSettingsActivity (has extras)} with LAUNCH_MULTIPLE from uid 10809 from pid 6479 from realCallingPid 6479 (sr=235282592) (BAL_ALLOW_VISIBLE_WINDOW) result code=102",
+			want: "com.phoenix.read",
+		},
+		{
+			name: "implicit intent pkg with result code=102",
+			line: "12-16 16:30:01.000  2437  3122 I ActivityTaskManager: START u0 {act=android.intent.action.VIEW pkg=com.tencent.mm (has extras)} with LAUNCH_MULTIPLE from uid 10281 from pid 3925 (BAL_ALLOW_VISIBLE_WINDOW) result code=102",
+			want: "com.tencent.mm",
+		},
+		{
+			name: "AOSP Background activity launch blocked callingPackage",
+			line: "12-16 16:31:02.123  2437  3122 W ActivityTaskManager: Background activity launch blocked [callingPackage: com.example.app; callingUid: 10234; realCallingPackage: com.example.app]",
+			want: "com.example.app",
+		},
+	}
+	for _, tc := range positives {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg, ok := ParseActivityLaunchBlockedPackage(tc.line)
+			if !ok || pkg != tc.want {
+				t.Fatalf("ParseActivityLaunchBlockedPackage() = (%q, %v), want (%q, true)", pkg, ok, tc.want)
+			}
+		})
+	}
+
+	negatives := []struct {
+		name string
+		line string
+	}{
+		{
+			name: "result code=0 success",
+			line: "12-16 17:11:54.113  2437  3121 I ActivityTaskManager: START u0 {xflg=0x4 cmp=com.phoenix.read/com.dragon.read.component.shortvideo.impl.ShortSeriesActivity (has extras)} with LAUNCH_MULTIPLE from uid 10809 from pid 6479 (BAL_ALLOW_VISIBLE_WINDOW) result code=0",
+		},
+		{
+			name: "result code=1024 prefix mismatch",
+			line: "12-16 17:11:54.113  2437  3121 I ActivityTaskManager: START u0 {xflg=0x4 cmp=com.phoenix.read/com.dragon.read.MainActivity} with LAUNCH_MULTIPLE from uid 10809 result code=1024",
+		},
+		{
+			name: "shell uid 2000 ignored",
+			line: "12-16 17:11:54.113  2437  3121 I ActivityTaskManager: START u0 {cmp=com.phoenix.read/.MainActivity} with LAUNCH_MULTIPLE from uid 2000 from pid 1000 result code=102",
+		},
+		{
+			name: "non-ActivityTaskManager tag",
+			line: "12-16 17:11:54.113  2437  3121 I OtherTag: START u0 {cmp=com.phoenix.read/.MainActivity} from uid 10809 result code=102",
+		},
+		{
+			name: "unrelated ActivityTaskManager warning",
+			line: "12-16 17:36:25.080  2437  4147 W ActivityTaskManager: Unable to send config for IME proc com.android.notes: no app thread",
+		},
+	}
+	for _, tc := range negatives {
+		t.Run(tc.name, func(t *testing.T) {
+			if pkg, ok := ParseActivityLaunchBlockedPackage(tc.line); ok {
+				t.Fatalf("expected negative match for %q, got (%q, true)", tc.line, pkg)
+			}
+		})
+	}
+}
+
+func TestBuildDeviceEventWatchArgs(t *testing.T) {
+	allArgs := buildDeviceEventWatchArgs(true, true, true)
+	joined := strings.Join(allArgs, " ")
+	for _, wantTok := range []string{
+		"-b events",
+		"-b system",
+		"-T 1",
+		"notification_enqueue:I",
+		"wm_set_keyguard_shown:I",
+		"ActivityTaskManager:I",
+	} {
+		if !strings.Contains(joined, wantTok) {
+			t.Fatalf("expected %q in %v", wantTok, allArgs)
+		}
+	}
+	if allArgs[len(allArgs)-1] != "*:S" {
+		t.Fatalf("expected trailing *:S, got %v", allArgs)
+	}
+
+	powerOnly := buildDeviceEventWatchArgs(false, true, false)
+	powerJoined := strings.Join(powerOnly, " ")
+	if strings.Contains(powerJoined, "-b system") || strings.Contains(powerJoined, "ActivityTaskManager:I") || strings.Contains(powerJoined, "notification_enqueue") {
+		t.Fatalf("did not expect system/notif filters in power-only args: %v", powerOnly)
+	}
+	if !strings.Contains(powerJoined, "-b events") || !strings.Contains(powerJoined, "wm_set_keyguard_shown:I") {
+		t.Fatalf("expected events/power filter in power-only args: %v", powerOnly)
+	}
+
+	blockedOnly := buildDeviceEventWatchArgs(false, false, true)
+	blockedJoined := strings.Join(blockedOnly, " ")
+	if strings.Contains(blockedJoined, "-b events") {
+		t.Fatalf("did not expect -b events in blocked-only args: %v", blockedOnly)
+	}
+	if !strings.Contains(blockedJoined, "-b system -T 1 ActivityTaskManager:I *:S") {
+		t.Fatalf("unexpected blocked-only args: %v", blockedOnly)
+	}
+}
+
 func TestIsValidPNG(t *testing.T) {
 	valid := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13}
 	if !IsValidPNG(valid) {
@@ -368,12 +409,6 @@ func TestParseMediaSessionVolumeOutput(t *testing.T) {
 	cur, minV, maxV, ok := ParseMediaSessionVolumeOutput(raw)
 	if !ok || cur != 120 || minV != 0 || maxV != 150 {
 		t.Fatalf("unexpected parse result: ok=%v cur=%d range=[%d..%d]", ok, cur, minV, maxV)
-	}
-	if pct := VolumePctForIndex(120, 0, 150); pct != 80 {
-		t.Fatalf("expected 120/150 -> 80%%, got %d", pct)
-	}
-	if pct := VolumePctForIndex(0, 0, 0); pct != 0 {
-		t.Fatalf("expected invalid range 0%%, got %d", pct)
 	}
 }
 

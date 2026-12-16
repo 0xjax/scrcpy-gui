@@ -22,10 +22,17 @@ const (
 	floatingControlFlyoutH  = 560
 	floatingAppsFlyoutW     = 344
 	floatingAppsFlyoutH     = 420
+	floatingPermHintFlyoutW = 408
+	floatingPermHintFlyoutH = 74
+	permHintFlyoutAutoClose = 16 * time.Second
 	floatingBarModeTitlebar = "titlebar"
 	floatingBarModeFloating = "floating"
 	floatingBarModeOff      = "off"
 )
+
+func isBarAnchoredFlyoutKind(kind string) bool {
+	return kind == "control" || kind == "apps" || kind == "perm-hint"
+}
 
 func estimateFloatingLabelWidth(label string) int {
 	w := 0.0
@@ -436,7 +443,7 @@ func (a *App) syncFloatingBarOnMain() {
 	}
 
 	var flyoutHWND uintptr
-	if fly != nil && fly.IsVisible() && (flyKind == "control" || flyKind == "apps") {
+	if fly != nil && fly.IsVisible() && isBarAnchoredFlyoutKind(flyKind) {
 		flyoutHWND = fly.NativeHandle()
 	}
 
@@ -723,9 +730,101 @@ func (a *App) closeBarAnchoredFlyout() {
 	a.mu.Lock()
 	kind := a.floatingFlyoutKindCur
 	a.mu.Unlock()
-	if kind == "control" || kind == "apps" {
+	if isBarAnchoredFlyoutKind(kind) {
 		a.CloseFloatingFlyout()
 	}
+}
+
+func (a *App) showPermHintFlyoutOnMain(parent *mygo.Window) {
+	if parent == nil || !parent.IsVisible() || !mygo.App.IsReady() {
+		return
+	}
+	a.CloseFloatingFlyout()
+	b := parent.Bounds()
+	anchor := mygo.Rectangle{X: 0, Y: 0, Width: max(1, b.Width), Height: max(1, b.Height)}
+	fly := mygo.NewFlyout(mygo.FlyoutOptions{
+		Parent:    parent,
+		Anchor:    anchor,
+		Placement: mygo.PlacementBottom,
+		Gap:       6,
+		Width:     floatingPermHintFlyoutW,
+		Height:    floatingPermHintFlyoutH,
+		Focusable: false,
+		Shadow:    true,
+		Content:   ui.View(a.FloatingPermHintFlyoutView),
+	})
+	a.bindFloatingFlyoutLifecycle(fly, "perm-hint")
+	a.mu.Lock()
+	seq := a.flyoutSeq
+	a.mu.Unlock()
+	a.SyncFloatingBarVisibility()
+	time.AfterFunc(permHintFlyoutAutoClose, func() {
+		a.mu.Lock()
+		stillOurs := a.flyoutSeq == seq && a.floatingFlyoutKindCur == "perm-hint"
+		a.mu.Unlock()
+		if stillOurs {
+			a.CloseFloatingFlyout()
+		}
+	})
+}
+
+// FloatingPermHintFlyoutView renders a compact warning card beneath the floating/docked bar
+// when a running virtual-display app hits a background-popup activity launch block.
+func (a *App) FloatingPermHintFlyoutView() {
+	c := ui.Current()
+	c.SetThemes(appLightTheme, appDarkTheme)
+	c.Root().Style(s.Background(dialogCanvasBg))
+
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(dialogCanvasBg),
+		s.BorderWidth(1),
+		s.BorderColor(bannerWarnBorder),
+		s.Padding(12, 14),
+		s.Gap(10),
+		s.Align(s.Center),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(34),
+			s.Height(34),
+			s.Radius(10),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Background(bannerWarnBg),
+			s.BorderWidth(1),
+			s.BorderColor(bannerWarnBorder),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Icon(icoShield).Style(s.Width(16), s.Height(16), s.TextColor(bannerWarnText))
+		})
+
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Text(func() string {
+				label := "当前应用"
+				if h := a.permHint.Get(); h != nil && strings.TrimSpace(h.Label) != "" {
+					label = h.Label
+				}
+				return "「" + label + "」页内跳转被系统拦截"
+			}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true))
+			ui.Text("开启「后台弹出界面」权限后即可恢复").
+				Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+		})
+
+		ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+			ui.PrimaryButton("去开权限").
+				Style(primarySmallBtnStyle).
+				OnClick(func() { a.AcceptActivityBlockedHint() })
+			ui.ButtonBase().
+				Label("关闭权限提示").
+				Tooltip("关闭提示").
+				Style(taskIconBtnStyle).
+				OnClick(func() { a.DismissActivityBlockedHint() }).
+				Children(func() {
+					ui.Icon(icoX).Style(s.Width(13), s.Height(13))
+				})
+		})
+	})
 }
 
 // ToggleFloatingFlyout toggles or switches the standalone Flyout ("control" or "apps") anchored to floatingWin.

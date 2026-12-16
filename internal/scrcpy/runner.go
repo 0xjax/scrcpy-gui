@@ -133,18 +133,10 @@ func BuildAppArgs(d config.DefaultsConfig, app config.AppEntry, forceNoAudio boo
 	return BuildAppArgsWithOptions(d, app, LaunchOptions{ForceNoAudio: forceNoAudio})
 }
 
-// BuildAppArgsWithOptions constructs argv for launching an app with optional serial and screen-off overrides.
-func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts LaunchOptions) []string {
-	extra := SplitArgs(app.ExtraArgs)
+func appendVirtualDisplayArgs(d config.DefaultsConfig, disp, serial string, forceTurnScreenOff, disableFlexDisplay bool, extra []string) []string {
 	var parts []string
-
-	if serial := strings.TrimSpace(opts.Serial); serial != "" && !hasArgFlag(extra, "-s", "--serial") {
-		parts = append(parts, "-s", serial)
-	}
-
-	disp := strings.TrimSpace(app.Display)
-	if disp == "" {
-		disp = strings.TrimSpace(d.Display)
+	if cleanSerial := strings.TrimSpace(serial); cleanSerial != "" && !hasArgFlag(extra, "-s", "--serial") {
+		parts = append(parts, "-s", cleanSerial)
 	}
 	if disp != "" {
 		if d.FlexDisplay && !hasArgFlag(extra, "-f", "--fullscreen") {
@@ -154,8 +146,7 @@ func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts 
 	} else {
 		parts = append(parts, "--new-display")
 	}
-
-	if d.FlexDisplay && !opts.DisableFlexDisplay {
+	if d.FlexDisplay && !disableFlexDisplay {
 		parts = append(parts, "-x")
 	}
 	if bitrate := strings.TrimSpace(d.Bitrate); bitrate != "" {
@@ -167,7 +158,7 @@ func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts 
 	if d.KeepActive && !hasArgFlag(extra, "--keep-active") {
 		parts = append(parts, "--keep-active")
 	}
-	if (d.TurnScreenOff || opts.ForceTurnScreenOff) && !hasArgFlag(extra, "-S", "--turn-screen-off") {
+	if (d.TurnScreenOff || forceTurnScreenOff) && !hasArgFlag(extra, "-S", "--turn-screen-off") {
 		parts = append(parts, "--turn-screen-off")
 	}
 	if d.NoSystemDecorations {
@@ -179,6 +170,17 @@ func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts 
 	if ime := strings.ToLower(strings.TrimSpace(d.DisplayIMEPolicy)); (ime == "local" || ime == "fallback" || ime == "hide") && !hasArgFlag(extra, "--display-ime-policy") {
 		parts = append(parts, "--display-ime-policy="+ime)
 	}
+	return parts
+}
+
+// BuildAppArgsWithOptions constructs argv for launching an app with optional serial and screen-off overrides.
+func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts LaunchOptions) []string {
+	extra := SplitArgs(app.ExtraArgs)
+	disp := strings.TrimSpace(app.Display)
+	if disp == "" {
+		disp = strings.TrimSpace(d.Display)
+	}
+	parts := appendVirtualDisplayArgs(d, disp, opts.Serial, opts.ForceTurnScreenOff, opts.DisableFlexDisplay, extra)
 
 	pkg := strings.TrimSpace(app.Package)
 	coldStart := opts.ForceColdStart || config.ResolveStopOnClose(d, app)
@@ -306,6 +308,7 @@ func (r *rollingTailBuffer) String() string {
 
 // ProcessCallbacks receives lifecycle events for a launched scrcpy process.
 type ProcessCallbacks struct {
+	OnDisplayCreated   func(displayID int)
 	OnWindowReady      func(hwnd uintptr)
 	OnTitleBarStyle    func(hwnd uintptr, style TitleBarStyle)
 	OnPortraitConflict func()
@@ -320,35 +323,45 @@ type ManagedProcess struct {
 }
 
 type scrcpyOutputMonitor struct {
-	tail    *rollingTailBuffer
-	texCh   chan TextureSize
-	mu      sync.Mutex
-	lineBuf strings.Builder
+	tail               *rollingTailBuffer
+	texCh              chan TextureSize
+	onDisplayCreated   func(int)
+	displayCreatedOnce sync.Once
+	mu                 sync.Mutex
+	lineBuf            strings.Builder
 }
 
 func (m *scrcpyOutputMonitor) Write(p []byte) (int, error) {
 	_, _ = m.tail.Write(p)
-	if m.texCh == nil {
+	if m.texCh == nil && m.onDisplayCreated == nil {
 		return len(p), nil
 	}
+	var detectedDisplayID int
 	m.mu.Lock()
 	for _, b := range p {
 		if b == '\n' || b == '\r' {
 			if m.lineBuf.Len() > 0 {
 				line := m.lineBuf.String()
 				m.lineBuf.Reset()
-				if w, h, ok := ParseScrcpyTextureSize(line); ok {
-					ts := TextureSize{Width: w, Height: h}
-					select {
-					case m.texCh <- ts:
-					default:
-						select {
-						case <-m.texCh:
-						default:
-						}
+				if m.onDisplayCreated != nil && detectedDisplayID <= 0 {
+					if dispID, ok := ParseScrcpyNewDisplayID(line); ok {
+						detectedDisplayID = dispID
+					}
+				}
+				if m.texCh != nil {
+					if w, h, ok := ParseScrcpyTextureSize(line); ok {
+						ts := TextureSize{Width: w, Height: h}
 						select {
 						case m.texCh <- ts:
 						default:
+							select {
+							case <-m.texCh:
+							default:
+							}
+							select {
+							case m.texCh <- ts:
+							default:
+							}
 						}
 					}
 				}
@@ -358,6 +371,13 @@ func (m *scrcpyOutputMonitor) Write(p []byte) (int, error) {
 		}
 	}
 	m.mu.Unlock()
+	if detectedDisplayID > 0 && m.onDisplayCreated != nil {
+		cb := m.onDisplayCreated
+		id := detectedDisplayID
+		m.displayCreatedOnce.Do(func() {
+			go cb(id)
+		})
+	}
 	return len(p), nil
 }
 
@@ -397,8 +417,9 @@ func LaunchScrcpyManaged(p *paths.Paths, args []string, label string, winOpts Wi
 	logBuf := &rollingTailBuffer{max: maxLogChars}
 	texCh := make(chan TextureSize, 16)
 	monitor := &scrcpyOutputMonitor{
-		tail:  logBuf,
-		texCh: texCh,
+		tail:             logBuf,
+		texCh:            texCh,
+		onDisplayCreated: cb.OnDisplayCreated,
 	}
 	cmd.Stdout = monitor
 	cmd.Stderr = monitor

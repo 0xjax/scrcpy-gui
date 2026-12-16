@@ -9,7 +9,10 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/scrcpy"
 )
 
-const desktopNotifID = "scrcpy-device-notif"
+const (
+	desktopNotifID  = "scrcpy-device-notif"
+	permHintNotifID = "scrcpy-perm-hint"
+)
 
 // NotifForwardState tracks previously observed device notifications to identify newly arrived
 // or updated non-ongoing alerts without spamming on initial connection.

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -921,13 +922,12 @@ func TestDevicePopoverPersistentMediaAndQuickControls(t *testing.T) {
 	a.mu.Unlock()
 	a.device.Set(resolved)
 	a.applyQuickState(scrcpy.DeviceQuickState{
-		BatteryLevel:  -1,
-		BrightnessPct: 50,
-		VolumeKnown:   true,
-		VolumePct:     80,
-		VolumeIndex:   120,
-		VolumeMin:     0,
-		VolumeMax:     150,
+		BatteryLevel: -1,
+		VolumeKnown:  true,
+		VolumePct:    80,
+		VolumeIndex:  120,
+		VolumeMin:    0,
+		VolumeMax:    150,
 	})
 
 	tt := ui.NewTester(a.View, 760, 560)
@@ -936,94 +936,24 @@ func TestDevicePopoverPersistentMediaAndQuickControls(t *testing.T) {
 	if err := tt.Click("设备连接与快捷控制"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("12/15") {
-		t.Fatalf("expected initial 12/15 native volume readout, texts=%q", tt.Texts())
+	if tt.HasText("媒体音量") || tt.HasText("投屏音量") || tt.HasText("静音 / 取消静音") ||
+		tt.HasText("屏幕亮度") || tt.HasText("自动亮度") || tt.HasText("播放 / 暂停") || tt.HasText("播放/暂停") {
+		t.Fatalf("did not expect removed volume/brightness/media controls in Control Center, texts=%q", tt.Texts())
 	}
-
-	mediaChecks := []struct {
-		btn  string
-		want string
-	}{
-		{"静音 / 取消静音", "已开启静音"},
-		{"静音 / 取消静音", "已取消静音"},
-		{"播放 / 暂停", "已切换播放/暂停"},
-	}
-	for _, tc := range mediaChecks {
-		if err := tt.Click(tc.btn); err != nil {
-			t.Fatalf("click %q failed: %v", tc.btn, err)
-		}
-		if !tt.HasText(tc.want) {
-			t.Fatalf("expected feedback %q, texts=%q", tc.want, tt.Texts())
-		}
-		if tc.want == "已开启静音" && (!tt.HasText("0/15") || !tt.HasText("静音")) {
-			t.Fatalf("expected muted readout 0/15 + 静音, texts=%q", tt.Texts())
-		}
-		if tc.want == "已取消静音" && !tt.HasText("12/15") {
-			t.Fatalf("expected restored 12/15 readout, texts=%q", tt.Texts())
-		}
-		if !tt.HasText("投屏快捷键：Alt+V 粘贴 · Alt+O 息屏 · Alt+N 通知") {
-			t.Fatalf("expected popover to remain open after %q", tc.btn)
+	for _, want := range []string{"物理息屏", "防锁屏", "截屏复制", "息屏镜像", "主屏设置", "锁屏休眠", "勿扰模式", "蓝牙", "省电模式", "自动旋转"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected control %q in Control Center, texts=%q", want, tt.Texts())
 		}
 	}
 
-	a.ScheduleSetVolume(60)
-	tt.Frame()
-	if !tt.HasText("9/15") || !tt.HasText("媒体音量 60%") {
-		t.Fatalf("expected updated 9/15 (60%%) media volume, texts=%q", tt.Texts())
+	if err := tt.Click("勿扰模式"); err != nil {
+		t.Fatalf("click 勿扰模式 failed: %v", err)
 	}
-
-	// Regression (#1): a slower in-flight RefreshQuickStateAsync started BEFORE the user changed volume
-	// must never overwrite the newer user slider value back to 80%.
-	staleVSeq := a.volSeq.Load()
-	staleBSeq := a.brightSeq.Load()
-	a.ScheduleSetVolume(35)
-	a.applyFetchedQuickState(scrcpy.DeviceQuickState{
-		BrightnessPct: 50,
-		VolumeKnown:   true,
-		VolumePct:     80,
-		VolumeIndex:   120,
-		VolumeMin:     0,
-		VolumeMax:     150,
-	}, staleVSeq, staleBSeq)
-	tt.Frame()
-	if gotVol := a.quickState.Peek().VolumePct; gotVol != 35 {
-		t.Fatalf("expected stale quick-state refresh not to overwrite volume 35%% back to 80%%, got %d%%", gotVol)
+	if !tt.HasText("已开启手机勿扰模式") {
+		t.Fatalf("expected DND toggle feedback, texts=%q", tt.Texts())
 	}
-
-	if err := tt.Click("媒体音量 7/15"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("7/15") || !tt.HasText("媒体音量 7/15") || a.quickState.Peek().VolumeIndex != 70 || !tt.HasText("投屏快捷键：Alt+V 粘贴 · Alt+O 息屏 · Alt+N 通知") {
-		t.Fatalf("expected native volume click 7/15 (idx=70) to update and keep popover open, qs=%+v texts=%q", a.quickState.Peek(), tt.Texts())
-	}
-	if err := tt.Click("提高媒体音量"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("8/15") || !tt.HasText("媒体音量 8/15") || a.quickState.Peek().VolumeIndex != 80 {
-		t.Fatalf("expected native volume step up to 8/15 (idx=80), qs=%+v texts=%q", a.quickState.Peek(), tt.Texts())
-	}
-	if err := tt.Click("降低媒体音量"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("7/15") || !tt.HasText("媒体音量 7/15") || a.quickState.Peek().VolumeIndex != 70 {
-		t.Fatalf("expected native volume step down to 7/15 (idx=70), qs=%+v texts=%q", a.quickState.Peek(), tt.Texts())
-	}
-
-	// Switching to a 0..25 volume device dynamically renders 25 native segments.
-	a.applyQuickState(scrcpy.DeviceQuickState{
-		BrightnessPct: 50,
-		VolumeKnown:   true,
-		VolumePct:     52,
-		VolumeIndex:   13,
-		VolumeMin:     0,
-		VolumeMax:     25,
-	})
-	tt.Frame()
-	if !tt.HasText("13/25") {
-		t.Fatalf("expected dynamic 13/25 volume readout, texts=%q", tt.Texts())
-	}
-	if err := tt.Click("媒体音量 13/25"); err != nil {
-		t.Fatalf("expected 13/25 segment on 25-step device: %v", err)
+	if !tt.HasText("投屏快捷键：Alt+V 粘贴 · Alt+O 息屏 · Alt+N 通知") {
+		t.Fatalf("expected popover to remain open after persistent toggle")
 	}
 
 	if err := tt.Click("息屏镜像"); err != nil {
@@ -1057,9 +987,6 @@ func TestNonMainScreenBridgeControlsAndNotifications(t *testing.T) {
 		BatteryLevel:    63,
 		BatteryCharging: true,
 		BatteryKnown:    true,
-		AutoBrightness:  true,
-		BrightnessPct:   45,
-		HasFloatBright:  true,
 	})
 	now := time.Now()
 	a.notifications.Set([]scrcpy.DeviceNotification{
@@ -1107,8 +1034,8 @@ func TestNonMainScreenBridgeControlsAndNotifications(t *testing.T) {
 	if err := tt.Click("设备连接与快捷控制"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("63% · 充电中") || !tt.HasText("45%") {
-		t.Fatalf("expected charging battery and brightness in popover, texts=%q", tt.Texts())
+	if !tt.HasText("63% · 充电中") {
+		t.Fatalf("expected charging battery in popover, texts=%q", tt.Texts())
 	}
 
 	toggleChecks := []struct {
@@ -1118,7 +1045,6 @@ func TestNonMainScreenBridgeControlsAndNotifications(t *testing.T) {
 		{"蓝牙", "已开启手机蓝牙"},
 		{"省电模式", "已开启省电模式"},
 		{"自动旋转", "已开启自动旋转"},
-		{"自动亮度", "已切换为手动亮度"},
 	}
 	for _, tc := range toggleChecks {
 		if err := tt.Click(tc.btn); err != nil {
@@ -1127,35 +1053,9 @@ func TestNonMainScreenBridgeControlsAndNotifications(t *testing.T) {
 		if !tt.HasText(tc.want) {
 			t.Fatalf("expected %q feedback, texts=%q", tc.want, tt.Texts())
 		}
-		if !tt.HasText("屏幕亮度") {
+		if !tt.HasText("勿扰模式") {
 			t.Fatalf("expected popover to stay open after clicking %q", tc.btn)
 		}
-	}
-
-	// Brightness adjustment updates percentage and clears auto-brightness cleanly
-	a.ScheduleSetBrightness(80)
-	tt.Frame()
-	if !tt.HasText("80%") || !tt.HasText("屏幕亮度 80%") {
-		t.Fatalf("expected updated 80%% brightness state, texts=%q", tt.Texts())
-	}
-
-	if err := tt.Click("屏幕亮度 70%"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("70%") || !tt.HasText("屏幕亮度 70%") || !tt.HasText("屏幕亮度") {
-		t.Fatalf("expected discrete brightness click 70%% to update and keep popover open, texts=%q", tt.Texts())
-	}
-	if err := tt.Click("提高屏幕亮度"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("80%") || !tt.HasText("屏幕亮度 80%") {
-		t.Fatalf("expected brightness step up to 80%%, texts=%q", tt.Texts())
-	}
-	if err := tt.Click("降低屏幕亮度"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("70%") || !tt.HasText("屏幕亮度 70%") {
-		t.Fatalf("expected brightness step down to 70%%, texts=%q", tt.Texts())
 	}
 
 	// Toggle off, then switch straight to Notifications tab via Ctrl+I
@@ -1276,8 +1176,6 @@ func newSnapshotApp(t *testing.T) *App {
 		BatteryCharging:  true,
 		BatteryKnown:     true,
 		BluetoothEnabled: true,
-		BrightnessPct:    65,
-		HasFloatBright:   true,
 		VolumeKnown:      true,
 		VolumePct:        75,
 		VolumeIndex:      112,
@@ -1860,7 +1758,7 @@ func TestNotificationForwardingDiffBadgeAndClick(t *testing.T) {
 	}
 
 	// 6. DND enabled forces Silent=true on subsequent toast
-	a.applyQuickState(scrcpy.DeviceQuickState{DNDEnabled: true, BatteryLevel: -1, BrightnessPct: 50})
+	a.applyQuickState(scrcpy.DeviceQuickState{DNDEnabled: true, BatteryLevel: -1})
 	withTG := append([]scrcpy.DeviceNotification{
 		{Key: "k-tg", Package: "org.telegram.messenger", Title: "Design Group", Text: "New mockups", WhenMs: now + 2000},
 	}, updatedWeChat...)
@@ -2509,11 +2407,10 @@ func TestFloatingBarFixedIconsAndFlyouts(t *testing.T) {
 	a.mu.Unlock()
 	a.device.Set(resolved)
 	a.applyQuickState(scrcpy.DeviceQuickState{
-		DNDEnabled:    true,
-		BatteryLevel:  68,
-		BatteryKnown:  true,
-		BrightnessPct: 50,
-		VolumeKnown:   true,
+		DNDEnabled:   true,
+		BatteryLevel: 68,
+		BatteryKnown: true,
+		VolumeKnown:  true,
 		VolumePct:     75,
 	})
 
@@ -3556,98 +3453,6 @@ func TestNotificationExpandCopyActionsAndClear(t *testing.T) {
 	assertNoViewBugs(t, tt)
 }
 
-
-func TestStepDiscretePctAndFill(t *testing.T) {
-	brightnessCases := []struct {
-		cur, delta, want int
-	}{
-		{5, 1, 10},
-		{10, -1, 5},
-		{13, -1, 5},
-		{45, 1, 50},
-		{45, -1, 40},
-		{100, -1, 90},
-		{100, 1, 100},
-	}
-	for _, tc := range brightnessCases {
-		if got := StepDiscretePct(tc.cur, tc.delta, 5, 100, 10); got != tc.want {
-			t.Fatalf("StepDiscretePct(bright %d, delta=%d) = %d, want %d", tc.cur, tc.delta, got, tc.want)
-		}
-	}
-
-	castStepCases := []struct {
-		cur, delta, want int
-	}{
-		{0, 1, 5},
-		{5, -1, 0},
-		{10, -1, 5},
-		{47, 1, 50},
-		{47, -1, 45},
-		{95, 1, 100},
-		{100, -1, 95},
-	}
-	for _, tc := range castStepCases {
-		if got := StepDiscretePct(tc.cur, tc.delta, 0, 100, castVolumeStepPct); got != tc.want {
-			t.Fatalf("StepDiscretePct(cast %d, delta=%d) = %d, want %d", tc.cur, tc.delta, got, tc.want)
-		}
-	}
-
-	volumeLevelCases := []struct {
-		idx, minV, maxV, wantLevel int
-	}{
-		{0, 0, 150, 0},
-		{70, 0, 150, 7},
-		{80, 0, 150, 8},
-		{150, 0, 150, 15},
-		{13, 0, 25, 13},
-	}
-	for _, tc := range volumeLevelCases {
-		if got := scrcpy.VolumeLevelForIndex(tc.idx, tc.minV, tc.maxV); got != tc.wantLevel {
-			t.Fatalf("VolumeLevelForIndex(%d, %d..%d) = %d, want %d", tc.idx, tc.minV, tc.maxV, got, tc.wantLevel)
-		}
-	}
-
-	a, _ := newTestApp(t)
-	a.applyQuickState(scrcpy.DeviceQuickState{
-		BrightnessPct: 50,
-		VolumeKnown:   true,
-		VolumePct:     47,
-		VolumeIndex:   70,
-		VolumeMin:     0,
-		VolumeMax:     150,
-	})
-	a.StepVolume(1)
-	if got := a.quickState.Peek().VolumeIndex; got != 80 {
-		t.Fatalf("StepVolume(+1) from 70/150 gave VolumeIndex=%d, want 80", got)
-	}
-	a.StepVolume(-1)
-	if got := a.quickState.Peek().VolumeIndex; got != 70 {
-		t.Fatalf("StepVolume(-1) from 80/150 gave VolumeIndex=%d, want 70", got)
-	}
-
-	countFilled := func(pct, minNonZero int) int {
-		n := 0
-		for _, lvl := range discreteLevelSteps {
-			if isDiscreteLevelFilled(pct, lvl, minNonZero) {
-				n++
-			}
-		}
-		return n
-	}
-	if got := countFilled(0, 0); got != 0 {
-		t.Fatalf("0%% volume filled bars = %d, want 0", got)
-	}
-	if got := countFilled(5, 5); got != 1 {
-		t.Fatalf("5%% brightness filled bars = %d, want 1", got)
-	}
-	if got := countFilled(33, 0); got != 3 || isDiscreteLevelFilled(33, 40, 0) {
-		t.Fatalf("33%% volume expected 3 filled bars (10..30), got %d", got)
-	}
-	if got := countFilled(100, 0); got != 10 {
-		t.Fatalf("100%% filled bars = %d, want 10", got)
-	}
-}
-
 func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	a, p := newTestApp(t)
 	a.trackMockSessions = true
@@ -4082,7 +3887,7 @@ func TestKeepUnlockedSettingAndTempToggles(t *testing.T) {
 	mainClosed = true
 }
 
-func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
+func TestCastAudioPassThroughAndRelayHandoff(t *testing.T) {
 	a, _ := newTestApp(t)
 	a.trackMockSessions = true
 	mockSt := scrcpy.DeviceStatus{
@@ -4098,39 +3903,24 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	a.mu.Unlock()
 	a.device.Set(resolved)
 	a.applyQuickState(scrcpy.DeviceQuickState{
-		BatteryLevel:  85,
-		BatteryKnown:  true,
-		BrightnessPct: 50,
-		VolumeKnown:   true,
+		BatteryLevel: 85,
+		BatteryKnown: true,
+		VolumeKnown:  true,
 		VolumePct:     80,
 		VolumeIndex:   120,
 		VolumeMin:     0,
 		VolumeMax:     150,
 	})
 
-	type audioWrite struct {
-		pct   int
-		muted bool
-	}
 	var (
 		mu         sync.Mutex
 		boostCalls []string
-		writes     []audioWrite
 	)
 	a.boostRemoteSubmixHook = func(_ context.Context, serial string) (scrcpy.RemoteSubmixBoostResult, error) {
 		mu.Lock()
 		boostCalls = append(boostCalls, serial)
 		mu.Unlock()
 		return scrcpy.RemoteSubmixBoostResult{Active: true, Applied: true, Cur: 150, Max: 150}, nil
-	}
-	a.queryAppAudioHook = func([]int) scrcpy.AppAudioState {
-		return scrcpy.AppAudioState{Found: true, VolumePct: 100, Muted: false}
-	}
-	a.setAppAudioHook = func(_ []int, pct int, muted bool) bool {
-		mu.Lock()
-		writes = append(writes, audioWrite{pct: pct, muted: muted})
-		mu.Unlock()
-		return true
 	}
 
 	trayHasLabel := func(want string) bool {
@@ -4152,18 +3942,20 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	tt := ui.NewTester(a.View, 760, 560)
 	t.Cleanup(tt.Close)
 
-	// 1. Before launching any audio session, Control Center and tray control phone media volume (12/15).
+	// 1. Neither Control Center nor tray menu renders phone/WASAPI volume controls.
 	if err := tt.Click("设备连接与快捷控制"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("12/15") || tt.HasExactText("投屏") {
-		t.Fatalf("expected phone volume bar 12/15 without cast badge before audio launch, texts=%q", tt.Texts())
+	if tt.HasText("媒体音量") || tt.HasText("投屏音量") || tt.HasExactText("投屏") || tt.HasText("屏幕亮度") || tt.HasText("播放 / 暂停") {
+		t.Fatalf("did not expect removed volume/brightness/media controls in Control Center, texts=%q", tt.Texts())
 	}
-	if !trayHasLabel("静音") || trayHasLabel("投屏静音") {
-		t.Fatal("expected phone mute label in tray before casting audio")
+	for _, hidden := range []string{"静音", "投屏静音", "音量 -", "音量 +", "投屏音量 -", "投屏音量 +", "播放 / 暂停"} {
+		if trayHasLabel(hidden) {
+			t.Fatalf("did not expect tray item %q", hidden)
+		}
 	}
 
-	// 2. Launch App A with audio: triggers remote_submix 100% pass-through and switches UI/tray to Windows cast volume.
+	// 2. Launch App A with audio: triggers remote_submix 100% pass-through without adding volume controls.
 	a.LaunchAppFresh(0, false, false, false)
 	tt.Frame()
 
@@ -4173,118 +3965,59 @@ func TestCastAudioPassThroughAndWindowsVolumeSwitch(t *testing.T) {
 	if len(gotBoosts) != 1 || gotBoosts[0] != "SER001" {
 		t.Fatalf("expected boostRemoteSubmixHook for SER001, got %v", gotBoosts)
 	}
-	if !tt.HasText("100%") || !tt.HasExactText("投屏") {
-		t.Fatalf("expected cast volume badge and 100%% readout, texts=%q", tt.Texts())
-	}
-	sliderRect, ok := tt.Find("投屏音量")
-	if !ok {
-		t.Fatalf("expected cast volume StepSlider, texts=%q", tt.Texts())
-	}
-	if _, hasSeg := tt.Find("投屏音量 70%"); hasSeg {
-		t.Fatalf("did not expect old 10%% segment buttons when using StepSlider, texts=%q", tt.Texts())
-	}
-	if !trayHasLabel("投屏静音") || !trayHasLabel("投屏音量 -") || !trayHasLabel("投屏音量 +") {
-		t.Fatal("expected tray volume items switched to 投屏音量/投屏静音 while casting audio")
+	if tt.HasText("投屏音量") || tt.HasExactText("投屏") {
+		t.Fatalf("did not expect cast volume slider/badge during audio launch, texts=%q", tt.Texts())
 	}
 
-	// 3. Slider click, keyboard 5% stepping, +/- steppers, tray adjust, and Mute route to Windows per-app volume without altering phone VolumeIndex.
-	tt.ClickAt(ui.Point{X: sliderRect.X + 10 + (sliderRect.W-20)*0.70, Y: sliderRect.Y + 10})
-	tt.Frame()
-	if !tt.HasText("70%") || !tt.HasText("投屏音量 70%") || a.castAudioSliderSig.Peek() != 70 {
-		t.Fatalf("expected 70%% readout, footer, and slider=70 after clicking 70%%, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
-	}
-	tt.Key(0, ui.KeyLeft)
-	tt.Frame()
-	if !tt.HasText("65%") || !tt.HasText("投屏音量 65%") || a.castAudioSliderSig.Peek() != 65 {
-		t.Fatalf("expected 65%% after KeyLeft 5%% step on slider, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
-	}
-	if err := tt.Click("提高投屏音量"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("70%") || a.castAudioSliderSig.Peek() != 70 {
-		t.Fatalf("expected 70%% after stepping cast volume up by 5%%, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
-	}
-	if err := tt.Click("降低投屏音量"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("65%") || a.castAudioSliderSig.Peek() != 65 {
-		t.Fatalf("expected 65%% after stepping cast volume down by 5%%, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
-	}
-	if err := tt.Click("静音 / 取消静音"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("0%") || !tt.HasText("已静音投屏窗口") || a.castAudioSliderSig.Peek() != 0 {
-		t.Fatalf("expected muted cast volume 0%% and footer, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
-	}
-	if err := tt.Click("静音 / 取消静音"); err != nil {
-		t.Fatal(err)
-	}
-	if !tt.HasText("65%") || !tt.HasText("已取消投屏静音") || a.castAudioSliderSig.Peek() != 65 {
-		t.Fatalf("expected unmuted cast volume restored to 65%%, slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
-	}
-	a.AdjustVolumeAsync(-1)
-	tt.Frame()
-	if !tt.HasText("60%") || a.castAudioSliderSig.Peek() != 60 {
-		t.Fatalf("expected 60%% after tray AdjustVolumeAsync(-1), slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
-	}
-	a.AdjustVolumeAsync(1)
-	tt.Frame()
-	if !tt.HasText("65%") || a.castAudioSliderSig.Peek() != 65 {
-		t.Fatalf("expected 65%% after tray AdjustVolumeAsync(1), slider=%.1f texts=%q", a.castAudioSliderSig.Peek(), tt.Texts())
-	}
-	if gotPhoneIdx := a.quickState.Peek().VolumeIndex; gotPhoneIdx != 120 {
-		t.Fatalf("expected phone VolumeIndex untouched at 120, got %d", gotPhoneIdx)
-	}
-
+	// 3. Reconciling quick state when remote_submix is below max re-boosts pass-through to 100%.
+	a.mu.Lock()
+	a.lastSubmixBoostAt = time.Time{}
+	a.mu.Unlock()
+	a.reconcileCastAudioOnQuickState("SER001", scrcpy.DeviceQuickState{
+		AudioRemoteSubmix: true,
+		VolumeKnown:       true,
+		VolumeIndex:       50,
+		VolumeMin:         0,
+		VolumeMax:         150,
+	})
 	mu.Lock()
-	wantWrites := []audioWrite{
-		{pct: 70, muted: false},
-		{pct: 65, muted: false},
-		{pct: 70, muted: false},
-		{pct: 65, muted: false},
-		{pct: 65, muted: true},
-		{pct: 65, muted: false},
-		{pct: 60, muted: false},
-		{pct: 65, muted: false},
-	}
-	gotWrites := slices.Clone(writes)
+	gotBoosts = slices.Clone(boostCalls)
 	mu.Unlock()
-	if !slices.Equal(gotWrites, wantWrites) {
-		t.Fatalf("unexpected setAppAudioHook writes = %+v, want %+v", gotWrites, wantWrites)
+	if len(gotBoosts) != 2 || gotBoosts[1] != "SER001" {
+		t.Fatalf("expected re-boost on lowered remote_submix, got %v", gotBoosts)
 	}
 
-	// 4. Launch App B (WantsAudio=true, HasAudio=false), close App A -> relay takes over and preserves 65%.
+	// 4. Launch App B (WantsAudio=true, HasAudio=false), close App A -> relay takes over and preserves pass-through.
 	a.LaunchMainDisplayWithOptions(false)
 	tt.Frame()
 	sessions := a.runningSessions.Peek()
 	if len(sessions) != 2 {
 		t.Fatalf("expected 2 running sessions before handoff, got %d", len(sessions))
 	}
-	writeCountBeforeRelay := len(gotWrites)
 	a.CloseSession(sessions[0].ID, false)
 	tt.Frame()
 
-	if !a.castAudioActive.Peek() || !tt.HasText("65%") {
-		t.Fatalf("expected cast audio active and preserved 65%% on relay handoff, active=%v texts=%q", a.castAudioActive.Peek(), tt.Texts())
+	a.mu.Lock()
+	relayCount := len(a.audioRelays)
+	a.mu.Unlock()
+	if relayCount == 0 {
+		t.Fatal("expected audio relay started on handoff")
 	}
 	mu.Lock()
-	gotWritesAfterRelay := slices.Clone(writes)
+	gotBoosts = slices.Clone(boostCalls)
 	mu.Unlock()
-	if len(gotWritesAfterRelay) <= writeCountBeforeRelay || gotWritesAfterRelay[len(gotWritesAfterRelay)-1] != (audioWrite{pct: 65, muted: false}) {
-		t.Fatalf("expected relay handoff to re-apply preserved 65%% volume, writes=%+v", gotWritesAfterRelay)
+	if len(gotBoosts) != 3 || gotBoosts[2] != "SER001" {
+		t.Fatalf("expected relay handoff to trigger remote_submix pass-through, got %v", gotBoosts)
 	}
 
-	// 5. Close final session (stops relay) -> Control Center & tray revert to phone volume bar (12/15).
+	// 5. Close final session -> audio relay stops cleanly.
 	a.CloseSession(sessions[1].ID, false)
 	tt.Frame()
-	if a.castAudioActive.Peek() || !tt.HasText("12/15") || tt.HasExactText("投屏") {
-		t.Fatalf("expected reversion to phone volume 12/15 without cast badge after closing all audio sessions, active=%v texts=%q", a.castAudioActive.Peek(), tt.Texts())
-	}
-	if _, ok := tt.Find("投屏音量"); ok {
-		t.Fatal("did not expect cast volume slider after all sessions closed")
-	}
-	if !trayHasLabel("静音") || trayHasLabel("投屏静音") {
-		t.Fatal("expected tray volume items reverted to phone controls after sessions closed")
+	a.mu.Lock()
+	relayCountAfter := len(a.audioRelays)
+	a.mu.Unlock()
+	if relayCountAfter != 0 {
+		t.Fatalf("expected audio relays stopped after closing all sessions, got %d", relayCountAfter)
 	}
 
 	assertNoViewBugs(t, tt)
@@ -4897,6 +4630,523 @@ func TestKeepBackgroundAppsExemptFromTasksCleanup(t *testing.T) {
 	}
 	if _, ok := tt.Find("打开后台应用 WeChat"); ok {
 		t.Fatalf("expected 打开后台应用 WeChat hidden when collapsed, texts=%q", tt.Texts())
+	}
+
+	assertNoViewBugs(t, tt)
+}
+
+func TestRuntimeOrientationSyncProbeAndCache(t *testing.T) {
+	tmp := t.TempDir()
+	p := paths.NewForRoot(tmp)
+
+	v51 := filepath.Join(p.RuntimeDir(), "v5.1")
+	if err := os.MkdirAll(v51, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v51, "scrcpy.exe"), []byte("exe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.ActiveRuntimeFile(), []byte("v5.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.AppConfig{
+		Defaults: config.DefaultDefaults(),
+		Apps: []config.AppEntry{
+			{Name: "红果免费短剧", Package: "com.phoenix.read"},
+			{Name: "WeChat", Package: "com.tencent.mm", NoAudio: true},
+			{Name: "Weather", Package: "com.vivo.weather"},
+		},
+	}
+	if err := config.Save(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+	appsJSONBefore, err := os.ReadFile(p.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dev1 := scrcpy.ConnectedDevice{
+		Serial: "dev-1-serial",
+		Model:  "V2507A",
+		Label:  "V2507A",
+	}
+	dev2 := scrcpy.ConnectedDevice{
+		Serial: "dev-2-serial",
+		Model:  "Pixel9",
+		Label:  "Pixel9",
+	}
+	dev1Key := scrcpy.DeviceCatalogKey(dev1)
+
+	a := New(p, cfg, nil)
+	a.disableNativeLaunch = true
+	a.disableDeviceActions = true
+	a.mu.Lock()
+	a.selectedSerial = dev1.Serial
+	a.lastDevice = scrcpy.DeviceStatus{
+		State:          scrcpy.StateConnected,
+		SelectedSerial: dev1.Serial,
+		Devices:        []scrcpy.ConnectedDevice{dev1},
+	}
+	a.queryStaticOrientHook = func(_ context.Context, _ string, _ []string) map[string]scrcpy.AppOrientationLock {
+		return map[string]scrcpy.AppOrientationLock{
+			"com.phoenix.read": scrcpy.AppOrientFlexible,
+			"com.tencent.mm":   scrcpy.AppOrientFlexible,
+			"com.vivo.weather": scrcpy.AppOrientPortraitLocked,
+		}
+	}
+	a.queryRunningOrientHook = func(_ context.Context, _ string) map[string]scrcpy.AppOrientationLock {
+		return map[string]scrcpy.AppOrientationLock{
+			"com.phoenix.read":  scrcpy.AppOrientPortraitLocked,
+			"com.bbk.launcher2": scrcpy.AppOrientPortraitLocked,
+		}
+	}
+	a.mu.Unlock()
+
+	// 1. Sync merges static launcher locks + running root activities, persists configured apps only, never modifies apps.json.
+	a.SyncAppOrientationLocksAsync()
+
+	if locked, rt := a.PackageOrientationStatus("com.phoenix.read"); !locked || !rt {
+		t.Fatalf("expected Hongguo portrait-locked from runtime sync, got locked=%v rt=%v", locked, rt)
+	}
+	if locked, rt := a.PackageOrientationStatus("com.tencent.mm"); locked || rt {
+		t.Fatalf("expected WeChat flexible initially, got locked=%v rt=%v", locked, rt)
+	}
+	if locked, rt := a.PackageOrientationStatus("com.vivo.weather"); !locked || rt {
+		t.Fatalf("expected Weather portrait-locked from static metadata, got locked=%v rt=%v", locked, rt)
+	}
+
+	diskCache := scrcpy.LoadAppOrientationCache(p)
+	if diskCache.Devices[dev1Key]["com.phoenix.read"] != "portrait" {
+		t.Fatalf("expected Hongguo persisted in orientation.json, got %+v", diskCache.Devices)
+	}
+	if _, leaked := diskCache.Devices[dev1Key]["com.bbk.launcher2"]; leaked {
+		t.Fatalf("did not expect unconfigured launcher persisted in orientation.json: %+v", diskCache.Devices)
+	}
+	appsJSONAfter, err := os.ReadFile(p.ConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(appsJSONBefore, appsJSONAfter) {
+		t.Fatalf("expected data/apps.json untouched by orientation cache")
+	}
+
+	// 2. Fresh App instance hydrates dev1's cached runtime lock before any live ADB probe.
+	a2 := New(p, cfg, nil)
+	a2.disableNativeLaunch = true
+	a2.disableDeviceActions = true
+	a2.mu.Lock()
+	a2.selectedSerial = dev1.Serial
+	a2.lastDevice = scrcpy.DeviceStatus{
+		State:          scrcpy.StateConnected,
+		SelectedSerial: dev1.Serial,
+		Devices:        []scrcpy.ConnectedDevice{dev1, dev2},
+	}
+	a2.mu.Unlock()
+	a2.hydrateRuntimeOrientationCache(dev1Key)
+
+	if locked, rt := a2.PackageOrientationStatus("com.phoenix.read"); !locked || !rt {
+		t.Fatalf("expected fresh App to hydrate Hongguo portrait lock from cache, got locked=%v rt=%v", locked, rt)
+	}
+
+	// 3. Switching devices isolates per-device cache and restores when switching back.
+	a2.SelectDevice(dev2.Serial)
+	if locked, rt := a2.PackageOrientationStatus("com.phoenix.read"); locked || rt {
+		t.Fatalf("expected dev2 not to inherit dev1 orientation cache, got locked=%v rt=%v", locked, rt)
+	}
+	a2.SelectDevice(dev1.Serial)
+	if locked, rt := a2.PackageOrientationStatus("com.phoenix.read"); !locked || !rt {
+		t.Fatalf("expected switching back to dev1 to restore cached Hongguo lock, got locked=%v rt=%v", locked, rt)
+	}
+
+	// 4. Post-launch probe retries when first attempt misses, records portrait lock, and later clears if flexible.
+	var attempts atomic.Int32
+	a2.mu.Lock()
+	a2.runtimeOrientProbeDelays = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
+	a2.queryRunningOrientHook = func(_ context.Context, _ string) map[string]scrcpy.AppOrientationLock {
+		if attempts.Add(1) == 1 {
+			return nil
+		}
+		return map[string]scrcpy.AppOrientationLock{
+			"com.tencent.mm": scrcpy.AppOrientPortraitLocked,
+		}
+	}
+	a2.mu.Unlock()
+
+	a2.probeLaunchedAppOrientationAsync(dev1.Serial, dev1Key, "com.tencent.mm", make(chan struct{}), nil)
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 probe attempts (retry after miss), got %d", got)
+	}
+	if locked, rt := a2.PackageOrientationStatus("com.tencent.mm"); !locked || !rt {
+		t.Fatalf("expected WeChat portrait-locked after probe retry, got locked=%v rt=%v", locked, rt)
+	}
+	diskCache = scrcpy.LoadAppOrientationCache(p)
+	if diskCache.Devices[dev1Key]["com.tencent.mm"] != "portrait" {
+		t.Fatalf("expected WeChat persisted as portrait, got %+v", diskCache.Devices[dev1Key])
+	}
+
+	a2.mu.Lock()
+	a2.queryRunningOrientHook = func(_ context.Context, _ string) map[string]scrcpy.AppOrientationLock {
+		return map[string]scrcpy.AppOrientationLock{
+			"com.tencent.mm": scrcpy.AppOrientFlexible,
+		}
+	}
+	a2.mu.Unlock()
+	a2.probeLaunchedAppOrientationAsync(dev1.Serial, dev1Key, "com.tencent.mm", make(chan struct{}), nil)
+	if locked, rt := a2.PackageOrientationStatus("com.tencent.mm"); locked || rt {
+		t.Fatalf("expected WeChat portrait lock cleared after flexible observation, got locked=%v rt=%v", locked, rt)
+	}
+	diskCache = scrcpy.LoadAppOrientationCache(p)
+	if diskCache.Devices[dev1Key]["com.tencent.mm"] != "flexible" {
+		t.Fatalf("expected WeChat updated to flexible in cache, got %+v", diskCache.Devices[dev1Key])
+	}
+
+	// 5. Same-session portraitConflict guard prevents flexible probe from downgrading portrait lock.
+	a2.markRuntimePortraitLocked("com.tencent.mm")
+	var conflict atomic.Bool
+	conflict.Store(true)
+	a2.probeLaunchedAppOrientationAsync(dev1.Serial, dev1Key, "com.tencent.mm", make(chan struct{}), &conflict)
+	if locked, rt := a2.PackageOrientationStatus("com.tencent.mm"); !locked || !rt {
+		t.Fatalf("expected portraitConflict guard to prevent downgrade, got locked=%v rt=%v", locked, rt)
+	}
+
+	// 6. Explicit static portrait lock is never downgraded by a runtime flexible observation.
+	a2.mu.Lock()
+	a2.pkgOrientLocks["com.vivo.weather"] = scrcpy.AppOrientPortraitLocked
+	a2.mu.Unlock()
+	a2.recordRuntimeOrientationObservation(dev1Key, "com.vivo.weather", scrcpy.AppOrientFlexible)
+	if locked, rt := a2.PackageOrientationStatus("com.vivo.weather"); !locked || rt {
+		t.Fatalf("expected static portrait lock preserved over runtime flexible, got locked=%v rt=%v", locked, rt)
+	}
+}
+
+func TestOpenAppPermissionsAndCardMenu(t *testing.T) {
+	a, _ := newTestApp(t)
+	a.trackMockSessions = true
+	a.mu.Lock()
+	a.selectedSerial = "SER001"
+	a.cfg.Defaults.AfterLaunch = "exit"
+	// Append an invalid-package card to verify the menu item is omitted for invalid packages.
+	a.cfg.Apps = append(a.cfg.Apps, config.AppEntry{Name: "BadApp", Package: "bad pkg"})
+	var launchedArgs [][]string
+	a.launchArgsHook = func(args []string) {
+		launchedArgs = append(launchedArgs, args)
+	}
+	type permCall struct {
+		serial    string
+		displayID int
+		pkg       string
+	}
+	var permCalls []permCall
+	var permMu sync.Mutex
+	permFallback := false
+	permCh := make(chan permCall, 8)
+	a.openAppPermissionsHook = func(_ context.Context, serial string, displayID int, pkg string) (bool, error) {
+		call := permCall{serial: serial, displayID: displayID, pkg: pkg}
+		permMu.Lock()
+		permCalls = append(permCalls, call)
+		fb := permFallback
+		permMu.Unlock()
+		permCh <- call
+		return fb, nil
+	}
+	a.mu.Unlock()
+	a.syncCardsOnMain()
+
+	tt := ui.NewTester(a.View, 760, 560)
+	t.Cleanup(tt.Close)
+
+	// 1. Trigger 「应用权限」 from right-click menu on an idle card (WeChat).
+	if err := tt.RightClick("WeChat"); err != nil {
+		t.Fatalf("RightClick WeChat failed: %v", err)
+	}
+	if err := tt.ChooseMenuItem("应用权限"); err != nil {
+		t.Fatalf("ChooseMenuItem 应用权限 failed: %v", err)
+	}
+
+	select {
+	case got := <-permCh:
+		if got.serial != "SER001" || got.displayID != 99 || got.pkg != "com.tencent.mm" {
+			t.Fatalf("unexpected first perm call: %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for openAppPermissionsHook on fresh launch")
+	}
+
+	// Wait for posted footer success message.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if a.footerTip.Peek() == "已打开 WeChat 的应用权限" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if a.footerTip.Peek() != "已打开 WeChat 的应用权限" {
+		t.Fatalf("footerTip = %q, want 已打开 WeChat 的应用权限", a.footerTip.Peek())
+	}
+
+	if len(launchedArgs) != 1 {
+		t.Fatalf("expected 1 scrcpy launch, got %d (%v)", len(launchedArgs), launchedArgs)
+	}
+	args := launchedArgs[0]
+	if !slices.Contains(args, "--no-audio") || !slices.Contains(args, "--vd-name="+scrcpy.AppPermissionsVDName) {
+		t.Fatalf("expected --no-audio and --vd-name=%s, got %v", scrcpy.AppPermissionsVDName, args)
+	}
+	for _, tok := range args {
+		if strings.HasPrefix(tok, "--start-app") {
+			t.Fatalf("unexpected --start-app in permissions launch args: %v", args)
+		}
+	}
+
+	sessions := a.runningSessions.Peek()
+	if len(sessions) != 1 {
+		t.Fatalf("expected 1 running session, got %+v", sessions)
+	}
+	if sessions[0].AuxKey != scrcpy.AppPermissionsAuxKey || sessions[0].Package != "" || sessions[0].StopOnClose {
+		t.Fatalf("unexpected auxiliary session metadata: %+v", sessions[0])
+	}
+	a.mu.Lock()
+	_, collided := a.findRunningSessionLocked("SER001", "com.tencent.mm")
+	a.mu.Unlock()
+	if collided {
+		t.Fatal("auxiliary permissions session must not collide with findRunningSessionLocked(com.tencent.mm)")
+	}
+	if a.quitting.Load() {
+		t.Fatal("opening app permissions must not trigger AfterLaunch=exit quit")
+	}
+
+	// 2. While Settings app itself is running as a normal session, its card menu STILL offers 「应用权限」,
+	// and invoking it reuses the existing auxiliary permissions window & virtual display without launching a 2nd permissions window.
+	a.LaunchApp(0, false)
+	tt.Frame()
+	if len(a.runningSessions.Peek()) != 2 {
+		t.Fatalf("expected 2 sessions after launching Settings, got %+v", a.runningSessions.Peek())
+	}
+
+	permMu.Lock()
+	permFallback = true
+	permMu.Unlock()
+
+	if err := tt.RightClick("Settings"); err != nil {
+		t.Fatalf("RightClick Settings failed: %v", err)
+	}
+	if err := tt.ChooseMenuItem("应用权限"); err != nil {
+		t.Fatalf("ChooseMenuItem 应用权限 on running card failed: %v", err)
+	}
+
+	select {
+	case got := <-permCh:
+		if got.serial != "SER001" || got.displayID != 99 || got.pkg != "com.android.settings" {
+			t.Fatalf("unexpected reused perm call: %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for reused openAppPermissionsHook")
+	}
+
+	// Launched args count should only increase for LaunchApp(Settings), NOT a second permissions window (total = 2).
+	if len(launchedArgs) != 2 {
+		t.Fatalf("expected permissions reuse without extra scrcpy launch (total launches=2), got %d", len(launchedArgs))
+	}
+
+	deadline2 := time.Now().Add(time.Second)
+	for time.Now().Before(deadline2) {
+		tt.Frame()
+		if a.footerTip.Peek() == "已打开 Settings 的应用详情" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if a.footerTip.Peek() != "已打开 Settings 的应用详情" {
+		t.Fatalf("footerTip = %q, want 已打开 Settings 的应用详情", a.footerTip.Peek())
+	}
+	for _, s := range a.runningSessions.Peek() {
+		if s.AuxKey == scrcpy.AppPermissionsAuxKey && s.Label != "应用权限 · Settings" {
+			t.Fatalf("expected reused session label updated to 应用权限 · Settings, got %q", s.Label)
+		}
+	}
+
+	// 3. Invalid package name omits 「应用权限」 menu item.
+	if err := tt.RightClick("BadApp"); err != nil {
+		t.Fatalf("RightClick BadApp failed: %v", err)
+	}
+	if err := tt.ChooseMenuItem("应用权限"); err == nil {
+		t.Fatal("expected 「应用权限」 to be omitted for invalid package name")
+	}
+
+	assertNoViewBugs(t, tt)
+}
+
+func TestActivityLaunchBlockedHintFlow(t *testing.T) {
+	a, _ := newTestApp(t)
+	a.trackMockSessions = true
+
+	var (
+		hintMu sync.Mutex
+		hints  []ActivityBlockedHint
+	)
+	permCh := make(chan string, 8)
+	a.mu.Lock()
+	a.selectedSerial = "SER001"
+	a.permHintNotifyHook = func(h ActivityBlockedHint) {
+		hintMu.Lock()
+		hints = append(hints, h)
+		hintMu.Unlock()
+	}
+	a.openAppPermissionsHook = func(_ context.Context, _ string, _ int, pkg string) (bool, error) {
+		permCh <- pkg
+		return false, nil
+	}
+	a.mu.Unlock()
+
+	tt := ui.NewTester(a.View, 760, 560)
+	t.Cleanup(tt.Close)
+
+	// 1. Ignore blocked events when the target package has no running virtual-display session.
+	a.HandleActivityLaunchBlocked("SER001", "com.tencent.mm")
+	tt.Frame()
+	if got := a.permHint.Peek(); got != nil {
+		t.Fatalf("expected nil permHint for non-running package, got %+v", got)
+	}
+	hintMu.Lock()
+	if len(hints) != 0 {
+		hintMu.Unlock()
+		t.Fatalf("expected 0 notifications for non-running package, got %d", len(hints))
+	}
+	hintMu.Unlock()
+
+	// 2. Launch WeChat, trigger blocked event -> banner + single desktop notification fallback.
+	a.LaunchApp(1, false)
+	tt.Frame()
+	var wechatSessID int64
+	for _, s := range a.runningSessions.Peek() {
+		if s.Package == "com.tencent.mm" {
+			wechatSessID = s.ID
+			break
+		}
+	}
+	if wechatSessID == 0 {
+		t.Fatalf("expected running WeChat session, got %+v", a.runningSessions.Peek())
+	}
+
+	a.HandleActivityLaunchBlocked("SER001", "com.tencent.mm")
+	tt.Frame()
+	if got := a.permHint.Peek(); got == nil || got.Package != "com.tencent.mm" || got.Label != "WeChat" {
+		t.Fatalf("unexpected permHint: %+v", got)
+	}
+	hintMu.Lock()
+	if len(hints) != 1 || hints[0].Package != "com.tencent.mm" {
+		hintMu.Unlock()
+		t.Fatalf("expected 1 desktop permHint notification for WeChat, got %+v", hints)
+	}
+	hintMu.Unlock()
+	if !tt.HasText("「WeChat」页内跳转被系统拦截，需开启「后台弹出界面」权限") || !tt.HasText("去开权限") {
+		t.Fatalf("expected context banner for WeChat blocked hint, texts=%q", tt.Texts())
+	}
+
+	// Repeated block events in the same session are deduplicated.
+	a.HandleActivityLaunchBlocked("SER001", "com.tencent.mm")
+	tt.Frame()
+	hintMu.Lock()
+	if len(hints) != 1 {
+		hintMu.Unlock()
+		t.Fatalf("expected deduplicated notification count=1 within same session, got %d", len(hints))
+	}
+	hintMu.Unlock()
+
+	// 3. Verify floating bar perm-hint flyout view renders cleanly and reactively.
+	permTT := ui.NewTester(a.FloatingPermHintFlyoutView, floatingPermHintFlyoutW, floatingPermHintFlyoutH)
+	t.Cleanup(permTT.Close)
+	if !permTT.HasText("「WeChat」页内跳转被系统拦截") || !permTT.HasText("去开权限") {
+		t.Fatalf("expected FloatingPermHintFlyoutView copy and action, texts=%q", permTT.Texts())
+	}
+	assertNoViewBugs(t, permTT)
+
+	// 4. Click 「去开权限」 in main window -> clears banner and opens permissions for WeChat.
+	if err := tt.Click("去开权限"); err != nil {
+		t.Fatalf("Click 去开权限 failed: %v", err)
+	}
+	tt.Frame()
+	if got := a.permHint.Peek(); got != nil {
+		t.Fatalf("expected permHint cleared after clicking 去开权限, got %+v", got)
+	}
+	select {
+	case pkg := <-permCh:
+		if pkg != "com.tencent.mm" {
+			t.Fatalf("expected OpenAppPermissions(com.tencent.mm), got %q", pkg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OpenAppPermissions after clicking 去开权限")
+	}
+
+	// 5. Desktop notification click also routes to OpenAppPermissions for the hinted package.
+	a.HandleDesktopNotificationClick(permHintNotifID)
+	select {
+	case pkg := <-permCh:
+		if pkg != "com.tencent.mm" {
+			t.Fatalf("expected desktop notification click to open com.tencent.mm, got %q", pkg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for OpenAppPermissions from desktop notification click")
+	}
+
+	// 6. Close session and relaunch -> new session can be notified once, dismissed via X, and auto-cleared on exit.
+	a.CloseSession(wechatSessID, false)
+	tt.Frame()
+	a.LaunchApp(1, false)
+	tt.Frame()
+	var wechatSessID2 int64
+	for _, s := range a.runningSessions.Peek() {
+		if s.Package == "com.tencent.mm" {
+			wechatSessID2 = s.ID
+			break
+		}
+	}
+	if wechatSessID2 == 0 || wechatSessID2 == wechatSessID {
+		t.Fatalf("expected new WeChat session ID != %d, got %d", wechatSessID, wechatSessID2)
+	}
+
+	a.HandleActivityLaunchBlocked("SER001", "com.tencent.mm")
+	tt.Frame()
+	if got := a.permHint.Peek(); got == nil || got.Package != "com.tencent.mm" {
+		t.Fatalf("expected permHint re-shown for new session, got %+v", got)
+	}
+	hintMu.Lock()
+	if len(hints) != 2 {
+		hintMu.Unlock()
+		t.Fatalf("expected second notification for new session, got %d", len(hints))
+	}
+	hintMu.Unlock()
+
+	if err := tt.Click("关闭权限提示"); err != nil {
+		t.Fatalf("Click 关闭权限提示 failed: %v", err)
+	}
+	tt.Frame()
+	if got := a.permHint.Peek(); got != nil {
+		t.Fatalf("expected permHint cleared after dismiss button, got %+v", got)
+	}
+
+	// Verify closing a session auto-clears an active hint banner.
+	a.CloseSession(wechatSessID2, false)
+	tt.Frame()
+	a.LaunchApp(1, false)
+	tt.Frame()
+	var wechatSessID3 int64
+	for _, s := range a.runningSessions.Peek() {
+		if s.Package == "com.tencent.mm" {
+			wechatSessID3 = s.ID
+			break
+		}
+	}
+	a.HandleActivityLaunchBlocked("SER001", "com.tencent.mm")
+	tt.Frame()
+	if a.permHint.Peek() == nil {
+		t.Fatal("expected active permHint before closing session")
+	}
+	a.CloseSession(wechatSessID3, false)
+	tt.Frame()
+	if got := a.permHint.Peek(); got != nil {
+		t.Fatalf("expected permHint auto-cleared when session closes, got %+v", got)
 	}
 
 	assertNoViewBugs(t, tt)

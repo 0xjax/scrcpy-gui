@@ -34,7 +34,6 @@ var (
 	surfaceSubtlePressed = s.LightDark(s.Hex("#dfe6f0"), s.Hex("#29344c"))
 	cardHoverBorder      = s.LightDark(s.RGBA(15, 118, 110, 0.45), s.RGBA(45, 212, 191, 0.48))
 	iconWellBorder       = s.LightDark(s.RGBA(15, 23, 42, 0.09), s.RGBA(255, 255, 255, 0.11))
-	discreteBarTrack     = s.LightDark(s.Hex("#d8e0ec"), s.Hex("#2a3449"))
 	segTrackBorder       = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(255, 255, 255, 0.07))
 	hairlineDividerColor = s.LightDark(s.RGBA(15, 23, 42, 0.08), s.RGBA(255, 255, 255, 0.08))
 
@@ -44,10 +43,6 @@ var (
 	accentSoftPressed = s.LightDark(s.RGBA(15, 118, 110, 0.23), s.RGBA(20, 184, 166, 0.32))
 	accentSoftBorder  = s.LightDark(s.RGBA(15, 118, 110, 0.32), s.RGBA(45, 212, 191, 0.40))
 	accentSoftText    = s.LightDark(s.Hex("#0d6b64"), s.Hex("#5eead4"))
-
-	brightnessFilledBg = s.LightDark(s.Hex("#f59e0b"), s.Hex("#fbbf24"))
-	brightnessSoftBg   = s.LightDark(s.RGBA(245, 158, 11, 0.13), s.RGBA(251, 191, 36, 0.16))
-	brightnessSoftText = s.LightDark(s.Hex("#b45309"), s.Hex("#fcd34d"))
 
 	bannerWarnBg     = s.LightDark(s.RGBA(217, 119, 6, 0.12), s.RGBA(245, 158, 11, 0.16))
 	bannerWarnHover  = s.LightDark(s.RGBA(217, 119, 6, 0.19), s.RGBA(245, 158, 11, 0.24))
@@ -684,70 +679,6 @@ var (
 		s.TextColor(s.Palette.Danger),
 		s.Hover(s.Background(dangerSoftBg), s.TextColor(s.Palette.Danger)),
 		s.Pressed(s.Background(dangerSoftHover)),
-	)
-
-	discreteControlCardStyle = s.Of(
-		s.Direction(s.Horizontal),
-		s.Width(s.Fill),
-		s.Align(s.Center),
-		s.Gap(6),
-		s.Padding(7, 10),
-		s.Radius(12),
-		s.Background(surfaceCard),
-		s.BorderWidth(1),
-		s.BorderColor(surfaceCardBorder),
-		s.Shadow(sectionCardShadow),
-	)
-
-	discreteStepBtnStyle = s.Of(
-		s.Width(24),
-		s.Height(24),
-		s.Radius(7),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.NoShrink(true),
-		s.Background(surfaceElevated),
-		s.BorderWidth(1),
-		s.BorderColor(surfaceControlBorder),
-		s.TextColor(s.Palette.TextMuted),
-		s.Cursor(s.CursorPointer),
-		ui.Animate(subtleTransition),
-		s.Hover(s.Background(surfaceElevatedHover), s.BorderColor(s.Palette.BorderStrong), s.TextColor(s.Palette.Text)),
-		s.Pressed(s.Background(surfaceElevatedPress)),
-	)
-
-	discreteSegmentHitStyle = s.Of(
-		s.Width(s.Fill),
-		s.Height(24),
-		s.Padding(0),
-		s.Radius(4),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.Cursor(s.CursorPointer),
-		ui.Animate(subtleTransition),
-		s.Hover(s.Background(surfaceSubtleHover)),
-		s.Pressed(s.Background(surfaceSubtlePressed)),
-	)
-
-	discreteBarFilledStyle = s.Of(
-		s.Width(s.Fill),
-		s.Height(10),
-		s.Radius(999),
-		s.Background(s.Palette.Accent),
-	)
-
-	discreteBarBrightnessFilledStyle = s.Of(
-		s.Width(s.Fill),
-		s.Height(10),
-		s.Radius(999),
-		s.Background(brightnessFilledBg),
-	)
-
-	discreteBarEmptyStyle = s.Of(
-		s.Width(s.Fill),
-		s.Height(10),
-		s.Radius(999),
-		s.Background(discreteBarTrack),
 	)
 
 	// Shared sections, banners, buttons, dialogs & footer

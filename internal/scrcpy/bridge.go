@@ -30,9 +30,6 @@ type DeviceQuickState struct {
 	BluetoothEnabled  bool
 	PowerSaverEnabled bool
 	AutoRotateEnabled bool
-	AutoBrightness    bool
-	BrightnessPct     int
-	HasFloatBright    bool
 	VolumeKnown       bool
 	VolumePct         int
 	VolumeIndex       int
@@ -110,23 +107,20 @@ const quickStateShellCmd = `echo BT=$(settings get global bluetooth_on 2>/dev/nu
 	`echo LP=$(settings get global low_power 2>/dev/null); ` +
 	`echo DND=$(settings get global zen_mode 2>/dev/null); ` +
 	`echo ROT=$(settings get system accelerometer_rotation 2>/dev/null); ` +
-	`echo BM=$(settings get system screen_brightness_mode 2>/dev/null); ` +
-	`echo BF=$(settings get system screen_brightness_float 2>/dev/null); ` +
-	`echo BI=$(settings get system screen_brightness 2>/dev/null); ` +
 	`echo ---BAT---; dumpsys battery; ` +
 	`echo ---VOL---; cmd media_session volume --stream 3 --get 2>/dev/null; ` +
 	`echo ---AUD---; dumpsys audio 2>/dev/null | sed -n '/- STREAM_MUSIC:/,/^$/p'; ` +
 	deviceDispPowerShellCmd + `; ` +
 	deviceTrustWinShellCmd
 
-// QueryDeviceQuickState fetches battery, DND, Bluetooth, power saver, rotation, brightness, and volume in one ADB call.
+// QueryDeviceQuickState fetches battery, DND, Bluetooth, power saver, rotation, and volume in one ADB call.
 func QueryDeviceQuickState(ctx context.Context, p *paths.Paths, serial string) (DeviceQuickState, error) {
 	res, err := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", quickStateShellCmd)...)
 	if err != nil {
-		return DeviceQuickState{BatteryLevel: -1, BrightnessPct: -1, VolumePct: -1, VolumeIndex: -1}, err
+		return DeviceQuickState{BatteryLevel: -1, VolumePct: -1, VolumeIndex: -1}, err
 	}
 	if res.ExitCode != 0 && strings.TrimSpace(res.Output) == "" {
-		return DeviceQuickState{BatteryLevel: -1, BrightnessPct: -1, VolumePct: -1, VolumeIndex: -1}, errors.New("读取设备快捷状态失败。")
+		return DeviceQuickState{BatteryLevel: -1, VolumePct: -1, VolumeIndex: -1}, errors.New("读取设备快捷状态失败。")
 	}
 	return ParseDeviceQuickStateOutput(res.Output), nil
 }
@@ -134,10 +128,9 @@ func QueryDeviceQuickState(ctx context.Context, p *paths.Paths, serial string) (
 // ParseDeviceQuickStateOutput parses the combined settings, `dumpsys battery`, and media volume stdout.
 func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 	st := DeviceQuickState{
-		BatteryLevel:  -1,
-		BrightnessPct: -1,
-		VolumePct:     -1,
-		VolumeIndex:   -1,
+		BatteryLevel: -1,
+		VolumePct:    -1,
+		VolumeIndex:  -1,
 	}
 	var (
 		section   = "kv"
@@ -147,10 +140,8 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 		batStatus int
 		acPow     bool
 		usbPow    bool
-		wlPow     bool
-		hasIntBri bool
-		intBriVal int
-		hasVol    bool
+		wlPow  bool
+		hasVol bool
 		volCur    int
 		volMin    int
 		volMax    int
@@ -219,19 +210,6 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 				}
 			case "ROT":
 				st.AutoRotateEnabled = val == "1"
-			case "BM":
-				st.AutoBrightness = val == "1"
-			case "BF":
-				if f, err := strconv.ParseFloat(val, 64); err == nil && f >= 0 && f <= 1 {
-					st.HasFloatBright = true
-					pct := int(math.Round(f * 100))
-					st.BrightnessPct = clampInt(pct, 5, 100)
-				}
-			case "BI":
-				if n, err := strconv.Atoi(val); err == nil && n >= 0 {
-					hasIntBri = true
-					intBriVal = n
-				}
 			}
 
 		case "bat":
@@ -331,16 +309,6 @@ func ParseDeviceQuickStateOutput(output string) DeviceQuickState {
 		st.DeviceLocked = locked
 	}
 
-	if !st.HasFloatBright && hasIntBri {
-		var pct int
-		if intBriVal > 255 {
-			pct = int(math.Round(float64(intBriVal) / 4095.0 * 100.0))
-		} else {
-			pct = int(math.Round(float64(intBriVal) / 255.0 * 100.0))
-		}
-		st.BrightnessPct = clampInt(pct, 5, 100)
-	}
-
 	if hasLevel && batScale > 0 {
 		pct := batLevel * 100 / batScale
 		st.BatteryKnown = true
@@ -422,18 +390,6 @@ func parseMediaSessionVolumeLine(line string) (cur, minV, maxV int, ok bool) {
 	return cur, minV, maxV, true
 }
 
-// ErrVolumeControlRejected reports that Android AudioService ignored background volume writes.
-var ErrVolumeControlRejected = errors.New("设备拦截了后台音量调节（请点亮屏幕或播放媒体后重试）")
-
-// VolumeWriteResult captures the verified device media volume state after a write.
-type VolumeWriteResult struct {
-	VolumeKnown bool
-	VolumePct   int
-	VolumeIndex int
-	VolumeMin   int
-	VolumeMax   int
-}
-
 // VolumeStepPlan describes a batched hardware volume key fallback sequence.
 type VolumeStepPlan struct {
 	KeyCode string
@@ -458,76 +414,6 @@ func VolumeStepUnit(volMin, volMax int) int {
 		return 1
 	}
 	return max(1, int(math.Round(float64(span)/15.0)))
-}
-
-// VolumeNativeSteps returns the discrete hardware volume step count across [volMin..volMax].
-func VolumeNativeSteps(volMin, volMax int) int {
-	if volMax <= volMin {
-		return 15
-	}
-	unit := VolumeStepUnit(volMin, volMax)
-	return max(1, int(math.Round(float64(volMax-volMin)/float64(unit))))
-}
-
-// VolumePctForIndex converts a raw stream index within [volMin..volMax] into a clamped 0..100 percentage.
-func VolumePctForIndex(idx, volMin, volMax int) int {
-	if volMax <= volMin {
-		return 0
-	}
-	clamped := clampInt(idx, volMin, volMax)
-	return clampInt(int(math.Round(float64(clamped-volMin)/float64(volMax-volMin)*100.0)), 0, 100)
-}
-
-// VolumeIndexForPct maps a 0..100 volume percentage onto the device stream's [volMin..volMax] index range.
-func VolumeIndexForPct(pct, volMin, volMax int) int {
-	if volMax <= volMin {
-		volMin = 0
-		volMax = 15
-	}
-	clampedPct := clampInt(pct, 0, 100)
-	idx := volMin + int(math.Round(float64(clampedPct)/100.0*float64(volMax-volMin)))
-	return clampInt(idx, volMin, volMax)
-}
-
-// VolumeLevelForIndex converts a raw stream index within [volMin..volMax] into a discrete 0..steps level.
-func VolumeLevelForIndex(idx, volMin, volMax int) int {
-	if volMax <= volMin {
-		volMin = 0
-		volMax = 15
-	}
-	steps := VolumeNativeSteps(volMin, volMax)
-	clamped := clampInt(idx, volMin, volMax)
-	if clamped <= volMin {
-		return 0
-	}
-	if clamped >= volMax {
-		return steps
-	}
-	unit := VolumeStepUnit(volMin, volMax)
-	return clampInt(int(math.Round(float64(clamped-volMin)/float64(unit))), 0, steps)
-}
-
-// VolumeIndexForLevel maps a discrete 0..steps volume level onto the device stream's [volMin..volMax] range.
-func VolumeIndexForLevel(level, volMin, volMax int) int {
-	if volMax <= volMin {
-		volMin = 0
-		volMax = 15
-	}
-	steps := VolumeNativeSteps(volMin, volMax)
-	clamped := clampInt(level, 0, steps)
-	if clamped <= 0 {
-		return volMin
-	}
-	if clamped >= steps {
-		return volMax
-	}
-	unit := VolumeStepUnit(volMin, volMax)
-	return clampInt(volMin+clamped*unit, volMin, volMax)
-}
-
-// VolumePctForLevel converts a discrete 0..steps volume level into a clamped 0..100 percentage.
-func VolumePctForLevel(level, volMin, volMax int) int {
-	return VolumePctForIndex(VolumeIndexForLevel(level, volMin, volMax), volMin, volMax)
 }
 
 // ComputeVolumeKeySteps plans a batched KEYCODE_VOLUME_UP/DOWN keyevent sequence when direct set is ignored.
@@ -568,110 +454,6 @@ func ComputeVolumeKeySteps(curIdx, targetIdx, volMin, volMax int) VolumeStepPlan
 		return VolumeStepPlan{}
 	}
 	return VolumeStepPlan{KeyCode: key, Count: count}
-}
-
-// SetMediaVolumePct sets Android media stream (STREAM_MUSIC=3) volume by percentage,
-// verifies readback, and falls back to batched volume key events if OEM hardening ignores `--set`.
-func SetMediaVolumePct(ctx context.Context, p *paths.Paths, serial string, pct, volMin, volMax int) (VolumeWriteResult, error) {
-	initialTarget := VolumeIndexForPct(pct, volMin, volMax)
-	return setMediaVolumeTarget(ctx, p, serial, initialTarget, func(gotMin, gotMax int) int {
-		return VolumeIndexForPct(pct, gotMin, gotMax)
-	})
-}
-
-// SetMediaVolumeLevel sets Android media stream (STREAM_MUSIC=3) volume by native discrete level,
-// verifies readback, and falls back to batched volume key events if OEM hardening ignores `--set`.
-func SetMediaVolumeLevel(ctx context.Context, p *paths.Paths, serial string, level, volMin, volMax int) (VolumeWriteResult, error) {
-	initialTarget := VolumeIndexForLevel(level, volMin, volMax)
-	return setMediaVolumeTarget(ctx, p, serial, initialTarget, func(gotMin, gotMax int) int {
-		return VolumeIndexForLevel(level, gotMin, gotMax)
-	})
-}
-
-func setMediaVolumeTarget(
-	ctx context.Context,
-	p *paths.Paths,
-	serial string,
-	initialTarget int,
-	resolveTarget func(gotMin, gotMax int) int,
-) (VolumeWriteResult, error) {
-	setCmd := fmt.Sprintf("cmd media_session volume --stream 3 --set %d >/dev/null 2>&1; cmd media_session volume --stream 3 --get 2>/dev/null", initialTarget)
-	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", setCmd)...)
-	if err != nil {
-		return VolumeWriteResult{}, err
-	}
-
-	curIdx, gotMin, gotMax, ok := ParseMediaSessionVolumeOutput(res.Output)
-	if !ok {
-		if res.ExitCode != 0 {
-			return VolumeWriteResult{}, errors.New("调节音量失败。")
-		}
-		return VolumeWriteResult{}, nil
-	}
-
-	targetIdx := resolveTarget(gotMin, gotMax)
-	if targetIdx != initialTarget {
-		retryCmd := fmt.Sprintf("cmd media_session volume --stream 3 --set %d >/dev/null 2>&1; cmd media_session volume --stream 3 --get 2>/dev/null", targetIdx)
-		resRetry, errRetry := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", retryCmd)...)
-		if errRetry != nil {
-			return VolumeWriteResult{}, errRetry
-		}
-		if cur2, min2, max2, ok2 := ParseMediaSessionVolumeOutput(resRetry.Output); ok2 {
-			curIdx, gotMin, gotMax = cur2, min2, max2
-			targetIdx = resolveTarget(gotMin, gotMax)
-		}
-	}
-
-	tol := (VolumeStepUnit(gotMin, gotMax) - 1) / 2
-	diff := curIdx - targetIdx
-	if diff < 0 {
-		diff = -diff
-	}
-	if diff <= tol {
-		return VolumeWriteResult{
-			VolumeKnown: true,
-			VolumePct:   VolumePctForIndex(curIdx, gotMin, gotMax),
-			VolumeIndex: curIdx,
-			VolumeMin:   gotMin,
-			VolumeMax:   gotMax,
-		}, nil
-	}
-
-	plan := ComputeVolumeKeySteps(curIdx, targetIdx, gotMin, gotMax)
-	if plan.Count == 0 {
-		return VolumeWriteResult{
-			VolumeKnown: true,
-			VolumePct:   VolumePctForIndex(curIdx, gotMin, gotMax),
-			VolumeIndex: curIdx,
-			VolumeMin:   gotMin,
-			VolumeMax:   gotMax,
-		}, nil
-	}
-
-	keyCmd := "input keyevent" + strings.Repeat(" "+plan.KeyCode, plan.Count) + " >/dev/null 2>&1; cmd media_session volume --stream 3 --get 2>/dev/null"
-	res2, err2 := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", keyCmd)...)
-	if err2 != nil {
-		return VolumeWriteResult{}, err2
-	}
-	afterIdx, afterMin, afterMax, ok2 := ParseMediaSessionVolumeOutput(res2.Output)
-	if !ok2 {
-		if res2.ExitCode != 0 {
-			return VolumeWriteResult{}, errors.New("调节音量失败。")
-		}
-		return VolumeWriteResult{}, nil
-	}
-
-	final := VolumeWriteResult{
-		VolumeKnown: true,
-		VolumePct:   VolumePctForIndex(afterIdx, afterMin, afterMax),
-		VolumeIndex: afterIdx,
-		VolumeMin:   afterMin,
-		VolumeMax:   afterMax,
-	}
-	if afterIdx == curIdx {
-		return final, ErrVolumeControlRejected
-	}
-	return final, nil
 }
 
 // RemoteSubmixStreamState captures the parsed STREAM_MUSIC status for scrcpy remote_submix detection.
@@ -923,36 +705,6 @@ func SetAutoRotateEnabled(ctx context.Context, p *paths.Paths, serial string, en
 		val = "1"
 	}
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "切换自动旋转失败。", "settings", "put", "system", "accelerometer_rotation", val)
-}
-
-// SetAutoBrightnessEnabled enables (`1`) or disables (`0`) adaptive screen brightness mode.
-func SetAutoBrightnessEnabled(ctx context.Context, p *paths.Paths, serial string, enabled bool) error {
-	val := "0"
-	if enabled {
-		val = "1"
-	}
-	return runADBShellAction(ctx, p, serial, 4*time.Second, "切换自动亮度失败。", "settings", "put", "system", "screen_brightness_mode", val)
-}
-
-// SetBrightnessPct switches brightness to manual and sets screen brightness percentage (`5..100`).
-func SetBrightnessPct(ctx context.Context, p *paths.Paths, serial string, pct int, hasFloat bool) error {
-	clamped := clampInt(pct, 5, 100)
-	intVal := clampInt(int(math.Round(float64(clamped)/100.0*255.0)), 1, 255)
-	var cmd string
-	if hasFloat {
-		floatVal := fmt.Sprintf("%.4f", float64(clamped)/100.0)
-		cmd = fmt.Sprintf(
-			"settings put system screen_brightness_mode 0; settings put system screen_brightness_float %s; settings put system screen_brightness %d",
-			floatVal,
-			intVal,
-		)
-	} else {
-		cmd = fmt.Sprintf(
-			"settings put system screen_brightness_mode 0; settings put system screen_brightness %d",
-			intVal,
-		)
-	}
-	return runADBShellAction(ctx, p, serial, 4*time.Second, "调节屏幕亮度失败。", cmd)
 }
 
 const displayPowerUnlockGuardShell = `w=$(dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='); ` +

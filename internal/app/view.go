@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -791,167 +790,6 @@ func (a *App) renderDevicePopover(panel ui.Element) {
 	a.renderControlCenterContent(func() { a.DismissMainPopover() })
 }
 
-var discreteLevelSteps = []int{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}
-
-func isDiscreteLevelFilled(curPct, level, minNonZero int) bool {
-	if curPct <= 0 {
-		return false
-	}
-	if level == 10 && minNonZero > 0 && curPct >= minNonZero {
-		return true
-	}
-	return curPct >= level-4
-}
-
-func renderNativeVolumeStepperRow(
-	volStepsMemo *ui.Memo[int],
-	curLevel func() int,
-	disabled func() bool,
-	onStep func(int),
-	onSetLevel func(int),
-) {
-	ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(4)).Children(func() {
-		ui.ButtonBase().
-			Label("降低媒体音量").
-			Tooltip("降低媒体音量").
-			Disabled(func() bool { return disabled() || curLevel() <= 0 }).
-			Style(discreteStepBtnStyle).
-			OnClick(func() { onStep(-1) }).
-			Children(func() {
-				ui.Icon(icoMinus).Style(s.Width(11), s.Height(11))
-			})
-
-		ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-			ui.DynamicOn(volStepsMemo.Get, func(steps int) {
-				gap := float32(2)
-				if steps > 20 {
-					gap = 1
-				}
-				ui.Box().Label("媒体音量").Style(s.Width(s.Fill), s.Columns(s.Repeat(steps, s.Fr(1))), s.Gap(gap)).Children(func() {
-					for i := 1; i <= steps; i++ {
-						lvl := i
-						segLabel := fmt.Sprintf("媒体音量 %d/%d", lvl, steps)
-						segTip := fmt.Sprintf("媒体音量 %d/%d (%d%%)", lvl, steps, scrcpy.VolumePctForLevel(lvl, 0, steps))
-						ui.ButtonBase().
-							Label(segLabel).
-							Tooltip(segTip).
-							Disabled(disabled).
-							Style(discreteSegmentHitStyle).
-							OnClick(func() { onSetLevel(lvl) }).
-							Children(func() {
-								ui.Box().Style(s.Dynamic(func() s.Attr {
-									if curLevel() >= lvl {
-										return discreteBarFilledStyle
-									}
-									return discreteBarEmptyStyle
-								}))
-							})
-					}
-				})
-			})
-		})
-
-		ui.ButtonBase().
-			Label("提高媒体音量").
-			Tooltip("提高媒体音量").
-			Disabled(func() bool { return disabled() || curLevel() >= volStepsMemo.Get() }).
-			Style(discreteStepBtnStyle).
-			OnClick(func() { onStep(1) }).
-			Children(func() {
-				ui.Icon(icoPlus).Style(s.Width(11), s.Height(11))
-			})
-	})
-}
-
-func renderDiscreteStepperRow(
-	namePrefix, decLabel, incLabel string,
-	minPct, minNonZero int,
-	currentPct func() int,
-	disabled func() bool,
-	onStep func(int),
-	onSet func(int),
-	filledStyle s.Attr,
-) {
-	ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(4)).Children(func() {
-		ui.ButtonBase().
-			Label(decLabel).
-			Tooltip(decLabel).
-			Disabled(func() bool { return disabled() || currentPct() <= minPct }).
-			Style(discreteStepBtnStyle).
-			OnClick(func() { onStep(-1) }).
-			Children(func() {
-				ui.Icon(icoMinus).Style(s.Width(11), s.Height(11))
-			})
-
-		ui.Box().Label(namePrefix).Style(s.Grow(1), s.MinWidth(0), s.Columns(s.Repeat(10, s.Fr(1))), s.Gap(2.5)).Children(func() {
-			for _, lvl := range discreteLevelSteps {
-				level := lvl
-				segLabel := fmt.Sprintf("%s %d%%", namePrefix, level)
-				ui.ButtonBase().
-					Label(segLabel).
-					Tooltip(segLabel).
-					Disabled(disabled).
-					Style(discreteSegmentHitStyle).
-					OnClick(func() { onSet(level) }).
-					Children(func() {
-						ui.Box().Style(s.Dynamic(func() s.Attr {
-							if isDiscreteLevelFilled(currentPct(), level, minNonZero) {
-								return filledStyle
-							}
-							return discreteBarEmptyStyle
-						}))
-					})
-			}
-		})
-
-		ui.ButtonBase().
-			Label(incLabel).
-			Tooltip(incLabel).
-			Disabled(func() bool { return disabled() || currentPct() >= 100 }).
-			Style(discreteStepBtnStyle).
-			OnClick(func() { onStep(1) }).
-			Children(func() {
-				ui.Icon(icoPlus).Style(s.Width(11), s.Height(11))
-			})
-	})
-}
-
-func renderCastVolumeSliderRow(
-	sliderSig *ui.Signal[float64],
-	currentPct func() int,
-	onStep func(int),
-	onSet func(int),
-) {
-	ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(4)).Children(func() {
-		ui.ButtonBase().
-			Label("降低投屏音量").
-			Tooltip("降低投屏音量").
-			Disabled(func() bool { return currentPct() <= 0 }).
-			Style(discreteStepBtnStyle).
-			OnClick(func() { onStep(-1) }).
-			Children(func() {
-				ui.Icon(icoMinus).Style(s.Width(11), s.Height(11))
-			})
-
-		ui.StepSlider(sliderSig, 0, 100, castVolumeStepPct).
-			Label("投屏音量").
-			Style(s.Grow(1), s.MinWidth(0)).
-			OnChange(func() {
-				onSet(int(math.Round(sliderSig.Peek())))
-			})
-
-		ui.ButtonBase().
-			Label("提高投屏音量").
-			Tooltip("提高投屏音量").
-			Disabled(func() bool { return currentPct() >= 100 }).
-			Style(discreteStepBtnStyle).
-			OnClick(func() { onStep(1) }).
-			Children(func() {
-				ui.Icon(icoPlus).Style(s.Width(11), s.Height(11))
-			})
-	})
-}
-
 func (a *App) renderControlCenterContent(onDismiss func()) {
 	dismiss := func() {
 		if onDismiss != nil {
@@ -1237,14 +1075,6 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 		return out
 	}, notifDisplayEqual)
 
-	volStepsMemo := ui.NewMemo(func() int {
-		qs := a.quickState.Get()
-		if qs.VolumeKnown && qs.VolumeMax > qs.VolumeMin {
-			return scrcpy.VolumeNativeSteps(qs.VolumeMin, qs.VolumeMax)
-		}
-		return 15
-	})
-
 	ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(10, 14, 12, 14)).Children(func() {
 			ui.TabPanels(a.controlCenterTab,
@@ -1410,18 +1240,8 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 								})
 						})
 
-						ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(3, s.Fr(1))), s.Gap(6)).Children(func() {
-							ui.ButtonBase().
-								Label("立即锁屏休眠").
-								Tooltip("锁屏并休眠手机").
-								Disabled(func() bool { return !isConnected() }).
-								Style(popoverSubBtnStyle).
-								OnClick(func() { a.SleepDeviceAsync() }).
-								Children(func() {
-									ui.Icon(icoPower).Style(s.Width(13), s.Height(13))
-									ui.Text("锁屏休眠").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
-								})
-
+						// Group 2 (Middle — 2x2 Quick Actions)
+						ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(7)).Children(func() {
 							ui.ButtonBase().
 								Label("截屏复制到剪贴板").
 								Tooltip("截屏并复制到剪贴板").
@@ -1445,231 +1265,6 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 									ui.Icon(icoMonitor).Style(s.Width(12), s.Height(12))
 									ui.Text("息屏镜像").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
 								})
-						})
-
-						// Group 2 (Middle — Brightness, Volume & Media)
-						curBright := func() int {
-							pct := a.quickState.Get().BrightnessPct
-							if pct < 0 {
-								return 50
-							}
-							return pct
-						}
-						ui.Row().Style(discreteControlCardStyle).Children(func() {
-							ui.Box().Tooltip("屏幕亮度").Style(
-								s.Width(24),
-								s.Height(24),
-								s.Radius(7),
-								s.Align(s.Center),
-								s.Justify(s.Center),
-								s.NoShrink(true),
-								s.Background(brightnessSoftBg),
-								s.TextColor(brightnessSoftText),
-							).Children(func() {
-								ui.Icon(icoSun).Style(s.Width(13), s.Height(13))
-							})
-
-							renderDiscreteStepperRow(
-								"屏幕亮度",
-								"降低屏幕亮度",
-								"提高屏幕亮度",
-								5,
-								5,
-								curBright,
-								func() bool { return !isConnected() },
-								a.StepBrightness,
-								a.ScheduleSetBrightness,
-								discreteBarBrightnessFilledStyle,
-							)
-
-							ui.Text(func() string {
-								return fmt.Sprintf("%d%%", curBright())
-							}).Style(s.Width(36), s.TextAlign(s.End), s.SingleLine(true), s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.NoShrink(true), tabularNumStyle)
-
-							ui.ButtonBase().
-								Label("自动亮度").
-								Tooltip("自动亮度").
-								Disabled(func() bool { return !isConnected() }).
-								Style(s.Dynamic(func() s.Attr {
-									if a.quickState.Get().AutoBrightness {
-										return presetChipActiveStyle
-									}
-									return presetChipStyle
-								})).
-								OnClick(func() { a.ToggleAutoBrightnessAsync() }).
-								Children(func() {
-									ui.Text("自动")
-								})
-						})
-
-						// Single-row symmetrical Media Volume bar + Mute chip (switches to Windows scrcpy per-app volume while casting audio)
-						curVolLevel := func() int {
-							qs := a.quickState.Get()
-							if qs.VolumeMuted || !qs.VolumeKnown {
-								return 0
-							}
-							return scrcpy.VolumeLevelForIndex(qs.VolumeIndex, qs.VolumeMin, qs.VolumeMax)
-						}
-						curCastVolPct := func() int {
-							if a.castAudioMutedSig.Get() {
-								return 0
-							}
-							return a.castAudioPctSig.Get()
-						}
-						isVolZeroOrMuted := func() bool {
-							if a.castAudioActive.Get() {
-								return curCastVolPct() <= 0
-							}
-							qs := a.quickState.Get()
-							return qs.VolumeMuted || (qs.VolumeKnown && curVolLevel() == 0)
-						}
-						ui.Row().Style(discreteControlCardStyle).Children(func() {
-							ui.Box().Tooltip(func() string {
-								if a.castAudioActive.Get() {
-									return "投屏窗口独立音量（手机通道已 100% 直通）"
-								}
-								return "媒体音量"
-							}).Style(
-								s.Width(24),
-								s.Height(24),
-								s.Radius(7),
-								s.Align(s.Center),
-								s.Justify(s.Center),
-								s.NoShrink(true),
-								s.Dynamic(func() s.Attr {
-									if isVolZeroOrMuted() {
-										return s.Of(s.Background(bannerWarnBg), s.TextColor(bannerWarnText))
-									}
-									return s.Of(s.Background(accentSoftBg), s.TextColor(accentSoftText))
-								}),
-							).Children(func() {
-								ui.Icon(func() *ui.SVG {
-									if a.castAudioActive.Get() {
-										pct := curCastVolPct()
-										if pct <= 0 {
-											return icoVolumeMute
-										}
-										if pct < 50 {
-											return icoVolumeDown
-										}
-										return icoVolumeUp
-									}
-									qs := a.quickState.Get()
-									lvl := curVolLevel()
-									steps := volStepsMemo.Get()
-									if qs.VolumeMuted || (qs.VolumeKnown && lvl == 0) {
-										return icoVolumeMute
-									}
-									if qs.VolumeKnown && lvl*2 < steps {
-										return icoVolumeDown
-									}
-									return icoVolumeUp
-								}).Style(s.Width(13), s.Height(13))
-							})
-
-							ui.Show(a.castAudioActive, func() {
-								ui.Box().
-									Style(
-										s.Padding(2, 5),
-										s.Radius(5),
-										s.Background(activeBg),
-										s.BorderWidth(1),
-										s.BorderColor(accentSoftBorder),
-										s.NoShrink(true),
-									).
-									Children(func() {
-										ui.Text("投屏").Style(s.FontSize(10), s.FontWeight(s.Semibold), s.TextColor(activeTxt), s.SingleLine(true))
-									})
-							})
-
-							ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
-								ui.DynamicOn(a.castAudioActive.Get, func(castActive bool) {
-									if castActive {
-										renderCastVolumeSliderRow(
-											a.castAudioSliderSig,
-											curCastVolPct,
-											a.StepVolume,
-											a.SetCastAudioPct,
-										)
-										return
-									}
-									renderNativeVolumeStepperRow(
-										volStepsMemo,
-										curVolLevel,
-										func() bool { return !isConnected() },
-										a.StepVolume,
-										a.ScheduleSetVolumeLevel,
-									)
-								})
-							})
-
-							ui.Text(func() string {
-								if a.castAudioActive.Get() {
-									return fmt.Sprintf("%d%%", curCastVolPct())
-								}
-								qs := a.quickState.Get()
-								steps := volStepsMemo.Get()
-								if qs.VolumeMuted {
-									return fmt.Sprintf("0/%d", steps)
-								}
-								if qs.VolumeKnown {
-									return fmt.Sprintf("%d/%d", curVolLevel(), steps)
-								}
-								return "--"
-							}).Style(
-								s.Width(36),
-								s.TextAlign(s.End),
-								s.SingleLine(true),
-								s.FontSize(11.5),
-								s.FontWeight(s.Medium),
-								tabularNumStyle,
-								s.TextColor(func() s.Color {
-									if isVolZeroOrMuted() {
-										return bannerWarnText
-									}
-									return s.Palette.TextMuted
-								}),
-								s.NoShrink(true),
-							)
-
-							ui.ButtonBase().
-								Label("静音 / 取消静音").
-								Tooltip(func() string {
-									if a.castAudioActive.Get() {
-										if isVolZeroOrMuted() {
-											return "取消投屏静音"
-										}
-										return "静音投屏窗口"
-									}
-									if isVolZeroOrMuted() {
-										return "取消静音"
-									}
-									return "静音"
-								}).
-								Disabled(func() bool { return !a.castAudioActive.Get() && !isConnected() }).
-								Style(s.Dynamic(func() s.Attr {
-									if isVolZeroOrMuted() {
-										return presetChipWarnActiveStyle
-									}
-									return presetChipStyle
-								})).
-								OnClick(func() { a.ToggleMuteAsync() }).
-								Children(func() {
-									ui.Text("静音")
-								})
-						})
-
-						ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(7)).Children(func() {
-							ui.ButtonBase().
-								Label("播放 / 暂停").
-								Tooltip("媒体播放 / 暂停").
-								Disabled(func() bool { return !isConnected() }).
-								Style(popoverSubBtnStyle).
-								OnClick(func() { a.MediaPlayPauseAsync() }).
-								Children(func() {
-									ui.Icon(icoPlayPause).Style(s.Width(13), s.Height(13))
-									ui.Text("播放/暂停").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
-								})
 
 							ui.ButtonBase().
 								Label("快捷设置").
@@ -1683,6 +1278,17 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 								Children(func() {
 									ui.Icon(icoSliders).Style(s.Width(12), s.Height(12))
 									ui.Text("主屏设置").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
+								})
+
+							ui.ButtonBase().
+								Label("立即锁屏休眠").
+								Tooltip("锁屏并休眠手机").
+								Disabled(func() bool { return !isConnected() }).
+								Style(popoverSubBtnStyle).
+								OnClick(func() { a.SleepDeviceAsync() }).
+								Children(func() {
+									ui.Icon(icoPower).Style(s.Width(13), s.Height(13))
+									ui.Text("锁屏休眠").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.SingleLine(true))
 								})
 						})
 
@@ -2522,6 +2128,9 @@ func (a *App) renderContextBanner() {
 		if dev.State == scrcpy.StateDisconnected && len(dev.MDNSServices) > 0 {
 			return "mdns"
 		}
+		if a.permHint.Get() != nil {
+			return "perm-blocked"
+		}
 		return ""
 	})
 	mdnsAddr := ui.NewMemo(func() string {
@@ -2588,6 +2197,37 @@ func (a *App) renderContextBanner() {
 								a.ConnectWirelessAsync(addr)
 							}
 						})
+					})
+				case "perm-blocked":
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(9, 12),
+						s.Gap(8),
+						s.Align(s.Center),
+						s.Radius(10),
+						s.Background(bannerWarnBg),
+						s.BorderWidth(1),
+						s.BorderColor(bannerWarnBorder),
+					).Children(func() {
+						ui.Icon(icoShield).Style(s.Width(15), s.Height(15), s.TextColor(bannerWarnText), s.NoShrink(true))
+						ui.Text(func() string {
+							label := "当前应用"
+							if h := a.permHint.Get(); h != nil && strings.TrimSpace(h.Label) != "" {
+								label = h.Label
+							}
+							return "「" + label + "」页内跳转被系统拦截，需开启「后台弹出界面」权限"
+						}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(bannerWarnText), s.SingleLine(true))
+						ui.PrimaryButton("去开权限").
+							Style(primarySmallBtnStyle).
+							OnClick(func() { a.AcceptActivityBlockedHint() })
+						ui.ButtonBase().
+							Label("关闭权限提示").
+							Tooltip("关闭提示").
+							Style(taskIconBtnStyle).
+							OnClick(func() { a.DismissActivityBlockedHint() }).
+							Children(func() {
+								ui.Icon(icoX).Style(s.Width(13), s.Height(13))
+							})
 					})
 				}
 			})
@@ -2952,6 +2592,11 @@ func (a *App) buildCardMenu(m *ui.Menu, card AppCard) {
 			})
 		}
 	}).Icon(micoWindow)
+	if scrcpy.IsValidPackageName(pkg) {
+		m.Item("应用权限").Icon(micoShield).OnClick(func() {
+			a.OpenAppPermissions(pkg, label)
+		})
+	}
 	m.Item("编辑应用...").Icon(micoEdit).OnClick(func() {
 		copyCard := card
 		a.editingCard.Set(&copyCard)

@@ -299,7 +299,10 @@ func ComputeTiledWindowRects(work ScreenRect, items []TileWindowInput, gap int) 
 
 // BuildAppWindowOptions derives post-launch window placement and DWM title bar options for an app launch.
 func BuildAppWindowOptions(d config.DefaultsConfig, app config.AppEntry) WindowAdjustOptions {
-	extra := SplitArgs(app.ExtraArgs)
+	return buildWindowOptionsForDisplay(d, BuildAppUserModelID(app.Package, false), app.Display, SplitArgs(app.ExtraArgs))
+}
+
+func buildWindowOptionsForDisplay(d config.DefaultsConfig, appUserModelID, rawDisplay string, extra []string) WindowAdjustOptions {
 	fullscreen := hasArgFlag(extra, "-f", "--fullscreen")
 	borderless := hasArgFlag(extra, "--window-borderless")
 	hasManualGeom := hasArgFlag(extra, "--window-x", "--window-y", "--window-width", "--window-height")
@@ -309,14 +312,14 @@ func BuildAppWindowOptions(d config.DefaultsConfig, app config.AppEntry) WindowA
 		LauncherTheme:  d.Theme,
 		Fullscreen:     fullscreen,
 		Borderless:     borderless,
-		AppUserModelID: BuildAppUserModelID(app.Package, false),
+		AppUserModelID: appUserModelID,
 	}
 
 	if fullscreen || hasManualGeom {
 		return opts
 	}
 
-	disp := strings.TrimSpace(app.Display)
+	disp := strings.TrimSpace(rawDisplay)
 	if disp == "" {
 		disp = strings.TrimSpace(d.Display)
 	}

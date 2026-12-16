@@ -220,8 +220,6 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 	qs := a.lastQuickState
 	floatMode := normalizeFloatingBarMode(a.cfg.Defaults.FloatingBarMode)
 	sessions := append([]RunningSession(nil), a.sessions...)
-	_, castAudio := a.activeAudioOwnerPIDsLocked(a.selectedSerial)
-	castMuted := a.castAudioMuted || a.castAudioPct <= 0
 	a.mu.Unlock()
 	connected := dev.State == scrcpy.StateConnected
 	deviceLocked := a.deviceLocked.Peek()
@@ -259,19 +257,6 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 			Icon:    micoLayers,
 			Submenu: taskSub,
 		}, mygo.Separator())
-	}
-
-	muteLabel := "静音"
-	volDownLabel := "音量 -"
-	volUpLabel := "音量 +"
-	volChecked := qs.VolumeMuted
-	volDisabled := !connected
-	if castAudio {
-		muteLabel = "投屏静音"
-		volDownLabel = "投屏音量 -"
-		volUpLabel = "投屏音量 +"
-		volChecked = castMuted
-		volDisabled = false
 	}
 
 	items = append(items,
@@ -342,36 +327,6 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 					},
 				},
 				mygo.Separator(),
-				{
-					Label:    muteLabel,
-					Type:     mygo.MenuItemCheckbox,
-					Checked:  volChecked,
-					Disabled: volDisabled,
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						a.ToggleMuteAsync()
-					},
-				},
-				{
-					Label:    volDownLabel,
-					Disabled: volDisabled,
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						a.AdjustVolumeAsync(-1)
-					},
-				},
-				{
-					Label:    volUpLabel,
-					Disabled: volDisabled,
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						a.AdjustVolumeAsync(1)
-					},
-				},
-				{
-					Label:    "播放 / 暂停",
-					Disabled: !connected,
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						a.MediaPlayPauseAsync()
-					},
-				},
 				{
 					Label:    "物理息屏",
 					Icon:     micoMoon,

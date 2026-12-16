@@ -605,25 +605,6 @@ func SetDNDEnabled(ctx context.Context, p *paths.Paths, serial string, enabled b
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "切换勿扰模式失败。", "cmd", "notification", "set_dnd", mode)
 }
 
-// AdjustVolume sends VOLUME_UP (delta > 0) or VOLUME_DOWN (delta < 0) key events.
-func AdjustVolume(ctx context.Context, p *paths.Paths, serial string, delta int) error {
-	key := "24"
-	if delta < 0 {
-		key = "25"
-	}
-	return runADBShellAction(ctx, p, serial, 4*time.Second, "调节音量失败。", "input", "keyevent", key)
-}
-
-// ToggleMute sends VOLUME_MUTE key event (164).
-func ToggleMute(ctx context.Context, p *paths.Paths, serial string) error {
-	return runADBShellAction(ctx, p, serial, 4*time.Second, "切换静音失败。", "input", "keyevent", "164")
-}
-
-// MediaPlayPause sends MEDIA_PLAY_PAUSE key event (85).
-func MediaPlayPause(ctx context.Context, p *paths.Paths, serial string) error {
-	return runADBShellAction(ctx, p, serial, 4*time.Second, "媒体控制失败。", "input", "keyevent", "85")
-}
-
 // SleepDevice sends idempotent KEYCODE_SLEEP (223) so it never wakes an already sleeping phone.
 func SleepDevice(ctx context.Context, p *paths.Paths, serial string) error {
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "发送锁屏休眠失败。", "input", "keyevent", "223")
