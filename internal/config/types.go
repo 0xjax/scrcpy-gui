@@ -32,6 +32,7 @@ type DefaultsConfig struct {
 	StopAppOnClose       bool   `json:"stopAppOnClose"`
 	ForwardNotifications bool   `json:"forwardNotifications"`
 	SilentNotifications  bool   `json:"silentNotifications"`
+	SyncMediaControls    bool   `json:"syncMediaControls"`
 	Theme                string `json:"theme"`
 	TitleBarTheme        string `json:"titleBarTheme"`
 	FloatingBarMode      string `json:"floatingBarMode,omitempty"`
@@ -72,6 +73,7 @@ func DefaultDefaults() DefaultsConfig {
 		StopAppOnClose:       false,
 		ForwardNotifications: true,
 		SilentNotifications:  false,
+		SyncMediaControls:    true,
 		Theme:                "system",
 		TitleBarTheme:        DefaultTitleBarTheme,
 		FloatingBarMode:      DefaultFloatingBarMode,

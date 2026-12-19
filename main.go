@@ -58,6 +58,7 @@ func main() {
 		a.StopKeepUnlocked(false)
 		a.DestroyFloatingBar()
 		a.StopDeviceMonitor()
+		a.CloseMediaSMTC()
 		a.DestroyTray()
 	})
 

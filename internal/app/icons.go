@@ -41,6 +41,7 @@ var (
 	icoBattery         = svgIcon(`<rect width="16" height="10" x="2" y="7" rx="2" ry="2"/><line x1="22" x2="22" y1="11" y2="13"/>`)
 	icoBatteryCharging = svgIcon(`<path d="M15 7h1a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-2"/><path d="M6 7H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h1"/><path d="m11 7-3 5h4l-3 5"/><line x1="22" x2="22" y1="11" y2="13"/>`)
 	icoVolumeMute      = svgIcon(`<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/>`)
+	icoHeadphones      = svgIcon(`<path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>`)
 	icoCamera          = svgIcon(`<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>`)
 	icoGripVertical    = svgIcon(`<circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/>`)
 	icoColumns         = svgIcon(`<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>`)
@@ -78,6 +79,7 @@ var (
 	// Native menu & tray template icons
 	micoPlay      = menuSVGIcon(icoPlay)
 	micoMute      = menuSVGIcon(icoVolumeMute)
+	micoHeadphones = menuSVGIcon(icoHeadphones)
 	micoMoon      = menuSVGIcon(icoMoon)
 	micoEdit      = menuSVGIcon(icoEdit)
 	micoDownload  = menuSVGIcon(icoDownload)

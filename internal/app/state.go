@@ -123,6 +123,7 @@ type App struct {
 
 	sessions                 []RunningSession
 	audioRelays              map[string]*audioRelaySession
+	audioBridgeSerial        string
 	nextSessionID            int64
 	pendingPermPkg           string
 	pendingPermLabel         string
@@ -199,6 +200,17 @@ type App struct {
 	notifWatchSerial  string
 	notifWatchForward bool
 
+	mediaSyncMu              sync.Mutex
+	mediaSMTC                *scrcpy.SMTCController
+	mediaWatchCancel         context.CancelFunc
+	mediaWatchSerial         string
+	mediaWatchHandle         *scrcpy.MediaWatchHandle
+	mediaIdleTimer           *time.Timer
+	mediaIdleTimeoutOverride time.Duration
+	mediaLastState           scrcpy.DeviceMediaState
+	mediaSyncHook            func(active bool, st scrcpy.DeviceMediaState)
+	mediaCommandHook         func(serial string, cmd scrcpy.MediaCommand, seekPosMs int64)
+
 	disableNativeLaunch           bool
 	disableDeviceActions          bool
 	trackMockSessions             bool
@@ -270,6 +282,7 @@ type App struct {
 	deviceLocked          *ui.Signal[bool]
 	keepUnlockedActive    *ui.Signal[bool]
 	keepUnlockedRemainMin *ui.Signal[int]
+	audioBridgeActive     *ui.Signal[bool]
 	permHint              *ui.Signal[*ActivityBlockedHint]
 	searchInput           ui.Element
 
@@ -421,6 +434,7 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 		deviceLocked:          ui.NewSignal(false),
 		keepUnlockedActive:    ui.NewSignal(false),
 		keepUnlockedRemainMin: ui.NewSignal(0),
+		audioBridgeActive:     ui.NewSignal(false),
 		permHint:              ui.NewSignalFunc[*ActivityBlockedHint](nil, activityBlockedHintEqual),
 		showAdd:               ui.NewSignal(false),
 		editingCard:          ui.NewSignal[*AppCard](nil),
@@ -1319,10 +1333,12 @@ func (a *App) SelectDevice(serial string) {
 	a.clearPackageOrientationCache()
 	a.hydrateRuntimeOrientationCache(scrcpy.DeviceCatalogKey(*chosen))
 	a.syncKeepUnlocked()
+	a.clearAudioBridgeForDeviceChange(chosen.Serial)
 	a.syncCastAudioStateOnMain()
 	if !disableActions {
 		a.RefreshQuickStateAsync()
 		a.ensureNotificationWatcher(true, chosen.Serial)
+		a.ensureMediaSyncWatcher(true, chosen.Serial)
 		go a.syncNotificationsBaselineAsync(chosen.Serial)
 		a.warmupBackgroundAppsAsync()
 		go a.SyncAppOrientationLocksAsync()
@@ -1425,6 +1441,7 @@ func (a *App) StopDeviceMonitor() {
 		close(stop)
 	}
 	a.ensureNotificationWatcher(false, "")
+	a.ensureMediaSyncWatcher(false, "")
 	a.catalogCancelMu.Lock()
 	if a.catalogCancel != nil {
 		a.catalogCancel()
@@ -1508,12 +1525,15 @@ func (a *App) RefreshDeviceAsync(force bool) {
 				a.applyNotificationsSnapshot(resolved.SelectedSerial, items, alreadyInit)
 			}
 			a.ensureNotificationWatcher(true, resolved.SelectedSerial)
+			a.ensureMediaSyncWatcher(true, resolved.SelectedSerial)
 			a.warmupBackgroundAppsAsync()
 			go a.SyncAppOrientationLocksAsync()
 			a.fetchMissingIconsAsync(nil, false)
 			go a.SyncAppCatalogAsync(false)
 		} else {
 			a.ensureNotificationWatcher(false, "")
+			a.ensureMediaSyncWatcher(false, "")
+			a.clearAudioBridgeForDeviceChange("")
 			a.applyQuickState(scrcpy.DeviceQuickState{BatteryLevel: -1, VolumePct: -1, VolumeIndex: -1})
 			a.post(func() {
 				a.physicalScreenOff.Set(false)
@@ -3587,12 +3607,77 @@ func (a *App) hasAnyAudioDemandLocked(serial string) bool {
 	if a.hasActiveAudioOwnerLocked(serial) {
 		return true
 	}
+	if a.audioBridgeSerial != "" && sameAudioDevice(a.audioBridgeSerial, serial) {
+		return true
+	}
 	for _, s := range a.sessions {
 		if s.WantsAudio && sameAudioDevice(s.Serial, serial) {
 			return true
 		}
 	}
 	return false
+}
+
+// ToggleAudioBridgeAsync toggles explicit standalone phone-to-PC audio forwarding for the active device.
+func (a *App) ToggleAudioBridgeAsync() {
+	a.mu.Lock()
+	active := a.audioBridgeSerial != ""
+	a.mu.Unlock()
+	a.SetAudioBridge(!active)
+}
+
+// SetAudioBridge explicitly enables or disables standalone phone-to-PC audio forwarding without requiring an open scrcpy window.
+func (a *App) SetAudioBridge(enabled bool) {
+	a.mu.Lock()
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := strings.TrimSpace(a.selectedSerial)
+	prevSerial := a.audioBridgeSerial
+	if enabled {
+		if !connected || serial == "" {
+			a.mu.Unlock()
+			a.setFooter("error", "请先连接手机后再开启电脑音频直通")
+			return
+		}
+		a.audioBridgeSerial = serial
+		a.mu.Unlock()
+		a.post(func() {
+			a.audioBridgeActive.Set(true)
+			a.updateTrayTooltip()
+		})
+		if prevSerial != "" && !sameAudioDevice(prevSerial, serial) {
+			a.reconcileAudioRelayForSerial(prevSerial)
+		}
+		a.reconcileAudioRelayForSerial(serial)
+		a.setFooter("info", "已开启电脑音频直通，手机声音持续输出到电脑")
+		return
+	}
+
+	a.audioBridgeSerial = ""
+	a.mu.Unlock()
+	a.post(func() {
+		a.audioBridgeActive.Set(false)
+		a.updateTrayTooltip()
+	})
+	if prevSerial != "" {
+		a.reconcileAudioRelayForSerial(prevSerial)
+		a.setFooter("info", "已关闭电脑音频直通，音频已归还手机")
+	}
+}
+
+func (a *App) clearAudioBridgeForDeviceChange(newSerial string) {
+	a.mu.Lock()
+	prev := a.audioBridgeSerial
+	if prev == "" || (newSerial != "" && sameAudioDevice(prev, newSerial)) {
+		a.mu.Unlock()
+		return
+	}
+	a.audioBridgeSerial = ""
+	a.mu.Unlock()
+	a.post(func() {
+		a.audioBridgeActive.Set(false)
+		a.updateTrayTooltip()
+	})
+	a.reconcileAudioRelayForSerial(prev)
 }
 
 func (a *App) syncCastAudioStateOnMain() {
@@ -3706,11 +3791,13 @@ func (a *App) reconcileCastAudioOnQuickState(serial string, qs scrcpy.DeviceQuic
 
 func (a *App) reconcileAudioRelayForSerial(serial string) {
 	a.mu.Lock()
-	anyWantsAudio := false
-	for _, s := range a.sessions {
-		if s.WantsAudio && sameAudioDevice(s.Serial, serial) {
-			anyWantsAudio = true
-			break
+	anyWantsAudio := a.audioBridgeSerial != "" && sameAudioDevice(a.audioBridgeSerial, serial)
+	if !anyWantsAudio {
+		for _, s := range a.sessions {
+			if s.WantsAudio && sameAudioDevice(s.Serial, serial) {
+				anyWantsAudio = true
+				break
+			}
 		}
 	}
 	ownerExists := a.hasActiveAudioOwnerLocked(serial)
@@ -3751,20 +3838,43 @@ func (a *App) reconcileAudioRelayForSerial(serial string) {
 
 		proc, startErr := scrcpy.LaunchScrcpyManaged(a.paths, args, "设备音频通道", scrcpy.WindowAdjustOptions{Borderless: true}, scrcpy.ProcessCallbacks{
 			OnExit: func(int, string) {
+				droppedBridge := false
 				a.mu.Lock()
 				if a.audioRelays[key] == relay {
 					delete(a.audioRelays, key)
+					if a.audioBridgeSerial != "" && sameAudioDevice(a.audioBridgeSerial, serial) {
+						a.audioBridgeSerial = ""
+						droppedBridge = true
+					}
 				}
 				a.mu.Unlock()
+				if droppedBridge {
+					a.post(func() {
+						a.audioBridgeActive.Set(false)
+						a.updateTrayTooltip()
+					})
+				}
 				a.syncCastAudioStateOnMain()
 			},
 		})
 		if startErr != nil {
+			droppedBridge := false
 			a.mu.Lock()
 			if a.audioRelays[key] == relay {
 				delete(a.audioRelays, key)
 			}
+			if a.audioBridgeSerial != "" && sameAudioDevice(a.audioBridgeSerial, serial) {
+				a.audioBridgeSerial = ""
+				droppedBridge = true
+			}
 			a.mu.Unlock()
+			if droppedBridge {
+				a.post(func() {
+					a.audioBridgeActive.Set(false)
+					a.updateTrayTooltip()
+				})
+				a.setFooter("error", "开启电脑音频直通失败")
+			}
 			a.syncCastAudioStateOnMain()
 			return
 		}
@@ -3812,6 +3922,7 @@ func (a *App) reconcileAudioRelayForSerial(serial string) {
 // StopAllAudioRelays terminates all headless audio-only scrcpy processes started as relays.
 func (a *App) StopAllAudioRelays() {
 	a.mu.Lock()
+	a.audioBridgeSerial = ""
 	var relays []*audioRelaySession
 	for k, r := range a.audioRelays {
 		if r != nil {
@@ -5277,6 +5388,7 @@ func (a *App) SaveSettings(defaults config.DefaultsConfig) error {
 		return nil
 	}
 	a.ensureNotificationWatcher(connected, serial)
+	a.ensureMediaSyncWatcher(connected, serial)
 	if connected && forward {
 		a.updateUnreadBadges(unread)
 		if !disableActions {

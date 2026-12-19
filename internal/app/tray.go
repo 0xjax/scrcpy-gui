@@ -35,6 +35,7 @@ func (a *App) AttachWindow(win *mygo.Window) {
 
 	if hwnd := win.NativeHandle(); hwnd != 0 {
 		scrcpy.InstallHiddenTitleBarHitTestFix(hwnd)
+		a.InitMediaSMTC(hwnd)
 	}
 
 	win.OnClose(func(e *mygo.CloseEvent) {
@@ -110,6 +111,7 @@ func (a *App) updateTrayTooltip() {
 	qs := a.lastQuickState
 	unread := a.unreadRegularCount
 	forward := a.cfg.Defaults.ForwardNotifications
+	audioBridgeOn := a.audioBridgeSerial != ""
 	a.mu.Unlock()
 	if tray == nil {
 		return
@@ -117,6 +119,9 @@ func (a *App) updateTrayTooltip() {
 	tip := "ScrcpyApps"
 	if st.State == scrcpy.StateConnected {
 		var parts []string
+		if audioBridgeOn {
+			parts = append(parts, "音频直通中")
+		}
 		if forward && unread > 0 {
 			parts = append(parts, fmt.Sprintf("%d 条新通知", unread))
 		}
@@ -219,6 +224,7 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 	dndOn := a.lastDND
 	qs := a.lastQuickState
 	floatMode := normalizeFloatingBarMode(a.cfg.Defaults.FloatingBarMode)
+	audioBridgeOn := a.audioBridgeSerial != ""
 	sessions := append([]RunningSession(nil), a.sessions...)
 	a.mu.Unlock()
 	connected := dev.State == scrcpy.StateConnected
@@ -260,6 +266,16 @@ func (a *App) buildTrayMenuItems() []*mygo.MenuItem {
 	}
 
 	items = append(items,
+		&mygo.MenuItem{
+			Label:    "电脑音频直通",
+			Icon:     micoHeadphones,
+			Type:     mygo.MenuItemCheckbox,
+			Checked:  audioBridgeOn,
+			Disabled: !connected && !audioBridgeOn,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				a.ToggleAudioBridgeAsync()
+			},
+		},
 		&mygo.MenuItem{
 			Label: "镜像主屏",
 			Icon:  micoMonitor,

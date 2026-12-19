@@ -645,6 +645,38 @@ func (a *App) renderTitleBar(bar ui.Reader[ui.TitleBar]) {
 
 			ui.Row().Style(s.Gap(3), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 				ui.ButtonBase().
+					Label("电脑音频直通").
+					Tooltip(func() string {
+						if a.audioBridgeActive.Get() {
+							return "手机声音正输出到电脑，点击关闭并归还手机"
+						}
+						return "开启独立电脑音频通道（关窗不断音，支持无窗口听歌）"
+					}).
+					Disabled(func() bool {
+						return a.device.Get().State != scrcpy.StateConnected && !a.audioBridgeActive.Get()
+					}).
+					Style(s.Dynamic(func() s.Attr {
+						if a.audioBridgeActive.Get() {
+							return runningBadgePillStyle
+						}
+						return chromeIconBtnStyle
+					})).
+					OnClick(func() {
+						a.ToggleAudioBridgeAsync()
+					}).
+					Children(func() {
+						ui.Show(func() bool { return a.audioBridgeActive.Get() }, func() {
+							ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+								ui.Box().Style(s.Width(6), s.Height(6), s.Radius(999), s.Background(s.Palette.Success), s.NoShrink(true))
+								ui.Icon(icoHeadphones).Style(s.Width(13), s.Height(13))
+								ui.Text("音频").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.NoWrap(true))
+							})
+						}, func() {
+							ui.Icon(icoHeadphones).Style(s.Width(15), s.Height(15))
+						})
+					})
+
+				ui.ButtonBase().
 					Label("任务与后台").
 					Tooltip(func() string {
 						rc := runningCount.Get()
@@ -1239,6 +1271,20 @@ func (a *App) renderControlCenterContent(onDismiss func()) {
 									})
 								})
 						})
+
+						// Dedicated phone-to-PC audio channel toggle (zero-gap window close & windowless playback)
+						renderQuickTile(icoHeadphones, "电脑音频直通",
+							"独立音频通道，关窗不断音；开启后支持无窗口听歌与系统媒体控制",
+							func() string {
+								if a.audioBridgeActive.Get() {
+									return "已直通电脑 · 点击归还手机"
+								}
+								return "独立通道 · 关窗不断音"
+							},
+							func() bool { return !isConnected() && !a.audioBridgeActive.Get() },
+							func() bool { return a.audioBridgeActive.Get() },
+							func() { a.ToggleAudioBridgeAsync() },
+						)
 
 						// Group 2 (Middle — 2x2 Quick Actions)
 						ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(7)).Children(func() {

@@ -1153,6 +1153,7 @@ func (a *App) renderSettingsDialog() {
 		stopOnCloseSig := ui.NewSignal(d.StopAppOnClose)
 		forwardNotifSig := ui.NewSignal(d.ForwardNotifications)
 		silentNotifSig := ui.NewSignal(d.SilentNotifications)
+		syncMediaSig := ui.NewSignal(d.SyncMediaControls)
 		shortcutExists := ui.NewSignal(a.StartMenuShortcutExists())
 		shortcutBusy := ui.NewSignal(false)
 		errText := ui.NewSignal("")
@@ -1260,6 +1261,7 @@ func (a *App) renderSettingsDialog() {
 				StopAppOnClose:       stopOnCloseSig.Peek(),
 				ForwardNotifications: forwardNotifSig.Peek(),
 				SilentNotifications:  silentNotifSig.Peek(),
+				SyncMediaControls:    syncMediaSig.Peek(),
 				AfterLaunch:          afterValues[ai],
 				FloatingBarMode:      floatingModeVal,
 				GlobalHotkey:         strings.TrimSpace(hotkeySig.Peek()),
@@ -1343,12 +1345,14 @@ func (a *App) renderSettingsDialog() {
 							}
 
 							ui.Column().Style(sectionBoxStyle, s.Gap(6)).Children(func() {
-								renderSectionTitle("通知桥接")
+								renderSectionTitle("通知与媒体桥接")
 								renderSwitchRow(forwardNotifSig, "转发新通知到桌面与角标", "点击通知直接以虚拟屏打开对应应用", nil)
 								ui.Divider()
 								renderSwitchRow(silentNotifSig, "桌面通知静音推送", "手机勿扰时自动静音", func() bool {
 									return !forwardNotifSig.Get()
 								})
+								ui.Divider()
+								renderSwitchRow(syncMediaSig, "同步手机媒体到系统播放控制", "支持系统媒体面板、锁屏与键盘多媒体键控制手机播放", nil)
 							})
 
 							ui.Column().Style(sectionBoxStyle, s.Gap(6)).Children(func() {

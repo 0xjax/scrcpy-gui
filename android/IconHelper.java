@@ -15,22 +15,34 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
+import android.media.AudioAttributes;
+import android.media.MediaMetadata;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.PowerManager;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.system.Os;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
@@ -39,7 +51,10 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.zip.CRC32;
 
 public final class IconHelper {
     private static final int ICON_SIZE = 192;
@@ -84,6 +99,16 @@ public final class IconHelper {
             }
             if ("--display-power".equals(cmd)) {
                 runDisplayPower(ctx, Arrays.copyOfRange(args, 1, args.length));
+                System.exit(0);
+                return;
+            }
+            if ("--media-probe".equals(cmd)) {
+                runMediaProbe(ctx);
+                System.exit(0);
+                return;
+            }
+            if ("--media-watch".equals(cmd)) {
+                runMediaWatch(ctx);
                 System.exit(0);
                 return;
             }
@@ -837,6 +862,692 @@ public final class IconHelper {
             System.out.println(lockedRelease ? "OK:LOCKED_RELEASED" : "OK:RELEASED");
             System.out.flush();
         }
+    }
+
+    private static final int MEDIA_ART_MAX_DIM = 256;
+
+    private static void ensureMediaFrameworkInitialized() {
+        String[] initClasses = new String[]{
+                "android.media.MediaFrameworkPlatformInitializer",
+                "android.media.MediaFrameworkInitializer"
+        };
+        Object mgr = null;
+        Class<?> mgrCls = null;
+        try {
+            mgrCls = Class.forName("android.media.MediaServiceManager");
+            Constructor<?> ctor = mgrCls.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            mgr = ctor.newInstance();
+        } catch (Throwable ignored) {
+            return;
+        }
+        for (String clsName : initClasses) {
+            try {
+                Class<?> initCls = Class.forName(clsName);
+                Method getMgr = initCls.getDeclaredMethod("getMediaServiceManager");
+                getMgr.setAccessible(true);
+                if (getMgr.invoke(null) != null) {
+                    continue;
+                }
+                Method setMgr = initCls.getDeclaredMethod("setMediaServiceManager", mgrCls);
+                setMgr.setAccessible(true);
+                setMgr.invoke(null, mgr);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static MediaSessionManager obtainMediaSessionManager(Context ctx) {
+        ensureMediaFrameworkInitialized();
+        return (MediaSessionManager) ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+    }
+
+    private static void runMediaProbe(Context ctx) {
+        try {
+            MediaSessionManager msm = obtainMediaSessionManager(ctx);
+            if (msm == null) {
+                System.out.println("ERR:MEDIA:no media_session service");
+                System.out.flush();
+                return;
+            }
+            List<MediaController> controllers = msm.getActiveSessions(null);
+            MediaController selected = selectPrimaryMediaController(controllers);
+            MediaWatchState st = new MediaWatchState(ctx);
+            st.emitSnapshot(selected, true);
+        } catch (Throwable t) {
+            System.out.println("ERR:MEDIA:" + errText(t));
+            System.out.flush();
+        }
+    }
+
+    private static void runMediaWatch(final Context ctx) {
+        final MediaSessionManager msm;
+        try {
+            msm = obtainMediaSessionManager(ctx);
+            if (msm == null) {
+                System.out.println("ERR:MEDIA:no media_session service");
+                System.out.flush();
+                return;
+            }
+        } catch (Throwable t) {
+            System.out.println("ERR:MEDIA:" + errText(t));
+            System.out.flush();
+            return;
+        }
+
+        final Looper mainLooper = Looper.getMainLooper();
+        final Handler mainHandler = new Handler(mainLooper);
+        final MediaWatchState state = new MediaWatchState(ctx);
+
+        final MediaSessionManager.OnActiveSessionsChangedListener sessionsListener =
+                new MediaSessionManager.OnActiveSessionsChangedListener() {
+                    @Override
+                    public void onActiveSessionsChanged(List<MediaController> controllers) {
+                        state.updateControllers(controllers, mainHandler);
+                    }
+                };
+
+        try {
+            List<MediaController> initial = msm.getActiveSessions(null);
+            msm.addOnActiveSessionsChangedListener(sessionsListener, null, mainHandler);
+            System.out.println("OK:MEDIA_WATCH");
+            System.out.flush();
+            state.updateControllers(initial, mainHandler);
+        } catch (Throwable t) {
+            System.out.println("ERR:MEDIA:" + errText(t));
+            System.out.flush();
+            return;
+        }
+
+        final Runnable periodicReconcile = new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    List<MediaController> list = msm.getActiveSessions(null);
+                    state.updateControllers(list, mainHandler);
+                } catch (Throwable ignored) {
+                }
+                mainHandler.postDelayed(this, 15000L);
+            }
+        };
+        mainHandler.postDelayed(periodicReconcile, 15000L);
+
+        Thread stdinThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    BufferedReader br = new BufferedReader(new InputStreamReader(System.in, "UTF-8"));
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        final String cmdLine = line.trim();
+                        if (cmdLine.isEmpty()) {
+                            continue;
+                        }
+                        if ("CMD:QUIT".equals(cmdLine)) {
+                            break;
+                        }
+                        mainHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                state.handleCommand(cmdLine, msm, mainHandler);
+                            }
+                        });
+                    }
+                } catch (Throwable ignored) {
+                }
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        mainHandler.removeCallbacks(periodicReconcile);
+                        try {
+                            msm.removeOnActiveSessionsChangedListener(sessionsListener);
+                        } catch (Throwable ignored) {
+                        }
+                        state.clearCallbacks();
+                        mainLooper.quitSafely();
+                    }
+                });
+            }
+        }, "MediaWatchStdin");
+        stdinThread.setDaemon(true);
+        stdinThread.start();
+
+        Looper.loop();
+    }
+
+    private static final class MediaWatchState {
+        private final Context ctx;
+        private final Map<String, String> appLabelCache = new HashMap<String, String>();
+        private final List<MediaController> watched = new ArrayList<MediaController>();
+        private final List<MediaController.Callback> watchedCallbacks = new ArrayList<MediaController.Callback>();
+        private MediaController primary;
+        private String lastEmittedJson = "";
+        private String lastEmittedArtHash = "";
+
+        MediaWatchState(Context ctx) {
+            this.ctx = ctx;
+        }
+
+        void clearCallbacks() {
+            for (int i = 0; i < watched.size(); i++) {
+                try {
+                    watched.get(i).unregisterCallback(watchedCallbacks.get(i));
+                } catch (Throwable ignored) {
+                }
+            }
+            watched.clear();
+            watchedCallbacks.clear();
+            primary = null;
+        }
+
+        void updateControllers(List<MediaController> controllers, final Handler handler) {
+            List<MediaController> filtered = new ArrayList<MediaController>();
+            if (controllers != null) {
+                for (MediaController ctrl : controllers) {
+                    if (ctrl != null && !isIgnoredMediaController(ctrl)) {
+                        filtered.add(ctrl);
+                    }
+                }
+            }
+            if (sameControllerTokens(watched, filtered)) {
+                reselectAndEmit(false);
+                return;
+            }
+            clearCallbacks();
+            for (final MediaController ctrl : filtered) {
+                MediaController.Callback cb = new MediaController.Callback() {
+                    @Override
+                    public void onPlaybackStateChanged(PlaybackState state) {
+                        reselectAndEmit(false);
+                    }
+
+                    @Override
+                    public void onMetadataChanged(MediaMetadata metadata) {
+                        reselectAndEmit(false);
+                    }
+
+                    @Override
+                    public void onSessionDestroyed() {
+                        reselectAndEmit(false);
+                    }
+                };
+                try {
+                    ctrl.registerCallback(cb, handler);
+                    watched.add(ctrl);
+                    watchedCallbacks.add(cb);
+                } catch (Throwable ignored) {
+                }
+            }
+            reselectAndEmit(false);
+        }
+
+        private static boolean sameControllerTokens(List<MediaController> a, List<MediaController> b) {
+            if (a.size() != b.size()) {
+                return false;
+            }
+            for (int i = 0; i < a.size(); i++) {
+                Object ta = a.get(i).getSessionToken();
+                Object tb = b.get(i).getSessionToken();
+                if (ta == null ? tb != null : !ta.equals(tb)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void reselectAndEmit(boolean force) {
+            primary = selectPrimaryMediaController(watched);
+            emitSnapshot(primary, force);
+        }
+
+        void handleCommand(String cmdLine, MediaSessionManager msm, Handler handler) {
+            if ("CMD:SYNC".equals(cmdLine)) {
+                try {
+                    updateControllers(msm.getActiveSessions(null), handler);
+                } catch (Throwable ignored) {
+                }
+                emitSnapshot(primary, true);
+                return;
+            }
+            MediaController target = primary;
+            if (target == null) {
+                try {
+                    List<MediaController> fresh = msm.getActiveSessions(null);
+                    target = selectPrimaryMediaController(fresh);
+                    if (target != null) {
+                        updateControllers(fresh, handler);
+                        target = primary;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (target == null) {
+                System.out.println("ERR:CMD:NO_SESSION");
+                System.out.flush();
+                return;
+            }
+            try {
+                MediaController.TransportControls tc = target.getTransportControls();
+                if ("CMD:PLAY".equals(cmdLine)) {
+                    tc.play();
+                } else if ("CMD:PAUSE".equals(cmdLine)) {
+                    tc.pause();
+                } else if ("CMD:PLAY_PAUSE".equals(cmdLine)) {
+                    PlaybackState pb = target.getPlaybackState();
+                    int st = pb != null ? pb.getState() : PlaybackState.STATE_NONE;
+                    if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                        tc.pause();
+                    } else {
+                        tc.play();
+                    }
+                } else if ("CMD:NEXT".equals(cmdLine)) {
+                    tc.skipToNext();
+                } else if ("CMD:PREV".equals(cmdLine)) {
+                    tc.skipToPrevious();
+                } else if ("CMD:STOP".equals(cmdLine)) {
+                    tc.stop();
+                } else if (cmdLine.startsWith("CMD:SEEK:")) {
+                    long posMs = Long.parseLong(cmdLine.substring("CMD:SEEK:".length()).trim());
+                    if (posMs < 0L) {
+                        posMs = 0L;
+                    }
+                    tc.seekTo(posMs);
+                } else {
+                    System.out.println("ERR:CMD:UNKNOWN");
+                    System.out.flush();
+                    return;
+                }
+                System.out.println("OK:" + cmdLine);
+                System.out.flush();
+            } catch (Throwable t) {
+                System.out.println("ERR:CMD:" + errText(t));
+                System.out.flush();
+            }
+        }
+
+        void emitSnapshot(MediaController ctrl, boolean force) {
+            if (ctrl == null) {
+                String json = "{\"active\":false}";
+                if (force || !json.equals(lastEmittedJson)) {
+                    lastEmittedJson = json;
+                    System.out.println("MEDIA:" + json);
+                    System.out.flush();
+                }
+                return;
+            }
+
+            String pkg = safeString(ctrl.getPackageName());
+            String appName = resolveAppLabel(pkg);
+            PlaybackState pb = ctrl.getPlaybackState();
+            MediaMetadata meta = ctrl.getMetadata();
+
+            int pbCode = pb != null ? pb.getState() : PlaybackState.STATE_NONE;
+            String stateStr = playbackStateName(pbCode);
+            long actions = pb != null ? pb.getActions() : 0L;
+            float speed = pb != null ? pb.getPlaybackSpeed() : 1.0f;
+            long posMs = computeLivePositionMs(pb);
+
+            String title = "";
+            String artist = "";
+            String album = "";
+            long durationMs = 0L;
+            String artHash = "";
+            String artB64 = "";
+
+            if (meta != null) {
+                title = firstNonEmpty(
+                        meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE),
+                        meta.getString(MediaMetadata.METADATA_KEY_TITLE)
+                );
+                artist = firstNonEmpty(
+                        meta.getString(MediaMetadata.METADATA_KEY_ARTIST),
+                        meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST),
+                        meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE),
+                        meta.getString(MediaMetadata.METADATA_KEY_WRITER),
+                        meta.getString(MediaMetadata.METADATA_KEY_AUTHOR)
+                );
+                album = firstNonEmpty(
+                        meta.getString(MediaMetadata.METADATA_KEY_ALBUM),
+                        meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION)
+                );
+                long dur = meta.getLong(MediaMetadata.METADATA_KEY_DURATION);
+                if (dur > 0L) {
+                    durationMs = dur;
+                }
+                byte[] artBytes = extractMetadataArtJpeg(ctx, meta);
+                if (artBytes != null && artBytes.length > 0) {
+                    CRC32 crc = new CRC32();
+                    crc.update(artBytes);
+                    artHash = Long.toHexString(crc.getValue()) + "-" + artBytes.length;
+                    if (force || !artHash.equals(lastEmittedArtHash)) {
+                        artB64 = Base64.encodeToString(artBytes, Base64.NO_WRAP);
+                    }
+                }
+            }
+
+            boolean active = pbCode == PlaybackState.STATE_PLAYING
+                    || pbCode == PlaybackState.STATE_BUFFERING
+                    || pbCode == PlaybackState.STATE_PAUSED
+                    || pbCode == PlaybackState.STATE_FAST_FORWARDING
+                    || pbCode == PlaybackState.STATE_REWINDING
+                    || (!title.isEmpty() && pbCode != PlaybackState.STATE_NONE);
+
+            if (!active) {
+                String json = "{\"active\":false}";
+                if (force || !json.equals(lastEmittedJson)) {
+                    lastEmittedJson = json;
+                    System.out.println("MEDIA:" + json);
+                    System.out.flush();
+                }
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder(256);
+            sb.append("{\"active\":true");
+            sb.append(",\"package\":\"").append(escapeJson(pkg)).append("\"");
+            sb.append(",\"appName\":\"").append(escapeJson(appName)).append("\"");
+            sb.append(",\"state\":\"").append(stateStr).append("\"");
+            sb.append(",\"title\":\"").append(escapeJson(title)).append("\"");
+            sb.append(",\"artist\":\"").append(escapeJson(artist)).append("\"");
+            sb.append(",\"album\":\"").append(escapeJson(album)).append("\"");
+            sb.append(",\"durationMs\":").append(durationMs);
+            sb.append(",\"positionMs\":").append(posMs);
+            sb.append(",\"speed\":").append(Float.isFinite(speed) ? speed : 1.0f);
+            sb.append(",\"actions\":").append(actions);
+            sb.append(",\"artHash\":\"").append(escapeJson(artHash)).append("\"");
+            sb.append("}");
+            String json = sb.toString();
+
+            if (!artB64.isEmpty()) {
+                lastEmittedArtHash = artHash;
+                System.out.println("ART:" + artHash + ":" + artB64);
+            }
+            if (force || !json.equals(lastEmittedJson)) {
+                lastEmittedJson = json;
+                System.out.println("MEDIA:" + json);
+            }
+            System.out.flush();
+        }
+
+        private String resolveAppLabel(String pkg) {
+            if (pkg.isEmpty()) {
+                return "";
+            }
+            if (appLabelCache.containsKey(pkg)) {
+                return appLabelCache.get(pkg);
+            }
+            String label = "";
+            try {
+                PackageManager pm = ctx.getPackageManager();
+                ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                CharSequence cs = pm.getApplicationLabel(ai);
+                if (cs != null) {
+                    label = cs.toString().trim();
+                }
+            } catch (Throwable ignored) {
+            }
+            appLabelCache.put(pkg, label);
+            return label;
+        }
+    }
+
+    private static boolean isIgnoredMediaController(MediaController ctrl) {
+        if (ctrl == null) {
+            return true;
+        }
+        String pkg = safeString(ctrl.getPackageName());
+        if ("com.android.server.telecom".equals(pkg)) {
+            return true;
+        }
+        try {
+            MediaController.PlaybackInfo info = ctrl.getPlaybackInfo();
+            if (info != null) {
+                AudioAttributes attrs = info.getAudioAttributes();
+                if (attrs != null) {
+                    int usage = attrs.getUsage();
+                    if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION
+                            || usage == AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
+                            || usage == AudioAttributes.USAGE_NOTIFICATION_RINGTONE) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static MediaController selectPrimaryMediaController(List<MediaController> controllers) {
+        if (controllers == null || controllers.isEmpty()) {
+            return null;
+        }
+        MediaController best = null;
+        int bestScore = -1;
+        for (MediaController ctrl : controllers) {
+            if (isIgnoredMediaController(ctrl)) {
+                continue;
+            }
+            PlaybackState pb = ctrl.getPlaybackState();
+            MediaMetadata meta = ctrl.getMetadata();
+            int st = pb != null ? pb.getState() : PlaybackState.STATE_NONE;
+            boolean hasTitle = meta != null && !firstNonEmpty(
+                    meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE),
+                    meta.getString(MediaMetadata.METADATA_KEY_TITLE)
+            ).isEmpty();
+            long actions = pb != null ? pb.getActions() : 0L;
+
+            int score = 0;
+            if (st == PlaybackState.STATE_PLAYING) {
+                score = 100;
+            } else if (st == PlaybackState.STATE_BUFFERING
+                    || st == PlaybackState.STATE_FAST_FORWARDING
+                    || st == PlaybackState.STATE_REWINDING) {
+                score = 90;
+            } else if (st == PlaybackState.STATE_PAUSED) {
+                score = 50;
+            } else if (st == PlaybackState.STATE_STOPPED && hasTitle) {
+                score = 20;
+            } else if (hasTitle && actions != 0L) {
+                score = 10;
+            }
+            if (score <= 0) {
+                continue;
+            }
+            if (hasTitle) {
+                score += 5;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                best = ctrl;
+            }
+        }
+        return best;
+    }
+
+    private static long computeLivePositionMs(PlaybackState pb) {
+        if (pb == null) {
+            return 0L;
+        }
+        long pos = pb.getPosition();
+        if (pos < 0L) {
+            return 0L;
+        }
+        int st = pb.getState();
+        if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_FAST_FORWARDING || st == PlaybackState.STATE_REWINDING) {
+            long lastUpdate = pb.getLastPositionUpdateTime();
+            if (lastUpdate > 0L) {
+                long delta = SystemClock.elapsedRealtime() - lastUpdate;
+                if (delta > 0L) {
+                    float speed = pb.getPlaybackSpeed();
+                    if (!Float.isFinite(speed) || speed <= 0f) {
+                        speed = 1.0f;
+                    }
+                    pos += (long) (delta * speed);
+                }
+            }
+        }
+        return pos < 0L ? 0L : pos;
+    }
+
+    private static String playbackStateName(int state) {
+        switch (state) {
+            case PlaybackState.STATE_PLAYING:
+                return "playing";
+            case PlaybackState.STATE_PAUSED:
+                return "paused";
+            case PlaybackState.STATE_BUFFERING:
+            case PlaybackState.STATE_CONNECTING:
+                return "buffering";
+            case PlaybackState.STATE_STOPPED:
+                return "stopped";
+            case PlaybackState.STATE_FAST_FORWARDING:
+            case PlaybackState.STATE_REWINDING:
+                return "playing";
+            default:
+                return "none";
+        }
+    }
+
+    private static byte[] extractMetadataArtJpeg(Context ctx, MediaMetadata meta) {
+        if (meta == null) {
+            return null;
+        }
+        Bitmap bmp = null;
+        boolean owned = false;
+        try {
+            bmp = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (bmp == null) {
+                bmp = meta.getBitmap(MediaMetadata.METADATA_KEY_ART);
+            }
+            if (bmp == null) {
+                bmp = meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON);
+            }
+            if (bmp == null && ctx != null) {
+                String uriStr = firstNonEmpty(
+                        meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI),
+                        meta.getString(MediaMetadata.METADATA_KEY_ART_URI),
+                        meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI)
+                );
+                if (uriStr.startsWith("content://") || uriStr.startsWith("file://")) {
+                    bmp = decodeLocalUriBitmap(ctx, uriStr);
+                    owned = bmp != null;
+                }
+            }
+            if (bmp == null || bmp.isRecycled() || bmp.getWidth() <= 0 || bmp.getHeight() <= 0) {
+                return null;
+            }
+            int w = bmp.getWidth();
+            int h = bmp.getHeight();
+            Bitmap scaled = bmp;
+            boolean scaledOwned = false;
+            if (w > MEDIA_ART_MAX_DIM || h > MEDIA_ART_MAX_DIM) {
+                float ratio = Math.min((float) MEDIA_ART_MAX_DIM / (float) w, (float) MEDIA_ART_MAX_DIM / (float) h);
+                int nw = Math.max(1, Math.round(w * ratio));
+                int nh = Math.max(1, Math.round(h * ratio));
+                scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+                scaledOwned = (scaled != bmp);
+            }
+            try {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 88, baos)) {
+                    return null;
+                }
+                return baos.toByteArray();
+            } finally {
+                if (scaledOwned && scaled != null && !scaled.isRecycled()) {
+                    scaled.recycle();
+                }
+            }
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (owned && bmp != null && !bmp.isRecycled()) {
+                bmp.recycle();
+            }
+        }
+    }
+
+    private static Bitmap decodeLocalUriBitmap(Context ctx, String uriStr) {
+        InputStream in = null;
+        try {
+            Uri uri = Uri.parse(uriStr);
+            in = ctx.getContentResolver().openInputStream(uri);
+            if (in == null) {
+                return null;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            return BitmapFactory.decodeStream(in, null, opts);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static String safeString(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static String firstNonEmpty(String... vals) {
+        if (vals == null) {
+            return "";
+        }
+        for (String v : vals) {
+            if (v != null) {
+                String t = v.trim();
+                if (!t.isEmpty()) {
+                    return t;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"':
+                    sb.append("\\\"");
+                    break;
+                case '\\':
+                    sb.append("\\\\");
+                    break;
+                case '\b':
+                    sb.append("\\b");
+                    break;
+                case '\f':
+                    sb.append("\\f");
+                    break;
+                case '\n':
+                    sb.append("\\n");
+                    break;
+                case '\r':
+                    sb.append("\\r");
+                    break;
+                case '\t':
+                    sb.append("\\t");
+                    break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                    break;
+            }
+        }
+        return sb.toString();
     }
 
     private static Drawable loadAppIcon(PackageManager pm, String pkg) throws Exception {
