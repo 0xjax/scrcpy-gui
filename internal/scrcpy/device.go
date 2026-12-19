@@ -610,11 +610,65 @@ func SleepDevice(ctx context.Context, p *paths.Paths, serial string) error {
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "发送锁屏休眠失败。", "input", "keyevent", "223")
 }
 
-// ForceStopApp stops the Android package's background process via `am force-stop`.
+func isADBTransportFailure(lower string) bool {
+	return strings.Contains(lower, "device offline") ||
+		strings.Contains(lower, "device not found") ||
+		(strings.Contains(lower, "device ") && strings.Contains(lower, "not found")) ||
+		strings.Contains(lower, "no devices") ||
+		strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "protocol fault") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "cannot connect") ||
+		strings.Contains(lower, "more than one device")
+}
+
+// EvaluateStopAppResult classifies the result of `adb shell am stop-app <pkg>`.
+// It returns (succeeded, shouldFallbackToForceStop):
+//   - succeeded: `am stop-app` completed cleanly without setting FLAG_STOPPED.
+//   - shouldFallbackToForceStop: the device/ROM does not support or permit `am stop-app`
+//     (e.g. Android 12 or older), so the caller should fall back to `am force-stop`.
+func EvaluateStopAppResult(output string, exitCode int) (bool, bool) {
+	lower := strings.ToLower(strings.TrimSpace(output))
+	if isADBTransportFailure(lower) {
+		return false, false
+	}
+	hasFailureOutput := strings.Contains(lower, "unknown command") ||
+		strings.Contains(lower, "invalid command") ||
+		strings.Contains(lower, "no shell command") ||
+		strings.Contains(lower, "permission denial") ||
+		strings.Contains(lower, "securityexception") ||
+		strings.Contains(lower, "exception") ||
+		strings.Contains(lower, "error:") ||
+		strings.Contains(lower, "usage:")
+	if exitCode == 0 && !hasFailureOutput {
+		return true, false
+	}
+	return false, true
+}
+
+// ForceStopApp stops the Android package's running processes and services.
+// On Android 13+ (API 33+) it prefers `am stop-app` so the package does not enter
+// FLAG_STOPPED (which disables Android 15+ home-screen widgets, triggers OriginOS
+// widget scaling regressions on restore, and cancels scheduled alarms/jobs), falling
+// back to `am force-stop` only when `am stop-app` is unavailable or denied.
 func ForceStopApp(ctx context.Context, p *paths.Paths, serial, pkg string) error {
 	cleanPkg := strings.TrimSpace(pkg)
 	if !IsValidPackageName(cleanPkg) {
 		return errors.New("无效的应用包名。")
+	}
+	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", "am", "stop-app", cleanPkg)...)
+	if err != nil {
+		return err
+	}
+	ok, fallback := EvaluateStopAppResult(res.Output, res.ExitCode)
+	if ok {
+		return nil
+	}
+	if !fallback {
+		if msg := strings.TrimSpace(res.Output); msg != "" {
+			return errors.New(msg)
+		}
+		return errors.New("停止手机后台应用失败。")
 	}
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "停止手机后台应用失败。", "am", "force-stop", cleanPkg)
 }

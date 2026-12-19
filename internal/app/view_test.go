@@ -5151,3 +5151,51 @@ func TestActivityLaunchBlockedHintFlow(t *testing.T) {
 
 	assertNoViewBugs(t, tt)
 }
+
+func TestColdStartUsesSoftPreLaunchStopWithoutPlusPrefix(t *testing.T) {
+	a, _ := newTestApp(t)
+	a.trackMockSessions = true
+	a.mu.Lock()
+	a.selectedSerial = "SER001"
+	a.cfg.Defaults.StopAppOnClose = true
+	a.mu.Unlock()
+	if err := a.UpdateApp(1, "WeChat", "com.tencent.mm", "", true, "never", ""); err != nil {
+		t.Fatalf("UpdateApp WeChat never failed: %v", err)
+	}
+
+	var preStops []string
+	var capturedArgs [][]string
+	a.coldStartStopHook = func(serial, pkg string) {
+		preStops = append(preStops, serial+":"+pkg)
+	}
+	a.launchArgsHook = func(args []string) {
+		capturedArgs = append(capturedArgs, args)
+	}
+
+	// 1. Settings inherits global StopAppOnClose=true -> pre-launch soft-stop, no `+pkg`.
+	a.LaunchAppFresh(0, false, false, false)
+	if len(preStops) != 1 || preStops[0] != "SER001:com.android.settings" {
+		t.Fatalf("expected pre-launch soft-stop for Settings, got %v", preStops)
+	}
+	if len(capturedArgs) != 1 || !slices.Contains(capturedArgs[0], "--start-app=com.android.settings") || slices.Contains(capturedArgs[0], "--start-app=+com.android.settings") {
+		t.Fatalf("expected --start-app=com.android.settings without + prefix, got %v", capturedArgs)
+	}
+
+	// 2. WeChat has StopOnClose="never" -> normal launch skips pre-launch soft-stop.
+	a.LaunchAppFresh(1, false, false, false)
+	if len(preStops) != 1 {
+		t.Fatalf("did not expect pre-launch soft-stop for keep-background WeChat, got %v", preStops)
+	}
+	if len(capturedArgs) != 2 || !slices.Contains(capturedArgs[1], "--start-app=com.tencent.mm") {
+		t.Fatalf("expected --start-app=com.tencent.mm, got %v", capturedArgs[1])
+	}
+
+	// 3. Explicit cold restart on WeChat triggers pre-launch soft-stop, still without `+pkg`.
+	a.RestartAppCold(1)
+	if len(preStops) != 2 || preStops[1] != "SER001:com.tencent.mm" {
+		t.Fatalf("expected pre-launch soft-stop on explicit RestartAppCold, got %v", preStops)
+	}
+	if len(capturedArgs) != 3 || !slices.Contains(capturedArgs[2], "--start-app=com.tencent.mm") || slices.Contains(capturedArgs[2], "--start-app=+com.tencent.mm") {
+		t.Fatalf("expected cold restart to omit + prefix, got %v", capturedArgs[2])
+	}
+}

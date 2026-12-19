@@ -219,6 +219,7 @@ type App struct {
 	desktopNotifyHook             func(DesktopToastSpec)
 	badgeCountHook                func(int)
 	forceStopHook                 func(serial, pkg string)
+	coldStartStopHook             func(serial, pkg string)
 	dismissNotifHook              func(serial, key string) error
 	invokeNotifActionHook         func(serial, key string, actionIdx int) (scrcpy.ActionInvokeResult, error)
 	copyTextHook                  func(text string) error
@@ -1926,23 +1927,27 @@ func (a *App) LaunchAppFresh(index int, forceNoAudio, forceTurnScreenOff, forceC
 	a.mu.Unlock()
 
 	disableFlexForCompat := a.shouldDisableFlexForPortraitCompat(defaults, appEntry)
-	args := scrcpy.BuildAppArgsWithOptions(defaults, appEntry, scrcpy.LaunchOptions{
+	launchOpts := scrcpy.LaunchOptions{
 		ForceNoAudio:       !grantAudio,
 		ForceTurnScreenOff: forceTurnScreenOff,
 		ForceColdStart:     forceColdStart,
 		DisableFlexDisplay: disableFlexForCompat,
 		Serial:             serial,
-	})
+	}
+	args := scrcpy.BuildAppArgsWithOptions(defaults, appEntry, launchOpts)
 	label := strings.TrimSpace(appEntry.Name)
 	if label == "" {
 		label = appEntry.Package
 	}
 	stopOnClose := config.ResolveStopOnClose(defaults, appEntry)
+	coldStart := scrcpy.ShouldColdStart(defaults, appEntry, launchOpts)
 	winOpts := scrcpy.BuildAppWindowOptions(defaults, appEntry)
 	if !disableLaunch {
 		winOpts.IconDir = scrcpy.PrepareAppWindowIconDir(a.paths, appEntry, label)
 	}
-	a.launchManaged(args, label, appEntry.Package, serial, stopOnClose, false, grantAudio, wantsAudio, winOpts)
+	_, _ = a.launchManagedWithMeta(args, label, appEntry.Package, serial, stopOnClose, false, grantAudio, wantsAudio, winOpts, managedLaunchMeta{
+		ColdStart: coldStart,
+	})
 	if disableFlexForCompat {
 		a.setFooter("info", "已启动 "+label+"（锁竖屏应用，已关闭实时缩放防闪烁）")
 	}
@@ -2154,17 +2159,21 @@ func (a *App) LaunchPackageApp(pkg, fallbackLabel string) {
 	a.mu.Unlock()
 
 	disableFlexForCompat := a.shouldDisableFlexForPortraitCompat(defaults, entry)
-	args := scrcpy.BuildAppArgsWithOptions(defaults, entry, scrcpy.LaunchOptions{
+	launchOpts := scrcpy.LaunchOptions{
 		ForceNoAudio:       !grantAudio,
 		DisableFlexDisplay: disableFlexForCompat,
 		Serial:             serial,
-	})
+	}
+	args := scrcpy.BuildAppArgsWithOptions(defaults, entry, launchOpts)
 	stopOnClose := config.ResolveStopOnClose(defaults, entry)
+	coldStart := scrcpy.ShouldColdStart(defaults, entry, launchOpts)
 	winOpts := scrcpy.BuildAppWindowOptions(defaults, entry)
 	if !disableLaunch {
 		winOpts.IconDir = scrcpy.PrepareAppWindowIconDir(a.paths, entry, label)
 	}
-	a.launchManaged(args, label, cleanPkg, serial, stopOnClose, false, grantAudio, wantsAudio, winOpts)
+	_, _ = a.launchManagedWithMeta(args, label, cleanPkg, serial, stopOnClose, false, grantAudio, wantsAudio, winOpts, managedLaunchMeta{
+		ColdStart: coldStart,
+	})
 	if disableFlexForCompat {
 		a.setFooter("info", "已启动 "+label+"（锁竖屏应用，已关闭实时缩放防闪烁）")
 	}
@@ -3223,7 +3232,8 @@ func (a *App) CloseAllSessions(forceStopApps bool) {
 	a.StopAllAudioRelays()
 }
 
-// ForceStopPackageAsync stops an Android app's background process via `am force-stop`.
+// ForceStopPackageAsync stops an Android app's background process via `am stop-app`
+// (with `am force-stop` fallback on Android <= 12).
 func (a *App) ForceStopPackageAsync(serial, pkg, label string) {
 	cleanPkg := strings.TrimSpace(pkg)
 	if !scrcpy.IsValidPackageName(cleanPkg) {
@@ -3265,8 +3275,9 @@ func (a *App) ForceStopPackageAsync(serial, pkg, label string) {
 	}()
 }
 
-// ForceStopAllBackgroundApps stops every listed Android package's background process via `am force-stop`,
-// skipping apps explicitly configured with stopOnClose = "never" ("保持后台").
+// ForceStopAllBackgroundApps stops every listed Android package's background process via
+// `am stop-app` (with `am force-stop` fallback on Android <= 12), skipping apps explicitly
+// configured with stopOnClose = "never" ("保持后台").
 func (a *App) ForceStopAllBackgroundApps(pkgs []string) {
 	var cleanPkgs []string
 	seen := make(map[string]struct{}, len(pkgs))
@@ -3503,7 +3514,7 @@ func (a *App) refreshBackgroundApps(force, allowSpinner bool) {
 	}()
 }
 
-// RestartAppCold closes any running window for app at index (without post-exit race) and relaunches it cold (+pkg).
+// RestartAppCold closes any running window for app at index (without post-exit race) and relaunches it cold via soft stop (`am stop-app`).
 func (a *App) RestartAppCold(index int) {
 	a.mu.Lock()
 	if index < 0 || index >= len(a.cfg.Apps) {
@@ -3946,6 +3957,7 @@ func (a *App) StopAllAudioRelays() {
 
 type managedLaunchMeta struct {
 	AuxKey                  string
+	ColdStart               bool
 	SuppressExitAfterLaunch bool
 	OnDisplayCreated        func(sessID int64, displayID int)
 	OnSessionStarted        func(sessID int64, sessionDone <-chan struct{})
@@ -3964,6 +3976,7 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 	disableLaunch := a.disableNativeLaunch
 	trackMock := a.trackMockSessions
 	argsHook := a.launchArgsHook
+	coldStopHook := a.coldStartStopHook
 	var existingTargets []scrcpy.WindowTarget
 	if !disableLaunch && winOpts.TargetWidth > 0 && winOpts.TargetHeight > 0 {
 		for _, s := range a.sessions {
@@ -3974,6 +3987,9 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 	}
 	a.mu.Unlock()
 
+	cleanPkg := strings.TrimSpace(pkg)
+	needPreLaunchStop := meta.ColdStart && !isMirror && scrcpy.IsValidPackageName(cleanPkg)
+
 	if argsHook != nil {
 		argsHook(slices.Clone(args))
 	}
@@ -3983,10 +3999,13 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 	}
 
 	a.setFooter("info", "已启动 "+label)
-	if !isMirror && strings.TrimSpace(pkg) != "" {
-		a.removeBackgroundAppLocal(pkg)
+	if !isMirror && cleanPkg != "" {
+		a.removeBackgroundAppLocal(cleanPkg)
 	}
 	if disableLaunch {
+		if needPreLaunchStop && coldStopHook != nil {
+			coldStopHook(serial, cleanPkg)
+		}
 		var mockSessID int64
 		if trackMock {
 			a.mu.Lock()
@@ -3994,7 +4013,7 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 			mockSessID = a.nextSessionID
 			a.sessions = append(a.sessions, RunningSession{
 				ID:          mockSessID,
-				Package:     strings.TrimSpace(pkg),
+				Package:     cleanPkg,
 				AuxKey:      meta.AuxKey,
 				Label:       label,
 				Serial:      serial,
@@ -4029,7 +4048,7 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 	launchDeviceKey := a.currentDeviceCatalogKeyLocked()
 	a.sessions = append(a.sessions, RunningSession{
 		ID:          sessID,
-		Package:     strings.TrimSpace(pkg),
+		Package:     cleanPkg,
 		AuxKey:      meta.AuxKey,
 		Label:       label,
 		Serial:      serial,
@@ -4054,111 +4073,7 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 	var portraitConflict atomic.Bool
 	var startProbeOnce sync.Once
 
-	proc, startErr := scrcpy.LaunchScrcpyManaged(a.paths, args, label, winOpts, scrcpy.ProcessCallbacks{
-		OnDisplayCreated: func(displayID int) {
-			a.setSessionDisplayID(sessID, displayID)
-			if meta.OnDisplayCreated != nil {
-				meta.OnDisplayCreated(sessID, displayID)
-			}
-		},
-		OnWindowReady: func(hwnd uintptr) {
-			a.mu.Lock()
-			for i := range a.sessions {
-				if a.sessions[i].ID == sessID {
-					a.sessions[i].HWND = hwnd
-					break
-				}
-			}
-			a.mu.Unlock()
-			a.syncSessionsOnMain()
-			if !isMirror && scrcpy.IsValidPackageName(strings.TrimSpace(pkg)) {
-				startProbeOnce.Do(func() {
-					go a.probeLaunchedAppOrientationAsync(serial, launchDeviceKey, pkg, sessionDone, &portraitConflict)
-				})
-			}
-		},
-		OnTitleBarStyle: func(hwnd uintptr, style scrcpy.TitleBarStyle) {
-			if hwnd == 0 || !style.Valid {
-				return
-			}
-			a.mu.Lock()
-			if a.sessionTitleBarDark == nil {
-				a.sessionTitleBarDark = make(map[uintptr]bool)
-			}
-			a.sessionTitleBarDark[hwnd] = style.DarkMode
-			shouldSync := a.lastActiveDockHWND == hwnd || a.lastActiveDockHWND == 0
-			a.mu.Unlock()
-			if shouldSync {
-				a.SyncFloatingBarVisibility()
-			}
-		},
-		OnPortraitConflict: func() {
-			if strings.TrimSpace(pkg) == "" {
-				return
-			}
-			portraitConflict.Store(true)
-			a.markRuntimePortraitLocked(pkg)
-			a.setFooter("info", "检测到「"+label+"」强制竖屏，建议右键切为 2:3 宽竖（下次横屏将自动防闪烁）")
-		},
-		OnExit: func(exitCode int, _ string) {
-			markSessionDone()
-			a.mu.Lock()
-			var exited *RunningSession
-			for i := range a.sessions {
-				if a.sessions[i].ID == sessID {
-					cp := a.sessions[i]
-					exited = &cp
-					a.sessions = slices.Delete(a.sessions, i, i+1)
-					break
-				}
-			}
-			otherRunning := false
-			if exited != nil {
-				delete(a.permHintNotifiedSessions, exited.ID)
-				if exited.HWND != 0 {
-					delete(a.sessionTitleBarDark, exited.HWND)
-					if a.lastActiveDockHWND == exited.HWND {
-						a.lastActiveDockHWND = 0
-					}
-					if a.dockMovingHWND == exited.HWND {
-						a.dockMovingHWND = 0
-					}
-				}
-				otherRunning = a.hasOtherRunningPackageLocked(exited.Serial, exited.Package, 0)
-			}
-			a.mu.Unlock()
-			a.syncSessionsOnMain()
-			if exited != nil {
-				a.reconcileAudioRelayForSerial(exited.Serial)
-				if !exited.IsMirror && exited.Package != "" && !otherRunning {
-					a.clearActivityBlockedHintForPackage(exited.Package)
-					if exited.StopOnClose && exitCode != 1 {
-						a.ForceStopPackageAsync(exited.Serial, exited.Package, exited.Label)
-					} else if exitCode != 1 {
-						a.recordClosedBackgroundApp(exited.Package)
-					}
-				}
-			}
-		},
-		OnError: func(errMsg string) {
-			failed.Store(true)
-			if tray != nil {
-				tray.SetVisible(true)
-			}
-			a.ShowAndFocus()
-			a.setFooter("error", label+" 启动失败")
-			a.RefreshDeviceAsync(true)
-			_, _ = mygo.Dialog.Message(mygo.MessageOptions{
-				Parent:  win,
-				Type:    mygo.MessageWarning,
-				Title:   "scrcpy 启动失败 - " + label,
-				Message: label + " 启动失败",
-				Detail:  errMsg,
-				Buttons: []string{"确定"},
-			})
-		},
-	})
-	if startErr != nil {
+	removePendingSession := func() {
 		markSessionDone()
 		a.mu.Lock()
 		for i := range a.sessions {
@@ -4170,63 +4085,219 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 		a.mu.Unlock()
 		a.syncSessionsOnMain()
 		a.reconcileAudioRelayForSerial(serial)
-		return 0, false
 	}
 
-	if proc != nil {
+	spawnProcess := func(asyncUI bool) (int64, bool) {
+		proc, startErr := scrcpy.LaunchScrcpyManaged(a.paths, args, label, winOpts, scrcpy.ProcessCallbacks{
+			OnDisplayCreated: func(displayID int) {
+				a.setSessionDisplayID(sessID, displayID)
+				if meta.OnDisplayCreated != nil {
+					meta.OnDisplayCreated(sessID, displayID)
+				}
+			},
+			OnWindowReady: func(hwnd uintptr) {
+				a.mu.Lock()
+				for i := range a.sessions {
+					if a.sessions[i].ID == sessID {
+						a.sessions[i].HWND = hwnd
+						break
+					}
+				}
+				a.mu.Unlock()
+				a.syncSessionsOnMain()
+				if !isMirror && scrcpy.IsValidPackageName(cleanPkg) {
+					startProbeOnce.Do(func() {
+						go a.probeLaunchedAppOrientationAsync(serial, launchDeviceKey, cleanPkg, sessionDone, &portraitConflict)
+					})
+				}
+			},
+			OnTitleBarStyle: func(hwnd uintptr, style scrcpy.TitleBarStyle) {
+				if hwnd == 0 || !style.Valid {
+					return
+				}
+				a.mu.Lock()
+				if a.sessionTitleBarDark == nil {
+					a.sessionTitleBarDark = make(map[uintptr]bool)
+				}
+				a.sessionTitleBarDark[hwnd] = style.DarkMode
+				shouldSync := a.lastActiveDockHWND == hwnd || a.lastActiveDockHWND == 0
+				a.mu.Unlock()
+				if shouldSync {
+					a.SyncFloatingBarVisibility()
+				}
+			},
+			OnPortraitConflict: func() {
+				if cleanPkg == "" {
+					return
+				}
+				portraitConflict.Store(true)
+				a.markRuntimePortraitLocked(cleanPkg)
+				a.setFooter("info", "检测到「"+label+"」强制竖屏，建议右键切为 2:3 宽竖（下次横屏将自动防闪烁）")
+			},
+			OnExit: func(exitCode int, _ string) {
+				markSessionDone()
+				a.mu.Lock()
+				var exited *RunningSession
+				for i := range a.sessions {
+					if a.sessions[i].ID == sessID {
+						cp := a.sessions[i]
+						exited = &cp
+						a.sessions = slices.Delete(a.sessions, i, i+1)
+						break
+					}
+				}
+				otherRunning := false
+				if exited != nil {
+					delete(a.permHintNotifiedSessions, exited.ID)
+					if exited.HWND != 0 {
+						delete(a.sessionTitleBarDark, exited.HWND)
+						if a.lastActiveDockHWND == exited.HWND {
+							a.lastActiveDockHWND = 0
+						}
+						if a.dockMovingHWND == exited.HWND {
+							a.dockMovingHWND = 0
+						}
+					}
+					otherRunning = a.hasOtherRunningPackageLocked(exited.Serial, exited.Package, 0)
+				}
+				a.mu.Unlock()
+				a.syncSessionsOnMain()
+				if exited != nil {
+					a.reconcileAudioRelayForSerial(exited.Serial)
+					if !exited.IsMirror && exited.Package != "" && !otherRunning {
+						a.clearActivityBlockedHintForPackage(exited.Package)
+						if exited.StopOnClose && exitCode != 1 {
+							a.ForceStopPackageAsync(exited.Serial, exited.Package, exited.Label)
+						} else if exitCode != 1 {
+							a.recordClosedBackgroundApp(exited.Package)
+						}
+					}
+				}
+			},
+			OnError: func(errMsg string) {
+				failed.Store(true)
+				if tray != nil {
+					tray.SetVisible(true)
+				}
+				a.ShowAndFocus()
+				a.setFooter("error", label+" 启动失败")
+				a.RefreshDeviceAsync(true)
+				_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+					Parent:  win,
+					Type:    mygo.MessageWarning,
+					Title:   "scrcpy 启动失败 - " + label,
+					Message: label + " 启动失败",
+					Detail:  errMsg,
+					Buttons: []string{"确定"},
+				})
+			},
+		})
+		if startErr != nil {
+			removePendingSession()
+			return 0, false
+		}
+
+		if proc != nil {
+			a.mu.Lock()
+			for i := range a.sessions {
+				if a.sessions[i].ID == sessID {
+					a.sessions[i].PID = proc.PID
+					a.sessions[i].killFn = proc.Kill
+					break
+				}
+			}
+			if slices.Contains(args, "-S") || slices.Contains(args, "--turn-screen-off") {
+				a.lastQuickState.PhysicalScreenKnown = true
+				a.lastQuickState.PhysicalScreenOff = true
+			}
+			a.mu.Unlock()
+			a.syncSessionsOnMain()
+			if hasAudio {
+				a.triggerCastAudioSync(serial)
+			}
+			if slices.Contains(args, "-S") || slices.Contains(args, "--turn-screen-off") {
+				a.post(func() {
+					a.physicalScreenOff.Set(true)
+				})
+			}
+		}
+
+		if meta.OnSessionStarted != nil {
+			meta.OnSessionStarted(sessID, sessionDone)
+		}
+
+		runUI := func(fn func()) {
+			if asyncUI {
+				a.post(fn)
+			} else {
+				fn()
+			}
+		}
+
+		if exitAfterLaunch {
+			runUI(func() {
+				if win != nil {
+					win.Hide()
+				}
+				if tray != nil {
+					tray.SetVisible(false)
+				}
+			})
+			go func() {
+				time.Sleep(2500 * time.Millisecond)
+				if !failed.Load() && !a.quitting.Load() {
+					a.quitting.Store(true)
+					mygo.App.Quit()
+				}
+			}()
+			return sessID, true
+		}
+
+		if afterLaunch == "minimize" && win != nil {
+			runUI(func() {
+				if win.IsVisible() {
+					if closeToTray && tray != nil {
+						win.Hide()
+					} else {
+						win.Minimize()
+					}
+				}
+			})
+		}
+		return sessID, true
+	}
+
+	if needPreLaunchStop {
+		preStopCtx, preStopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		var preCanceled atomic.Bool
 		a.mu.Lock()
 		for i := range a.sessions {
 			if a.sessions[i].ID == sessID {
-				a.sessions[i].PID = proc.PID
-				a.sessions[i].killFn = proc.Kill
+				a.sessions[i].killFn = func() error {
+					preCanceled.Store(true)
+					preStopCancel()
+					return nil
+				}
 				break
 			}
 		}
-		if slices.Contains(args, "-S") || slices.Contains(args, "--turn-screen-off") {
-			a.lastQuickState.PhysicalScreenKnown = true
-			a.lastQuickState.PhysicalScreenOff = true
-		}
 		a.mu.Unlock()
-		a.syncSessionsOnMain()
-		if hasAudio {
-			a.triggerCastAudioSync(serial)
-		}
-		if slices.Contains(args, "-S") || slices.Contains(args, "--turn-screen-off") {
-			a.post(func() {
-				a.physicalScreenOff.Set(true)
-			})
-		}
-	}
-
-	if meta.OnSessionStarted != nil {
-		meta.OnSessionStarted(sessID, sessionDone)
-	}
-
-	if exitAfterLaunch {
-		if win != nil {
-			win.Hide()
-		}
-		if tray != nil {
-			tray.SetVisible(false)
-		}
 		go func() {
-			time.Sleep(2500 * time.Millisecond)
-			if !failed.Load() && !a.quitting.Load() {
-				a.quitting.Store(true)
-				mygo.App.Quit()
+			defer preStopCancel()
+			if coldStopHook != nil {
+				coldStopHook(serial, cleanPkg)
 			}
+			_ = scrcpy.ForceStopApp(preStopCtx, a.paths, serial, cleanPkg)
+			if preCanceled.Load() || a.quitting.Load() {
+				removePendingSession()
+				return
+			}
+			_, _ = spawnProcess(true)
 		}()
 		return sessID, true
 	}
 
-	if afterLaunch == "minimize" && win != nil && win.IsVisible() {
-		if closeToTray && tray != nil {
-			win.Hide()
-		} else {
-			win.Minimize()
-		}
-	}
-	return sessID, true
+	return spawnProcess(false)
 }
 
 // OpenAppPermissions opens pkg's Android permissions screen inside a reusable scrcpy virtual display window.

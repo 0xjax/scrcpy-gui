@@ -129,24 +129,38 @@ func TestBuildArgsWithScreenOffAndSerial(t *testing.T) {
 		t.Fatalf("mirror options mismatch: %v", mirrorOff)
 	}
 
-	// Cold-start '+' prefix follows StopAppOnClose / StopOnClose / ForceColdStart.
+	// Cold-start policy is resolved by ShouldColdStart (handled pre-launch via `am stop-app`),
+	// while BuildAppArgsWithOptions deliberately omits upstream `+pkg` so scrcpy-server never
+	// invokes forceStopPackage (which sets Android 15+ FLAG_STOPPED and breaks widgets).
 	dCold := config.DefaultDefaults()
 	dCold.StopAppOnClose = true
+	if !ShouldColdStart(dCold, config.AppEntry{Name: "App", Package: "com.example.app"}, LaunchOptions{}) {
+		t.Fatal("expected global StopAppOnClose to request cold start")
+	}
 	coldGlobal := BuildAppArgsWithOptions(dCold, config.AppEntry{Name: "App", Package: "com.example.app"}, LaunchOptions{})
-	if !slices.Contains(coldGlobal, "--start-app=+com.example.app") || !slices.Contains(coldGlobal, "--vd-name=com.example.app") {
-		t.Fatalf("expected global StopAppOnClose to emit +pkg cold start, got %v", coldGlobal)
+	if !slices.Contains(coldGlobal, "--start-app=com.example.app") || slices.Contains(coldGlobal, "--start-app=+com.example.app") || !slices.Contains(coldGlobal, "--vd-name=com.example.app") {
+		t.Fatalf("expected global StopAppOnClose to omit + prefix in scrcpy args, got %v", coldGlobal)
+	}
+	if ShouldColdStart(dCold, config.AppEntry{Name: "WeChat", Package: "com.tencent.mm", StopOnClose: "never"}, LaunchOptions{}) {
+		t.Fatal("expected StopOnClose=never to skip cold start")
 	}
 	neverOverride := BuildAppArgsWithOptions(dCold, config.AppEntry{Name: "WeChat", Package: "com.tencent.mm", StopOnClose: "never"}, LaunchOptions{})
 	if !slices.Contains(neverOverride, "--start-app=com.tencent.mm") {
 		t.Fatalf("expected StopOnClose=never to omit + prefix, got %v", neverOverride)
 	}
+	if !ShouldColdStart(config.DefaultDefaults(), config.AppEntry{Name: "Video", Package: "com.phoenix.read", StopOnClose: "always"}, LaunchOptions{}) {
+		t.Fatal("expected StopOnClose=always to request cold start")
+	}
 	alwaysOverride := BuildAppArgsWithOptions(config.DefaultDefaults(), config.AppEntry{Name: "Video", Package: "com.phoenix.read", StopOnClose: "always"}, LaunchOptions{})
-	if !slices.Contains(alwaysOverride, "--start-app=+com.phoenix.read") {
-		t.Fatalf("expected StopOnClose=always to emit +pkg cold start, got %v", alwaysOverride)
+	if !slices.Contains(alwaysOverride, "--start-app=com.phoenix.read") || slices.Contains(alwaysOverride, "--start-app=+com.phoenix.read") {
+		t.Fatalf("expected StopOnClose=always to omit + prefix in scrcpy args, got %v", alwaysOverride)
+	}
+	if !ShouldColdStart(config.DefaultDefaults(), config.AppEntry{Name: "WeChat", Package: "com.tencent.mm", StopOnClose: "never"}, LaunchOptions{ForceColdStart: true}) {
+		t.Fatal("expected ForceColdStart to request cold start even when StopOnClose=never")
 	}
 	forcedCold := BuildAppArgsWithOptions(config.DefaultDefaults(), config.AppEntry{Name: "WeChat", Package: "com.tencent.mm", StopOnClose: "never"}, LaunchOptions{ForceColdStart: true})
-	if !slices.Contains(forcedCold, "--start-app=+com.tencent.mm") {
-		t.Fatalf("expected ForceColdStart to emit +pkg cold start, got %v", forcedCold)
+	if !slices.Contains(forcedCold, "--start-app=com.tencent.mm") || slices.Contains(forcedCold, "--start-app=+com.tencent.mm") {
+		t.Fatalf("expected ForceColdStart to omit + prefix in scrcpy args, got %v", forcedCold)
 	}
 
 	// Input mode presets (uhid+local, sdk+local, sdk+fallback), manual hide, and ExtraArgs overrides.
@@ -665,5 +679,75 @@ func TestBuildAppArgsDisableFlexCompat(t *testing.T) {
 	normalArgs := BuildAppArgsWithOptions(d, app, LaunchOptions{})
 	if !slices.Contains(normalArgs, "-x") {
 		t.Fatalf("expected -x flag when DisableFlexDisplay=false, got %v", normalArgs)
+	}
+}
+
+func TestEvaluateStopAppResult(t *testing.T) {
+	cases := []struct {
+		name         string
+		output       string
+		exitCode     int
+		wantOK       bool
+		wantFallback bool
+	}{
+		{
+			name:         "android13_plus_clean_success",
+			output:       "",
+			exitCode:     0,
+			wantOK:       true,
+			wantFallback: false,
+		},
+		{
+			name:         "android12_unknown_command_nonzero",
+			output:       "Unknown command: stop-app\n",
+			exitCode:     255,
+			wantOK:       false,
+			wantFallback: true,
+		},
+		{
+			name:         "android11_unknown_command_zero_exit",
+			output:       "Error: unknown command 'stop-app'",
+			exitCode:     0,
+			wantOK:       false,
+			wantFallback: true,
+		},
+		{
+			name:         "permission_denial_falls_back",
+			output:       "java.lang.SecurityException: Permission Denial: stopAppForUser() requires MANAGE_ACTIVITY_TASKS",
+			exitCode:     255,
+			wantOK:       false,
+			wantFallback: true,
+		},
+		{
+			name:         "device_offline_does_not_fallback",
+			output:       "adb.exe: device offline",
+			exitCode:     1,
+			wantOK:       false,
+			wantFallback: false,
+		},
+		{
+			name:         "device_not_found_does_not_fallback",
+			output:       "adb.exe: device 'SER001' not found",
+			exitCode:     1,
+			wantOK:       false,
+			wantFallback: false,
+		},
+		{
+			name:         "unauthorized_does_not_fallback",
+			output:       "adb.exe: device unauthorized.",
+			exitCode:     1,
+			wantOK:       false,
+			wantFallback: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOK, gotFallback := EvaluateStopAppResult(tc.output, tc.exitCode)
+			if gotOK != tc.wantOK || gotFallback != tc.wantFallback {
+				t.Fatalf("EvaluateStopAppResult(%q, %d) = (%v, %v), want (%v, %v)",
+					tc.output, tc.exitCode, gotOK, gotFallback, tc.wantOK, tc.wantFallback)
+			}
+		})
 	}
 }

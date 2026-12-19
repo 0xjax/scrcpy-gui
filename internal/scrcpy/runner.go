@@ -173,6 +173,13 @@ func appendVirtualDisplayArgs(d config.DefaultsConfig, disp, serial string, forc
 	return parts
 }
 
+// ShouldColdStart reports whether launching app should stop its existing process
+// first (via `am stop-app`, avoiding upstream `scrcpy --start-app=+pkg` which calls
+// `forceStopPackage` and triggers Android 15+ FLAG_STOPPED widget disabling).
+func ShouldColdStart(d config.DefaultsConfig, app config.AppEntry, opts LaunchOptions) bool {
+	return opts.ForceColdStart || config.ResolveStopOnClose(d, app)
+}
+
 // BuildAppArgsWithOptions constructs argv for launching an app with optional serial and screen-off overrides.
 func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts LaunchOptions) []string {
 	extra := SplitArgs(app.ExtraArgs)
@@ -183,12 +190,11 @@ func BuildAppArgsWithOptions(d config.DefaultsConfig, app config.AppEntry, opts 
 	parts := appendVirtualDisplayArgs(d, disp, opts.Serial, opts.ForceTurnScreenOff, opts.DisableFlexDisplay, extra)
 
 	pkg := strings.TrimSpace(app.Package)
-	coldStart := opts.ForceColdStart || config.ResolveStopOnClose(d, app)
-	startPkg := pkg
-	if coldStart && pkg != "" && !strings.HasPrefix(pkg, "+") && !strings.HasPrefix(pkg, "?") {
-		startPkg = "+" + pkg
-	}
-	parts = append(parts, "--start-app="+startPkg)
+	// Never auto-inject upstream `+pkg` here: `scrcpy --start-app=+pkg` invokes
+	// `ActivityManager.forceStopPackage`, which sets Android 15+ FLAG_STOPPED and
+	// disables/shrinks home-screen widgets. Cold starts are handled before launch
+	// via `ForceStopApp` (`am stop-app` with Android <=12 fallback).
+	parts = append(parts, "--start-app="+pkg)
 	parts = append(parts, "--vd-name="+SanitizeAsciiName(pkg))
 
 	if app.NoAudio || opts.ForceNoAudio {
