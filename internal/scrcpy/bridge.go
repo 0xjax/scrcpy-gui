@@ -95,11 +95,11 @@ func DeviceNotificationsEqual(x, y []DeviceNotification) bool {
 	return slices.EqualFunc(x, y, DeviceNotificationEqual)
 }
 
-const deviceDispPowerShellCmd = `echo ---DISP---; dumpsys SurfaceFlinger 2>/dev/null | grep -E '^(Virtual )?Display [0-9]+$|^[[:space:]]*powerMode=' | head -n 10; ` +
-	`dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='`
+const deviceDispPowerShellCmd = `echo ---DISP---; dumpsys -t 3 SurfaceFlinger 2>/dev/null | grep -E '^(Virtual )?Display [0-9]+$|^[[:space:]]*powerMode=' | head -n 10; ` +
+	`dumpsys -t 3 power 2>/dev/null | grep -m 1 'mWakefulness='`
 
-const deviceTrustWinShellCmd = `echo ---TRUST---; dumpsys trust 2>/dev/null | grep -m 4 'deviceLocked='; ` +
-	`echo ---WIN---; dumpsys window policy 2>/dev/null | grep -E 'isStatusBarKeyguard|mShowingLockscreen|mInputRestricted|mKeyguardOccluded' | head -n 8`
+const deviceTrustWinShellCmd = `echo ---TRUST---; dumpsys -t 3 trust 2>/dev/null | grep -m 4 'deviceLocked='; ` +
+	`echo ---WIN---; dumpsys -t 3 window policy 2>/dev/null | grep -E 'isStatusBarKeyguard|mShowingLockscreen|mInputRestricted|mKeyguardOccluded' | head -n 8`
 
 const devicePowerLockStateShellCmd = deviceDispPowerShellCmd + `; ` + deviceTrustWinShellCmd
 
@@ -107,9 +107,9 @@ const quickStateShellCmd = `echo BT=$(settings get global bluetooth_on 2>/dev/nu
 	`echo LP=$(settings get global low_power 2>/dev/null); ` +
 	`echo DND=$(settings get global zen_mode 2>/dev/null); ` +
 	`echo ROT=$(settings get system accelerometer_rotation 2>/dev/null); ` +
-	`echo ---BAT---; dumpsys battery; ` +
+	`echo ---BAT---; dumpsys -t 3 battery; ` +
 	`echo ---VOL---; cmd media_session volume --stream 3 --get 2>/dev/null; ` +
-	`echo ---AUD---; dumpsys audio 2>/dev/null | sed -n '/- STREAM_MUSIC:/,/^$/p'; ` +
+	`echo ---AUD---; dumpsys -t 3 audio 2>/dev/null | sed -n '/- STREAM_MUSIC:/,/^$/p'; ` +
 	deviceDispPowerShellCmd + `; ` +
 	deviceTrustWinShellCmd
 
@@ -476,8 +476,8 @@ type RemoteSubmixBoostResult struct {
 }
 
 const (
-	remoteSubmixDumpMusicCmd = `dumpsys audio 2>/dev/null | { s=0; while read -r l; do case "$l" in "- STREAM_MUSIC:"*) s=1; printf '%s\n' "$l" ;; "- STREAM_"*) [ "$s" = 1 ] && break ;; *) [ "$s" = 1 ] && printf '%s\n' "$l" ;; esac; done; }`
-	remoteSubmixGuardPrefix  = `if dumpsys audio 2>/dev/null | { s=0; while read -r l; do case "$l" in "- STREAM_MUSIC:"*) s=1 ;; "- STREAM_"*) [ "$s" = 1 ] && exit 1 ;; *"Devices:"*remote_submix*) [ "$s" = 1 ] && exit 0 ;; esac; done; exit 1; }; then `
+	remoteSubmixDumpMusicCmd = `dumpsys -t 3 audio 2>/dev/null | { s=0; while read -r l; do case "$l" in "- STREAM_MUSIC:"*) s=1; printf '%s\n' "$l" ;; "- STREAM_"*) [ "$s" = 1 ] && break ;; *) [ "$s" = 1 ] && printf '%s\n' "$l" ;; esac; done; }`
+	remoteSubmixGuardPrefix  = `if dumpsys -t 3 audio 2>/dev/null | { s=0; while read -r l; do case "$l" in "- STREAM_MUSIC:"*) s=1 ;; "- STREAM_"*) [ "$s" = 1 ] && exit 1 ;; *"Devices:"*remote_submix*) [ "$s" = 1 ] && exit 0 ;; esac; done; exit 1; }; then `
 	remoteSubmixGuardSuffix  = `; cmd media_session volume --stream 3 --get 2>/dev/null; echo SUBMIX_GUARD=OK; else echo SUBMIX_GUARD=SKIP; fi`
 )
 
@@ -707,15 +707,15 @@ func SetAutoRotateEnabled(ctx context.Context, p *paths.Paths, serial string, en
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "切换自动旋转失败。", "settings", "put", "system", "accelerometer_rotation", val)
 }
 
-const displayPowerUnlockGuardShell = `w=$(dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='); ` +
+const displayPowerUnlockGuardShell = `w=$(dumpsys -t 3 power 2>/dev/null | grep -m 1 'mWakefulness='); ` +
 	`case "$w" in *Asleep*|*Dozing*) echo ERR:DEVICE_LOCKED; exit 0 ;; esac; ` +
-	`t=$(dumpsys trust 2>/dev/null | grep -m 4 'deviceLocked='); ` +
+	`t=$(dumpsys -t 3 trust 2>/dev/null | grep -m 4 'deviceLocked='); ` +
 	`tline=$(printf '%s\n' "$t" | grep -F -m 1 '(current)'); ` +
 	`if [ -z "$tline" ]; then tline=$(printf '%s\n' "$t" | grep -F -m 1 '(id=0,'); fi; ` +
 	`if [ -z "$tline" ]; then tline=$(printf '%s\n' "$t" | grep -F -m 1 'User '); fi; ` +
 	`if [ -z "$tline" ]; then tline=$(printf '%s\n' "$t" | grep -F -m 1 'deviceLocked='); fi; ` +
 	`case "$tline" in *'deviceLocked=1'*|*'deviceLocked=true'*) echo ERR:DEVICE_LOCKED; exit 0 ;; esac; ` +
-	`win=$(dumpsys window policy 2>/dev/null | grep -E 'isStatusBarKeyguard|mShowingLockscreen|mInputRestricted|mKeyguardOccluded' | head -n 8); ` +
+	`win=$(dumpsys -t 3 window policy 2>/dev/null | grep -E 'isStatusBarKeyguard|mShowingLockscreen|mInputRestricted|mKeyguardOccluded' | head -n 8); ` +
 	`case "$win" in *'mInputRestricted=true'*) echo ERR:DEVICE_LOCKED; exit 0 ;; esac; ` +
 	`case "$win" in *'mKeyguardOccluded=true'*) ;; *'mShowingLockscreen=true'*|*'isStatusBarKeyguard=true'*) echo ERR:DEVICE_LOCKED; exit 0 ;; esac; `
 
@@ -786,24 +786,47 @@ func SetPhysicalDisplayPower(ctx context.Context, p *paths.Paths, serial string,
 	return errors.New("切换手机息屏失败。")
 }
 
-// QueryNotifications reads active Android notifications via `dumpsys notification --noredact` (with fallback).
+const cmdNotifListMarker = "---CMD_NOTIF_LIST---"
+
+// queryNotificationsShellCmd reads active notifications without ever backpressuring
+// NotificationManagerService's mNotificationLock over a potentially stalled wireless ADB socket:
+//  1. On Android 11+, uses `cmd notification list` + per-key `cmd notification get` (capped at 48 keys),
+//     skipping PreferencesHelper/NotificationChannel dump completely and buffering all output in device RAM
+//     before writing a single byte to ADB stdout.
+//  2. On older Android versions where `cmd notification list` is unavailable, falls back to
+//     `dumpsys -t 3 notification --noredact` drained into an on-device awk buffer that emits ONLY
+//     `Notification List:` in END (after dumpsys exits and system_server releases mNotificationLock).
+const queryNotificationsShellCmd = `_k=$(cmd notification list 2>/dev/null); _rc=$?; _ok=0; ` +
+	`if [ "$_rc" -eq 0 ]; then if [ -z "$_k" ]; then _ok=1; else case "$_k" in *"|"*) _ok=1 ;; esac; fi; fi; ` +
+	`if [ "$_ok" -eq 1 ]; then ` +
+	`_out=""; _n=0; ` +
+	`if [ -n "$_k" ]; then ` +
+	`_nl=$(printf '\nx'); _nl=${_nl%x}; _cr=$(printf '\rx'); _cr=${_cr%x}; ` +
+	`_oldifs=$IFS; set -f; IFS=$_nl; ` +
+	`for _key in $_k; do ` +
+	`_key=${_key%$_cr}; [ -z "$_key" ] && continue; ` +
+	`_n=$((_n+1)); [ "$_n" -gt 48 ] && break; ` +
+	`_rec=$(cmd notification get "$_key" 2>/dev/null); ` +
+	`[ -n "$_rec" ] && _out="${_out}${_rec}${_nl}"; ` +
+	`done; ` +
+	`IFS=$_oldifs; set +f; ` +
+	`fi; ` +
+	`printf '%s\n%s' '` + cmdNotifListMarker + `' "$_out"; ` +
+	`else ` +
+	`_dump() { dumpsys -t 3 notification "$@" 2>/dev/null | awk 'BEGIN{s=0;n=0} !s && /^[[:space:]]*Notification List:$/{s=1;a[++n]=$0;next} s{if($0 ~ /^  [^[:space:]]/ && $0 ~ /:$/ && $0 !~ /NotificationRecord\(/){s=0;next} a[++n]=$0} END{for(i=1;i<=n;i++) print a[i]}'; }; ` +
+	`_out=$(_dump --noredact); [ -z "$_out" ] && _out=$(_dump); ` +
+	`printf '%s\n' "$_out"; ` +
+	`fi`
+
+// QueryNotifications reads active Android notifications safely using on-device buffered
+// `cmd notification list`/`get` (Android 11+) with a local-RAM-buffered `dumpsys -t 3 notification` fallback.
 func QueryNotifications(ctx context.Context, p *paths.Paths, serial string) ([]DeviceNotification, error) {
-	res, err := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", "dumpsys", "notification", "--noredact")...)
-	if err != nil || res.ExitCode != 0 {
-		res2, err2 := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", "dumpsys", "notification")...)
-		if err2 != nil {
-			if err != nil {
-				return nil, err
-			}
-			return nil, err2
-		}
-		if res2.ExitCode != 0 {
-			if msg := strings.TrimSpace(res2.Output); msg != "" {
-				return nil, errors.New(msg)
-			}
-			return nil, errors.New("读取手机通知失败。")
-		}
-		res = res2
+	res, err := runADBCommand(ctx, p, 8*time.Second, adbArgs(serial, "shell", queryNotificationsShellCmd)...)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 && strings.TrimSpace(res.Output) == "" {
+		return nil, errors.New("读取手机通知失败。")
 	}
 	return ParseNotificationsDump(res.Output), nil
 }
@@ -889,10 +912,11 @@ func (b *notificationBuilder) build() (DeviceNotification, bool) {
 	return n, true
 }
 
-// ParseNotificationsDump parses Android `dumpsys notification [--noredact]` output into structured items.
+// ParseNotificationsDump parses Android `cmd notification get` or `dumpsys notification [--noredact]` output into structured items.
 func ParseNotificationsDump(output string) []DeviceNotification {
 	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
 	inList := false
+	cmdMode := false
 	var current *notificationBuilder
 	seen := make(map[string]struct{})
 	var out []DeviceNotification
@@ -917,7 +941,10 @@ func ParseNotificationsDump(output string) []DeviceNotification {
 	for _, rawLine := range lines {
 		trimmed := strings.TrimSpace(rawLine)
 		if !inList {
-			if trimmed == "Notification List:" {
+			if trimmed == cmdNotifListMarker {
+				inList = true
+				cmdMode = true
+			} else if trimmed == "Notification List:" {
 				inList = true
 			}
 			continue
@@ -927,9 +954,11 @@ func ParseNotificationsDump(output string) []DeviceNotification {
 		}
 
 		// Top-level dumpsys section boundary ends the Notification List block.
-		leadingSpaces := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
-		if leadingSpaces <= 2 && strings.HasSuffix(trimmed, ":") && !strings.HasPrefix(trimmed, "NotificationRecord(") {
-			break
+		if !cmdMode {
+			leadingSpaces := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+			if leadingSpaces <= 2 && strings.HasSuffix(trimmed, ":") && !strings.HasPrefix(trimmed, "NotificationRecord(") {
+				break
+			}
 		}
 
 		if strings.HasPrefix(trimmed, "NotificationRecord(") {
@@ -942,8 +971,11 @@ func ParseNotificationsDump(output string) []DeviceNotification {
 		}
 
 		if current.extraKind != "" {
-			if isNotificationFieldLine(trimmed) {
+			if isNotificationFieldLine(trimmed) || (trimmed == "}" && strings.HasSuffix(strings.TrimSpace(current.extraBuf.String()), ")")) {
 				current.flushExtra()
+				if trimmed == "}" {
+					continue
+				}
 			} else {
 				if current.extraBuf.Len() > 0 {
 					current.extraBuf.WriteByte('\n')
@@ -1337,7 +1369,7 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-const deviceLockStateShellCmd = deviceTrustWinShellCmd + `; echo ---PWR---; dumpsys power 2>/dev/null | grep -m 1 'mWakefulness='`
+const deviceLockStateShellCmd = deviceTrustWinShellCmd + `; echo ---PWR---; dumpsys -t 3 power 2>/dev/null | grep -m 1 'mWakefulness='`
 
 type dispPowerTracker struct {
 	dispKind       string

@@ -59,9 +59,10 @@ func isIgnoredBackgroundPackage(pkg string) bool {
 	return false
 }
 
-// QueryBackgroundApps reads recent tasks and live LRU processes from the connected phone via read-only ADB.
+// QueryBackgroundApps reads recent tasks and live LRU processes from the connected phone via read-only ADB,
+// buffering `dumpsys -t 3` output in device RAM before writing to ADB stdout.
 func QueryBackgroundApps(ctx context.Context, p *paths.Paths, serial string) ([]DeviceBackgroundApp, error) {
-	const shellCmd = `echo ---RECENTS---; dumpsys activity recents 2>/dev/null; echo ---LRU---; dumpsys activity lru 2>/dev/null`
+	const shellCmd = `_r=$(dumpsys -t 3 activity recents 2>/dev/null); _l=$(dumpsys -t 3 activity lru 2>/dev/null); printf '%s\n%s\n%s\n%s\n' '---RECENTS---' "$_r" '---LRU---' "$_l"`
 	res, err := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", shellCmd)...)
 	if err != nil {
 		return nil, err

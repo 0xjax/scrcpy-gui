@@ -454,9 +454,11 @@ func ParseRunningActivitiesOrientations(output string) map[string]AppOrientation
 	return out
 }
 
-// QueryRunningActivitiesOrientations queries live root-activity orientation states via read-only ADB.
+// QueryRunningActivitiesOrientations queries live root-activity orientation states via read-only ADB,
+// buffering `dumpsys -t 3 activity activities` in device RAM before streaming over ADB.
 func QueryRunningActivitiesOrientations(ctx context.Context, p *paths.Paths, serial string) map[string]AppOrientationLock {
-	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", "dumpsys", "activity", "activities")...)
+	const shellCmd = `_out=$(dumpsys -t 3 activity activities 2>/dev/null); printf '%s\n' "$_out"`
+	res, err := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", shellCmd)...)
 	if err != nil || (res.ExitCode != 0 && strings.TrimSpace(res.Output) == "") {
 		return nil
 	}

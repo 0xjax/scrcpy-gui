@@ -21,9 +21,7 @@ import (
 	"github.com/0xjax/scrcpy-gui/internal/runtime"
 )
 
-const remoteMediaDexPath = "/data/local/tmp/scrcpy-media-helper.dex"
-
-var mediaDexMu sync.Mutex
+const remoteMediaDexPrefix = "scrcpy-media-helper"
 
 // MediaPlaybackState mirrors Android PlaybackState values emitted by IconHelper --media-watch.
 type MediaPlaybackState string
@@ -298,11 +296,10 @@ func WatchDeviceMedia(
 	}
 
 	scrcpyDir := filepath.Dir(adbExe)
-	mediaDexMu.Lock()
+	remoteDexPath := uniqueRemoteDexPath(remoteMediaDexPrefix)
 	pushCtx, cancelPush := context.WithTimeout(ctx, 8*time.Second)
-	pushRes := RunCommandCapture(pushCtx, adbExe, adbArgs(serial, "push", tempDex, remoteMediaDexPath), scrcpyDir, 8*time.Second)
+	pushRes := RunCommandCapture(pushCtx, adbExe, adbArgs(serial, "push", tempDex, remoteDexPath), scrcpyDir, 8*time.Second)
 	cancelPush()
-	mediaDexMu.Unlock()
 	if pushRes.ExitCode != 0 {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -315,17 +312,16 @@ func WatchDeviceMedia(
 	}
 
 	defer func() {
-		mediaDexMu.Lock()
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		_ = RunCommandCapture(cleanCtx, adbExe, adbArgs(serial, "shell", "rm", "-f", remoteMediaDexPath), scrcpyDir, 4*time.Second)
+		_ = RunCommandCapture(cleanCtx, adbExe, adbArgs(serial, "shell", "rm", "-f", remoteDexPath), scrcpyDir, 4*time.Second)
 		cancel()
-		mediaDexMu.Unlock()
 	}()
 
 	shellCmd := fmt.Sprintf(
-		"chmod 444 %s 2>/dev/null; CLASSPATH=%s app_process / IconHelper --media-watch",
-		remoteMediaDexPath,
-		remoteMediaDexPath,
+		"chmod 444 %s 2>/dev/null; [ -r %s ] || exit 1; CLASSPATH=%s app_process / IconHelper --media-watch",
+		remoteDexPath,
+		remoteDexPath,
+		remoteDexPath,
 	)
 	cmd := exec.Command(adbExe, adbArgs(serial, "shell", shellCmd)...)
 	cmd.Dir = scrcpyDir

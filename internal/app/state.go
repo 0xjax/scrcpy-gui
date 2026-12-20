@@ -1094,7 +1094,7 @@ func (a *App) refreshNotifications(force bool) {
 	}
 	go func() {
 		defer a.fetchingNotifs.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		items, err := scrcpy.QueryNotifications(ctx, a.paths, serial)
 		if showSpinner {
@@ -1518,12 +1518,16 @@ func (a *App) RefreshDeviceAsync(force bool) {
 			a.mu.Lock()
 			alreadyInit := a.notifState.Initialized && a.notifState.Serial == resolved.SelectedSerial
 			a.mu.Unlock()
-			if items, nErr := func() ([]scrcpy.DeviceNotification, error) {
-				nCtx, nCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer nCancel()
-				return scrcpy.QueryNotifications(nCtx, a.paths, resolved.SelectedSerial)
-			}(); nErr == nil && a.SelectedSerial() == resolved.SelectedSerial {
-				a.applyNotificationsSnapshot(resolved.SelectedSerial, items, alreadyInit)
+			if a.fetchingNotifs.CompareAndSwap(false, true) {
+				items, nErr := func() ([]scrcpy.DeviceNotification, error) {
+					defer a.fetchingNotifs.Store(false)
+					nCtx, nCancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer nCancel()
+					return scrcpy.QueryNotifications(nCtx, a.paths, resolved.SelectedSerial)
+				}()
+				if nErr == nil && a.SelectedSerial() == resolved.SelectedSerial {
+					a.applyNotificationsSnapshot(resolved.SelectedSerial, items, alreadyInit)
+				}
 			}
 			a.ensureNotificationWatcher(true, resolved.SelectedSerial)
 			a.ensureMediaSyncWatcher(true, resolved.SelectedSerial)
@@ -5970,7 +5974,7 @@ func (a *App) syncNotificationsBaselineAsync(serial string) {
 	}
 	defer a.fetchingNotifs.Store(false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	items, err := scrcpy.QueryNotifications(ctx, a.paths, serial)
 	if err == nil && a.SelectedSerial() == serial {
@@ -5987,7 +5991,7 @@ func (a *App) syncNotificationsFromEvent(ctx context.Context, serial string) boo
 	}
 	defer a.fetchingNotifs.Store(false)
 
-	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	items, err := scrcpy.QueryNotifications(qCtx, a.paths, serial)
 	if err == nil && a.SelectedSerial() == serial {

@@ -150,13 +150,15 @@ func parseIntField(text, prefix string) (int, bool) {
 	return val, true
 }
 
-// QueryVirtualDisplayIDByName queries `adb shell dumpsys display` for a virtual display created under vdName.
+// QueryVirtualDisplayIDByName queries filtered, on-device buffered `dumpsys -t 3 display` output
+// for a virtual display created under vdName without blocking DisplayManagerService on ADB I/O.
 func QueryVirtualDisplayIDByName(ctx context.Context, p *paths.Paths, serial, vdName string) (int, bool) {
 	if strings.TrimSpace(vdName) == "" {
 		return 0, false
 	}
-	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", "dumpsys", "display")...)
-	if err != nil || res.ExitCode != 0 {
+	const shellCmd = `_out=$(dumpsys -t 3 display 2>/dev/null | grep -E 'DisplayViewport\{|type=VIRTUAL'); printf '%s\n' "$_out"`
+	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", shellCmd)...)
+	if err != nil || (res.ExitCode != 0 && strings.TrimSpace(res.Output) == "") {
 		return 0, false
 	}
 	return ParseVirtualDisplayIDByName(res.Output, vdName)

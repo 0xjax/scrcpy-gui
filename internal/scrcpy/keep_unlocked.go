@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/0xjax/scrcpy-gui/internal/paths"
@@ -20,15 +19,13 @@ import (
 )
 
 const (
-	remoteKeepUnlockedDexPath = "/data/local/tmp/scrcpy-keep-unlocked.dex"
+	remoteKeepUnlockedDexPrefix = "scrcpy-keep-unlocked"
 
 	// DefaultKeepUnlockedMinutes is the default one-shot keep-unlocked safety duration (3 hours).
 	DefaultKeepUnlockedMinutes = 180
 )
 
 var (
-	keepUnlockedDexMu sync.Mutex
-
 	// ErrDeviceLocked is returned when an operation requires an unlocked phone screen.
 	ErrDeviceLocked = errors.New("手机已锁屏，请先解锁手机")
 )
@@ -77,11 +74,10 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 	seconds = clampInt(seconds, 60, DefaultKeepUnlockedMinutes*60)
 
 	scrcpyDir := filepath.Dir(adbExe)
-	keepUnlockedDexMu.Lock()
+	remoteDexPath := uniqueRemoteDexPath(remoteKeepUnlockedDexPrefix)
 	pushCtx, cancelPush := context.WithTimeout(ctx, 8*time.Second)
-	pushRes := RunCommandCapture(pushCtx, adbExe, adbArgs(serial, "push", tempDex, remoteKeepUnlockedDexPath), scrcpyDir, 8*time.Second)
+	pushRes := RunCommandCapture(pushCtx, adbExe, adbArgs(serial, "push", tempDex, remoteDexPath), scrcpyDir, 8*time.Second)
 	cancelPush()
-	keepUnlockedDexMu.Unlock()
 	if pushRes.ExitCode != 0 {
 		if ctx.Err() != nil {
 			return false, nil
@@ -94,17 +90,16 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 	}
 
 	defer func() {
-		keepUnlockedDexMu.Lock()
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		_ = RunCommandCapture(cleanCtx, adbExe, adbArgs(serial, "shell", "rm", "-f", remoteKeepUnlockedDexPath), scrcpyDir, 4*time.Second)
+		_ = RunCommandCapture(cleanCtx, adbExe, adbArgs(serial, "shell", "rm", "-f", remoteDexPath), scrcpyDir, 4*time.Second)
 		cancel()
-		keepUnlockedDexMu.Unlock()
 	}()
 
 	shellCmd := fmt.Sprintf(
-		"chmod 444 %s 2>/dev/null; CLASSPATH=%s app_process / IconHelper --keep-unlocked %s",
-		remoteKeepUnlockedDexPath,
-		remoteKeepUnlockedDexPath,
+		"chmod 444 %s 2>/dev/null; [ -r %s ] || exit 1; CLASSPATH=%s app_process / IconHelper --keep-unlocked %s",
+		remoteDexPath,
+		remoteDexPath,
+		remoteDexPath,
 		strconv.Itoa(seconds),
 	)
 	cmd := exec.Command(adbExe, adbArgs(serial, "shell", shellCmd)...)

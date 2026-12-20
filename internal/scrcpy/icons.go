@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -29,6 +30,7 @@ const remoteIconDexPath = "/data/local/tmp/scrcpy-icon-helper.dex"
 
 var (
 	iconDexMu    sync.Mutex
+	remoteDexSeq atomic.Uint64
 	iconExts     = []string{".png", ".ico", ".jpg", ".jpeg", ".bmp", ".webp"}
 	badgePalette = []string{
 		"#16a34a",
@@ -226,6 +228,11 @@ func extractIconDexToTemp() (string, error) {
 		return "", fmt.Errorf("释放图标助手失败：%w", err)
 	}
 	return tempDex, nil
+}
+
+func uniqueRemoteDexPath(prefix string) string {
+	seq := remoteDexSeq.Add(1)
+	return fmt.Sprintf("/data/local/tmp/%s-%d-%d.dex", prefix, os.Getpid(), seq)
 }
 
 func runIconHelperDex(ctx context.Context, p *paths.Paths, serial string, timeout time.Duration, args ...string) (CommandResult, error) {

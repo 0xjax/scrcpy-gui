@@ -823,3 +823,84 @@ func TestParseRemoteSubmixStreamState(t *testing.T) {
 		t.Fatalf("unexpected fallback remote_submix parse: %+v", stFallback)
 	}
 }
+
+func TestParseNotificationsDumpCmdNotificationMode(t *testing.T) {
+	raw := `---CMD_NOTIF_LIST---
+NotificationRecord(0x0f85091e: pkg=com.google.android.gm user=UserHandle{0} id=502661422 tag=gig:1677515840:^sq_ig_i_personal importance=3 key=0|com.google.android.gm|502661422|gig:1677515840:^sq_ig_i_personal|10333: Notification(channel=mail flags=SHOW_LIGHTS|AUTO_CANCEL))
+  uid=10333 userId=0
+  flags=SHOW_LIGHTS|AUTO_CANCEL
+  when=1797777088591/1797777088591
+  stats:
+    freshness=100ms
+  actions={
+      [0] "Archive" -> PendingIntent{66ba215: PendingIntentRecord{8c7276d com.google.android.gm startService}}
+      [1] "Reply" -> PendingIntent{cc331b: PendingIntentRecord{61d2fa2 com.google.android.gm startActivity}}
+    }
+  extras={
+      android.title=String (0xjax)
+      android.subText=String (user@example.com)
+      android.text=SpannableString (Run failed: main)
+      android.bigText=SpannableString (Run failed: main
+Summary:
+Some jobs failed)
+    }
+  effectiveNotificationChannel=NotificationChannel{mId='mail', mName=邮件, mDescription=}
+NotificationRecord(0x02: pkg=com.tencent.mm user=UserHandle{0} id=4097 tag=null importance=4 key=0|com.tencent.mm|4097|null|10123: Notification(channel=msg flags=AUTO_CANCEL))
+  flags=AUTO_CANCEL
+  when=1797777099000/1797777099000
+  extras={
+      android.title=String (李四)
+      android.text=String (在吗)
+    }
+`
+	list := ParseNotificationsDump(raw)
+	if len(list) != 2 {
+		t.Fatalf("expected 2 notifications from cmd notification output, got %d: %+v", len(list), list)
+	}
+	if list[0].Package != "com.tencent.mm" || list[0].Title != "李四" || list[0].Text != "在吗" {
+		t.Fatalf("expected newest WeChat notification first, got %+v", list[0])
+	}
+	gm := list[1]
+	if gm.Package != "com.google.android.gm" || gm.Title != "0xjax" || gm.SubText != "user@example.com" || gm.ChannelName != "邮件" {
+		t.Fatalf("unexpected Gmail notification fields: %+v", gm)
+	}
+	if !strings.Contains(gm.FullText, "Summary:") || !strings.Contains(gm.FullText, "Some jobs failed") || strings.Contains(gm.FullText, "}") {
+		t.Fatalf("expected clean multiline bigText without trailing brace, got %q", gm.FullText)
+	}
+	if len(gm.Actions) != 2 || gm.Actions[0].Title != "Archive" || gm.Actions[0].IsActivity || gm.Actions[1].Title != "Reply" || !gm.Actions[1].IsActivity {
+		t.Fatalf("unexpected Gmail actions: %+v", gm.Actions)
+	}
+
+	// Empty cmd notification list output should cleanly yield 0 items.
+	if empty := ParseNotificationsDump("---CMD_NOTIF_LIST---\n"); len(empty) != 0 {
+		t.Fatalf("expected 0 notifications for empty cmd list, got %+v", empty)
+	}
+}
+
+func TestQueryNotificationsShellCmdSafetyInvariants(t *testing.T) {
+	if strings.ContainsAny(queryNotificationsShellCmd, "\r\n") {
+		t.Fatal("queryNotificationsShellCmd must stay single-line without raw newlines")
+	}
+	for _, want := range []string{
+		"cmd notification list",
+		"cmd notification get",
+		"set -f",
+		"dumpsys -t 3 notification",
+		cmdNotifListMarker,
+	} {
+		if !strings.Contains(queryNotificationsShellCmd, want) {
+			t.Fatalf("queryNotificationsShellCmd missing required safeguard %q", want)
+		}
+	}
+}
+
+func TestUniqueRemoteDexPath(t *testing.T) {
+	p1 := uniqueRemoteDexPath("scrcpy-media-helper")
+	p2 := uniqueRemoteDexPath("scrcpy-media-helper")
+	if p1 == p2 {
+		t.Fatalf("expected distinct remote dex paths, got %q twice", p1)
+	}
+	if !strings.HasPrefix(p1, "/data/local/tmp/scrcpy-media-helper-") || !strings.HasSuffix(p1, ".dex") {
+		t.Fatalf("unexpected remote dex path format: %q", p1)
+	}
+}
