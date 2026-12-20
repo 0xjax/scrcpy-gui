@@ -2162,7 +2162,48 @@ func (a *App) renderActionBar(filteredCards *ui.Memo[[]AppCard]) {
 	})
 }
 
+type uninstalledBannerInfo struct {
+	Count     int
+	FirstName string
+	Sig       string
+}
+
 func (a *App) renderContextBanner() {
+	uninstalledInfo := ui.NewMemo(func() uninstalledBannerInfo {
+		missing := a.uninstalledPkgs.Get()
+		if len(missing) == 0 {
+			return uninstalledBannerInfo{}
+		}
+		cards := a.cards.Get()
+		var info uninstalledBannerInfo
+		keys := make([]string, 0, len(missing))
+		seen := make(map[string]struct{}, len(missing))
+		for _, card := range cards {
+			k := strings.ToLower(strings.TrimSpace(card.Entry.Package))
+			if k == "" || !missing[k] {
+				continue
+			}
+			info.Count++
+			if info.FirstName == "" {
+				name := strings.TrimSpace(card.Entry.Name)
+				if name == "" {
+					name = strings.TrimSpace(card.Entry.Package)
+				}
+				info.FirstName = name
+			}
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				keys = append(keys, k)
+			}
+		}
+		if info.Count == 0 {
+			return uninstalledBannerInfo{}
+		}
+		slices.Sort(keys)
+		info.Sig = strings.Join(keys, ",")
+		return info
+	})
+
 	bannerMode := ui.NewMemo(func() string {
 		if a.activeVersion.Get() == "" {
 			return "no-runtime"
@@ -2176,6 +2217,9 @@ func (a *App) renderContextBanner() {
 		}
 		if a.permHint.Get() != nil {
 			return "perm-blocked"
+		}
+		if info := uninstalledInfo.Get(); info.Count > 0 && a.dismissedUninstalledKey.Get() != info.Sig {
+			return "uninstalled-apps"
 		}
 		return ""
 	})
@@ -2271,6 +2315,42 @@ func (a *App) renderContextBanner() {
 							Tooltip("关闭提示").
 							Style(taskIconBtnStyle).
 							OnClick(func() { a.DismissActivityBlockedHint() }).
+							Children(func() {
+								ui.Icon(icoX).Style(s.Width(13), s.Height(13))
+							})
+					})
+				case "uninstalled-apps":
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(9, 12),
+						s.Gap(8),
+						s.Align(s.Center),
+						s.Radius(10),
+						s.Background(bannerWarnBg),
+						s.BorderWidth(1),
+						s.BorderColor(bannerWarnBorder),
+					).Children(func() {
+						ui.Icon(icoAlertTriangle).Style(s.Width(15), s.Height(15), s.TextColor(bannerWarnText), s.NoShrink(true))
+						ui.Text(func() string {
+							info := uninstalledInfo.Get()
+							if info.Count == 1 && info.FirstName != "" {
+								return "「" + info.FirstName + "」已在当前手机卸载，卡片不可启动"
+							}
+							return fmt.Sprintf("检测到 %d 个应用已在当前手机卸载，卡片不可启动", info.Count)
+						}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(bannerWarnText), s.SingleLine(true))
+						ui.Button("重新检测").
+							Style(secondarySmallBtnStyle).
+							OnClick(func() { a.RecheckInstalledPackagesAsync() })
+						ui.PrimaryButton("移除未安装").
+							Style(primarySmallBtnStyle).
+							OnClick(func() { _, _ = a.RemoveUninstalledApps() })
+						ui.ButtonBase().
+							Label("关闭未安装提示").
+							Tooltip("关闭提示").
+							Style(taskIconBtnStyle).
+							OnClick(func() {
+								a.dismissedUninstalledKey.Set(uninstalledInfo.Peek().Sig)
+							}).
 							Children(func() {
 								ui.Icon(icoX).Style(s.Width(13), s.Height(13))
 							})
@@ -2384,14 +2464,22 @@ func (a *App) renderCard(card AppCard) {
 		return card
 	}
 
+	isUninstalled := func() bool { return a.isPackageUninstalledReactive(pkg) }
+
 	ui.ButtonBase().
 		Ref(&cardEl).
 		Group().
 		Label(displayName).
-		Tooltip(displayName+"\n"+card.Entry.Package).
+		Tooltip(func() string {
+			if isUninstalled() {
+				return displayName + "\n当前手机未安装（" + card.Entry.Package + "）\n点击重新检测，右键可移除卡片"
+			}
+			return displayName + "\n" + card.Entry.Package
+		}).
 		Style(
 			cardStyle,
 			s.When(func() bool { return a.isPackageRunningReactive(pkg) }, cardRunningStyle),
+			s.When(isUninstalled, cardUninstalledStyle),
 			s.When(dragging, cardDraggingStyle),
 			s.When(reorderOver, cardReorderOverStyle),
 		).
@@ -2489,33 +2577,37 @@ func (a *App) renderCard(card AppCard) {
 				s.Gap(4),
 				s.Align(s.Center),
 			).Children(func() {
-				ui.Show(func() bool { return a.isPackageRunningReactive(pkg) }, func() {
-					ui.Row().Style(
-						s.Align(s.Center),
-						s.Gap(4),
-						s.Padding(2, 6),
-						s.Radius(999),
-						s.Background(activeBg),
-						s.BorderWidth(1),
-						s.BorderColor(accentSoftBorder),
-						s.TextColor(activeTxt),
-					).Children(func() {
-						ui.Box().Style(s.Width(5), s.Height(5), s.Radius(999), s.Background(s.Palette.Success), s.NoShrink(true))
-						ui.Text("运行").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.NoWrap(true))
+				ui.Show(isUninstalled, func() {
+					ui.Text("未安装").Style(uninstalledPillStyle)
+				}, func() {
+					ui.Show(func() bool { return a.isPackageRunningReactive(pkg) }, func() {
+						ui.Row().Style(
+							s.Align(s.Center),
+							s.Gap(4),
+							s.Padding(2, 6),
+							s.Radius(999),
+							s.Background(activeBg),
+							s.BorderWidth(1),
+							s.BorderColor(accentSoftBorder),
+							s.TextColor(activeTxt),
+						).Children(func() {
+							ui.Box().Style(s.Width(5), s.Height(5), s.Radius(999), s.Background(s.Palette.Success), s.NoShrink(true))
+							ui.Text("运行").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.NoWrap(true))
+						})
 					})
-				})
-				if card.Entry.NoAudio {
-					ui.Box().Style(s.Padding(2, 5), s.Radius(6), s.Background(muteBg), s.TextColor(muteText)).Children(func() {
-						ui.Icon(icoVolumeMute).Style(s.Width(10), s.Height(10))
-					})
-				}
-				if hasCustomDisplay {
-					if card.IsPortrait {
-						ui.Text("竖").Style(pillBaseStyle, s.Background(portraitBg), s.TextColor(portraitTxt))
-					} else {
-						ui.Text("自").Style(pillBaseStyle, s.Background(customBg), s.TextColor(customTxt))
+					if card.Entry.NoAudio {
+						ui.Box().Style(s.Padding(2, 5), s.Radius(6), s.Background(muteBg), s.TextColor(muteText)).Children(func() {
+							ui.Icon(icoVolumeMute).Style(s.Width(10), s.Height(10))
+						})
 					}
-				}
+					if hasCustomDisplay {
+						if card.IsPortrait {
+							ui.Text("竖").Style(pillBaseStyle, s.Background(portraitBg), s.TextColor(portraitTxt))
+						} else {
+							ui.Text("自").Style(pillBaseStyle, s.Background(customBg), s.TextColor(customTxt))
+						}
+					}
+				})
 			})
 
 			ui.ButtonBase().
@@ -2552,6 +2644,12 @@ func (a *App) renderCard(card AppCard) {
 				s.TextAlign(s.Center),
 				s.FontSize(12.5),
 				s.FontWeight(s.Medium),
+				s.TextColor(func() s.Color {
+					if isUninstalled() {
+						return s.Palette.TextMuted
+					}
+					return s.Palette.Text
+				}),
 			)
 		})
 }
@@ -2574,6 +2672,31 @@ func (a *App) buildCardMenu(m *ui.Menu, card AppCard) {
 				break
 			}
 		}
+	}
+	if activeSess == nil && a.isPackageUninstalled(pkg) {
+		m.Item("移除卡片").Icon(micoTrash).Danger().OnClick(func() {
+			_ = a.DeleteApp(idx)
+		})
+		m.Item("重新检测安装状态").Icon(micoRefresh).OnClick(func() {
+			a.RecheckInstalledPackagesAsync()
+		})
+		m.Separator()
+		m.Item("编辑应用...").Icon(micoEdit).OnClick(func() {
+			copyCard := card
+			a.editingCard.Set(&copyCard)
+		})
+		m.Submenu("排序", func(sub *ui.Menu) {
+			sub.Item("移至首位").Icon(micoLeft).Disabled(idx <= 0).OnClick(func() {
+				_ = a.MoveAppTo(idx, 0)
+			})
+			sub.Item("前移").Icon(micoLeft).Disabled(idx <= 0).OnClick(func() {
+				_ = a.MoveApp(idx, -1)
+			})
+			sub.Item("后移").Icon(micoRight).Disabled(idx >= total-1).OnClick(func() {
+				_ = a.MoveApp(idx, 1)
+			})
+		}).Icon(micoLayers)
+		return
 	}
 	if activeSess != nil {
 		sessID := activeSess.ID

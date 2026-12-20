@@ -110,11 +110,14 @@ type App struct {
 	lastQuickState       scrcpy.DeviceQuickState
 	lastDND              bool
 	autoIconAttempted    map[string]bool
-	catalogItems         []scrcpy.DeviceAppItem
-	catalogDeviceKey     string
-	catalogUpdatedAt     time.Time
-	catalogNameByPkg     map[string]string
-	catalogIconAttempted map[string]bool
+	catalogItems           []scrcpy.DeviceAppItem
+	catalogDeviceKey       string
+	catalogUpdatedAt       time.Time
+	catalogNameByPkg       map[string]string
+	catalogIconAttempted   map[string]bool
+	installedPkgSerial     string
+	installedPkgs          map[string]struct{}
+	installedPkgsCheckedAt time.Time
 	iconCache            map[string]cachedBitmap
 	trayIconPNG          []byte
 	trayBadgedPNG        []byte
@@ -188,8 +191,9 @@ type App struct {
 	fetchingQuick     atomic.Bool
 	fetchingNotifs    atomic.Bool
 	fetchingBgApps    atomic.Bool
-	fetchingFiles     atomic.Bool
-	syncingCatalog    atomic.Bool
+	fetchingFiles         atomic.Bool
+	fetchingInstalledPkgs atomic.Bool
+	syncingCatalog        atomic.Bool
 	syncingNotifIcons  atomic.Bool
 	syncingOrientLocks atomic.Bool
 	orientCacheSaveMu  sync.Mutex
@@ -238,15 +242,18 @@ type App struct {
 	pushPhoneFileHook             func(context.Context, string, string, string) (string, error)
 	queryStaticOrientHook         func(ctx context.Context, serial string, pkgs []string) map[string]scrcpy.AppOrientationLock
 	queryRunningOrientHook        func(ctx context.Context, serial string) map[string]scrcpy.AppOrientationLock
+	queryInstalledPackagesHook    func(ctx context.Context, serial string) (map[string]struct{}, error)
 	runtimeOrientProbeDelays      []time.Duration
 	openAppPermissionsHook        func(ctx context.Context, serial string, displayID int, pkg string) (bool, error)
 	permHintNotifyHook            func(ActivityBlockedHint)
 
 	// Reactive UI signals (written only on the UI thread via post/handlers)
-	cards              *ui.Signal[[]AppCard]
-	appCatalog         *ui.Signal[[]scrcpy.DeviceAppItem]
-	catalogSyncing     *ui.Signal[bool]
-	iconCacheRev       *ui.Signal[int]
+	cards                   *ui.Signal[[]AppCard]
+	appCatalog              *ui.Signal[[]scrcpy.DeviceAppItem]
+	catalogSyncing          *ui.Signal[bool]
+	uninstalledPkgs         *ui.Signal[map[string]bool]
+	dismissedUninstalledKey *ui.Signal[string]
+	iconCacheRev            *ui.Signal[int]
 	pkgOrientRev       *ui.Signal[int]
 	runningSessions    *ui.Signal[[]RunningSession]
 	backgroundApps     *ui.Signal[[]scrcpy.DeviceBackgroundApp]
@@ -398,6 +405,8 @@ func New(p *paths.Paths, cfg *config.AppConfig, trayIconPNG []byte) *App {
 		cards:                       ui.NewSignalFunc([]AppCard(nil), nil),
 		appCatalog:                  ui.NewSignalFunc(slices.Clone(cache.Apps), deviceAppItemsEqual),
 		catalogSyncing:              ui.NewSignal(false),
+		uninstalledPkgs:             ui.NewSignalFunc(map[string]bool{}, maps.Equal),
+		dismissedUninstalledKey:     ui.NewSignal(""),
 		iconCacheRev:                ui.NewSignal(0),
 		pkgOrientRev:                ui.NewSignal(0),
 		runningSessions:      ui.NewSignalFunc([]RunningSession(nil), runningSessionsEqual),
@@ -514,13 +523,268 @@ func (a *App) syncCardsOnMain() {
 	a.mu.Lock()
 	cards := a.rebuildCardsLocked()
 	ver := runtime.ActiveVersion(a.paths)
+	missing := a.computeUninstalledPackagesLocked()
 	a.mu.Unlock()
 
 	a.post(func() {
 		a.cards.Set(cards)
 		a.activeVersion.Set(ver)
+		a.uninstalledPkgs.Set(missing)
 		a.iconCacheRev.Update(func(v int) int { return v + 1 })
 	})
+}
+
+func (a *App) computeUninstalledPackagesLocked() map[string]bool {
+	out := make(map[string]bool)
+	if a.lastDevice.State != scrcpy.StateConnected {
+		return out
+	}
+	serial := strings.TrimSpace(a.selectedSerial)
+	if serial == "" || a.installedPkgSerial != serial || len(a.installedPkgs) == 0 {
+		return out
+	}
+	for _, entry := range a.cfg.Apps {
+		pkg := strings.TrimSpace(entry.Package)
+		if !scrcpy.IsValidPackageName(pkg) {
+			continue
+		}
+		key := strings.ToLower(pkg)
+		if _, ok := a.installedPkgs[key]; !ok {
+			out[key] = true
+		}
+	}
+	return out
+}
+
+func (a *App) isPackageUninstalledLocked(pkg string) bool {
+	if a.lastDevice.State != scrcpy.StateConnected {
+		return false
+	}
+	serial := strings.TrimSpace(a.selectedSerial)
+	if serial == "" || a.installedPkgSerial != serial || len(a.installedPkgs) == 0 {
+		return false
+	}
+	clean := strings.TrimSpace(pkg)
+	if !scrcpy.IsValidPackageName(clean) {
+		return false
+	}
+	_, ok := a.installedPkgs[strings.ToLower(clean)]
+	return !ok
+}
+
+func (a *App) isPackageUninstalled(pkg string) bool {
+	key := strings.ToLower(strings.TrimSpace(pkg))
+	if key == "" {
+		return false
+	}
+	return a.uninstalledPkgs.Peek()[key]
+}
+
+func (a *App) isPackageUninstalledReactive(pkg string) bool {
+	key := strings.ToLower(strings.TrimSpace(pkg))
+	if key == "" {
+		return false
+	}
+	return a.uninstalledPkgs.Get()[key]
+}
+
+func (a *App) clearInstalledPackages() {
+	a.mu.Lock()
+	a.installedPkgSerial = ""
+	a.installedPkgs = nil
+	a.installedPkgsCheckedAt = time.Time{}
+	a.mu.Unlock()
+
+	a.post(func() {
+		a.uninstalledPkgs.Set(map[string]bool{})
+	})
+}
+
+func (a *App) applyInstalledPackages(serial string, pkgs map[string]struct{}) int {
+	if strings.TrimSpace(serial) == "" || len(pkgs) == 0 {
+		return 0
+	}
+	cloned := maps.Clone(pkgs)
+	now := time.Now()
+
+	var prunedCatalog []scrcpy.DeviceAppItem
+	var prunedDevKey string
+	var persistPath *paths.Paths
+	catalogChanged := false
+
+	a.mu.Lock()
+	if a.lastDevice.State != scrcpy.StateConnected || a.selectedSerial != serial {
+		a.mu.Unlock()
+		return 0
+	}
+	a.installedPkgSerial = serial
+	a.installedPkgs = cloned
+	a.installedPkgsCheckedAt = now
+
+	curDevKey := a.currentDeviceCatalogKeyLocked()
+	if curDevKey != "" && a.catalogDeviceKey == curDevKey && len(a.catalogItems) > 0 {
+		filtered := make([]scrcpy.DeviceAppItem, 0, len(a.catalogItems))
+		for _, it := range a.catalogItems {
+			k := strings.ToLower(strings.TrimSpace(it.Package))
+			if k == "" {
+				continue
+			}
+			if _, ok := cloned[k]; ok {
+				filtered = append(filtered, it)
+			}
+		}
+		if len(filtered) != len(a.catalogItems) && len(filtered) > 0 {
+			catalogChanged = true
+			a.catalogItems = filtered
+			nameMap := make(map[string]string, len(filtered))
+			for _, it := range filtered {
+				k := strings.ToLower(strings.TrimSpace(it.Package))
+				name := strings.TrimSpace(it.Name)
+				if k != "" && name != "" {
+					if _, exists := nameMap[k]; !exists {
+						nameMap[k] = name
+					}
+				}
+			}
+			a.catalogNameByPkg = nameMap
+			prunedCatalog = slices.Clone(filtered)
+			prunedDevKey = curDevKey
+			persistPath = a.paths
+		}
+	}
+
+	missing := a.computeUninstalledPackagesLocked()
+	missingCount := len(missing)
+	a.mu.Unlock()
+
+	if catalogChanged && persistPath != nil {
+		_ = scrcpy.SaveAppCatalogCache(persistPath, scrcpy.AppCatalogCache{
+			DeviceKey: prunedDevKey,
+			UpdatedAt: now.Unix(),
+			Apps:      prunedCatalog,
+		})
+	}
+	a.post(func() {
+		a.uninstalledPkgs.Set(missing)
+		if catalogChanged {
+			a.appCatalog.Set(slices.Clone(prunedCatalog))
+		}
+	})
+	return missingCount
+}
+
+// RefreshInstalledPackagesAsync queries the connected device's installed packages via `adb shell pm list packages`
+// to detect cards whose Android apps were uninstalled.
+func (a *App) RefreshInstalledPackagesAsync(force bool) {
+	a.refreshInstalledPackagesAsync(force, false)
+}
+
+// RecheckInstalledPackagesAsync forces an installed-package check and reports the outcome in the footer bar.
+func (a *App) RecheckInstalledPackagesAsync() {
+	a.refreshInstalledPackagesAsync(true, true)
+}
+
+func (a *App) refreshInstalledPackagesAsync(force, reportFooter bool) {
+	a.mu.Lock()
+	hook := a.queryInstalledPackagesHook
+	disable := a.disableDeviceActions && hook == nil
+	connected := a.lastDevice.State == scrcpy.StateConnected
+	serial := a.selectedSerial
+	fresh := !force &&
+		a.installedPkgSerial == serial &&
+		len(a.installedPkgs) > 0 &&
+		time.Since(a.installedPkgsCheckedAt) < 8*time.Second
+	a.mu.Unlock()
+
+	if disable || !connected || serial == "" || a.quitting.Load() {
+		if reportFooter && !connected {
+			a.setFooter("error", "未检测到已连接设备，无法检测安装状态")
+		}
+		return
+	}
+	if fresh {
+		return
+	}
+	if !a.fetchingInstalledPkgs.CompareAndSwap(false, true) {
+		return
+	}
+
+	go func() {
+		defer a.fetchingInstalledPkgs.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		var (
+			pkgs map[string]struct{}
+			err  error
+		)
+		if hook != nil {
+			pkgs, err = hook(ctx, serial)
+		} else {
+			pkgs, err = scrcpy.QueryInstalledPackages(ctx, a.paths, serial)
+		}
+		if err != nil || len(pkgs) == 0 {
+			if reportFooter {
+				a.setFooter("error", "重新检测失败，请确认手机连接状态")
+			}
+			return
+		}
+		remaining := a.applyInstalledPackages(serial, pkgs)
+		if reportFooter {
+			if remaining == 0 {
+				a.setFooter("success", "已重新检测，全部应用均已安装")
+			} else {
+				a.setFooter("info", fmt.Sprintf("已重新检测，仍有 %d 个应用未在当前手机安装", remaining))
+			}
+		}
+	}()
+}
+
+// RemoveUninstalledApps removes all configured cards confirmed uninstalled on the connected device.
+func (a *App) RemoveUninstalledApps() (int, error) {
+	a.mu.Lock()
+	missing := a.computeUninstalledPackagesLocked()
+	if len(missing) == 0 {
+		a.mu.Unlock()
+		return 0, nil
+	}
+	kept := make([]config.AppEntry, 0, len(a.cfg.Apps))
+	removed := 0
+	var lastName string
+	for _, entry := range a.cfg.Apps {
+		key := strings.ToLower(strings.TrimSpace(entry.Package))
+		if missing[key] {
+			removed++
+			name := strings.TrimSpace(entry.Name)
+			if name == "" {
+				name = entry.Package
+			}
+			lastName = name
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if removed == 0 {
+		a.mu.Unlock()
+		return 0, nil
+	}
+	a.cfg.Apps = kept
+	err := config.Save(a.paths, a.cfg)
+	a.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+
+	a.post(func() {
+		a.dismissedUninstalledKey.Set("")
+	})
+	a.syncCardsOnMain()
+	if removed == 1 {
+		a.setFooter("success", "已移除未安装应用："+lastName)
+	} else {
+		a.setFooter("success", fmt.Sprintf("已清理 %d 个未安装应用卡片", removed))
+	}
+	return removed, nil
 }
 
 func (a *App) bumpIconCacheRev() {
@@ -1331,6 +1595,7 @@ func (a *App) SelectDevice(serial string) {
 
 	a.resetNotificationTracking()
 	a.clearBackgroundApps()
+	a.clearInstalledPackages()
 	a.clearPackageOrientationCache()
 	a.hydrateRuntimeOrientationCache(scrcpy.DeviceCatalogKey(*chosen))
 	a.syncKeepUnlocked()
@@ -1344,6 +1609,7 @@ func (a *App) SelectDevice(serial string) {
 		a.warmupBackgroundAppsAsync()
 		go a.SyncAppOrientationLocksAsync()
 		go a.fetchMissingIconsAsync(nil, false)
+		go a.RefreshInstalledPackagesAsync(true)
 		go a.SyncAppCatalogAsync(false)
 	}
 	a.mu.Lock()
@@ -1426,6 +1692,7 @@ func (a *App) StartDeviceMonitor() {
 				if (winVisible || hasSessions) && now.Sub(lastQuickRefresh) >= 60*time.Second {
 					lastQuickRefresh = now
 					a.RefreshQuickStateAsync()
+					a.RefreshInstalledPackagesAsync(false)
 				}
 			}
 		}
@@ -1534,6 +1801,7 @@ func (a *App) RefreshDeviceAsync(force bool) {
 			a.warmupBackgroundAppsAsync()
 			go a.SyncAppOrientationLocksAsync()
 			a.fetchMissingIconsAsync(nil, false)
+			go a.RefreshInstalledPackagesAsync(force)
 			go a.SyncAppCatalogAsync(false)
 		} else {
 			a.ensureNotificationWatcher(false, "")
@@ -1547,6 +1815,7 @@ func (a *App) RefreshDeviceAsync(force bool) {
 			})
 			a.resetNotificationTracking()
 			a.clearBackgroundApps()
+			a.clearInstalledPackages()
 			a.clearPackageOrientationCache()
 		}
 	}()
@@ -1904,9 +2173,62 @@ func (a *App) LaunchAppWithOptions(index int, forceNoAudio, forceTurnScreenOff b
 			existing = &sess
 		}
 	}
+	uninstalled := a.isPackageUninstalledLocked(appEntry.Package)
+	hook := a.queryInstalledPackagesHook
+	disableCheck := a.disableDeviceActions && hook == nil
 	a.mu.Unlock()
 
 	if existing != nil && a.FocusSession(existing.ID) {
+		return
+	}
+	if uninstalled {
+		label := strings.TrimSpace(appEntry.Name)
+		if label == "" {
+			label = appEntry.Package
+		}
+		if disableCheck || strings.TrimSpace(serial) == "" {
+			a.setFooter("error", "「"+label+"」未在当前手机安装，可移除卡片或重新检测")
+			return
+		}
+		targetPkg := strings.TrimSpace(appEntry.Package)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var (
+				pkgs map[string]struct{}
+				err  error
+			)
+			if hook != nil {
+				pkgs, err = hook(ctx, serial)
+			} else {
+				pkgs, err = scrcpy.QueryInstalledPackages(ctx, a.paths, serial)
+			}
+			if err != nil || len(pkgs) == 0 {
+				a.setFooter("error", "「"+label+"」未在当前手机安装，请确认手机连接后重试")
+				return
+			}
+			a.applyInstalledPackages(serial, pkgs)
+			if _, ok := pkgs[strings.ToLower(targetPkg)]; ok {
+				a.mu.Lock()
+				launchIdx := -1
+				if index >= 0 && index < len(a.cfg.Apps) && strings.EqualFold(strings.TrimSpace(a.cfg.Apps[index].Package), targetPkg) {
+					launchIdx = index
+				} else {
+					for i, e := range a.cfg.Apps {
+						if strings.EqualFold(strings.TrimSpace(e.Package), targetPkg) {
+							launchIdx = i
+							break
+						}
+					}
+				}
+				a.mu.Unlock()
+				if launchIdx >= 0 {
+					a.LaunchAppFresh(launchIdx, forceNoAudio, forceTurnScreenOff, false)
+				}
+				return
+			}
+			a.setFooter("error", "「"+label+"」未在当前手机安装，可点击顶部「移除未安装」或右键移除")
+		}()
 		return
 	}
 	a.LaunchAppFresh(index, forceNoAudio, forceTurnScreenOff, false)
@@ -3971,10 +4293,28 @@ func (a *App) launchManaged(args []string, label, pkg, serial string, stopOnClos
 	_, _ = a.launchManagedWithMeta(args, label, pkg, serial, stopOnClose, isMirror, hasAudio, wantsAudio, winOpts, managedLaunchMeta{})
 }
 
+func resolveAfterLaunchWindowAction(afterLaunch string, hasTray, suppressExit bool) string {
+	switch strings.ToLower(strings.TrimSpace(afterLaunch)) {
+	case "exit":
+		if suppressExit {
+			return ""
+		}
+		return "exit"
+	case "tray":
+		if hasTray {
+			return "hide"
+		}
+		return "minimize"
+	case "minimize":
+		return "minimize"
+	default:
+		return ""
+	}
+}
+
 func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, stopOnClose, isMirror, hasAudio, wantsAudio bool, winOpts scrcpy.WindowAdjustOptions, meta managedLaunchMeta) (int64, bool) {
 	a.mu.Lock()
 	afterLaunch := a.cfg.Defaults.AfterLaunch
-	closeToTray := a.cfg.Defaults.CloseToTray
 	win := a.win
 	tray := a.tray
 	disableLaunch := a.disableNativeLaunch
@@ -4065,7 +4405,7 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 	a.mu.Unlock()
 	a.syncSessionsOnMain()
 
-	exitAfterLaunch := afterLaunch == "exit" && !meta.SuppressExitAfterLaunch
+	afterAction := resolveAfterLaunchWindowAction(afterLaunch, tray != nil, meta.SuppressExitAfterLaunch)
 	var failed atomic.Bool
 	sessionDone := make(chan struct{})
 	var closeSessionDone sync.Once
@@ -4238,7 +4578,8 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 			}
 		}
 
-		if exitAfterLaunch {
+		switch afterAction {
+		case "exit":
 			runUI(func() {
 				if win != nil {
 					win.Hide()
@@ -4255,18 +4596,22 @@ func (a *App) launchManagedWithMeta(args []string, label, pkg, serial string, st
 				}
 			}()
 			return sessID, true
-		}
-
-		if afterLaunch == "minimize" && win != nil {
-			runUI(func() {
-				if win.IsVisible() {
-					if closeToTray && tray != nil {
+		case "hide":
+			if win != nil {
+				runUI(func() {
+					if win.IsVisible() {
 						win.Hide()
-					} else {
+					}
+				})
+			}
+		case "minimize":
+			if win != nil {
+				runUI(func() {
+					if win.IsVisible() {
 						win.Minimize()
 					}
-				}
-			})
+				})
+			}
 		}
 		return sessID, true
 	}

@@ -75,7 +75,7 @@ func Run() int {
 	fmt.Printf("Defaults: closeToTray=%v, afterLaunch=%s, theme=%s, titleBarTheme=%s\n",
 		cfg.Defaults.CloseToTray, cfg.Defaults.AfterLaunch, cfg.Defaults.Theme, cfg.Defaults.TitleBarTheme)
 
-	validAction := cfg.Defaults.AfterLaunch == "keep" || cfg.Defaults.AfterLaunch == "minimize" || cfg.Defaults.AfterLaunch == "exit"
+	validAction := cfg.Defaults.AfterLaunch == "keep" || cfg.Defaults.AfterLaunch == "minimize" || cfg.Defaults.AfterLaunch == "tray" || cfg.Defaults.AfterLaunch == "exit"
 	validTheme := cfg.Defaults.Theme == "system" || cfg.Defaults.Theme == "light" || cfg.Defaults.Theme == "dark"
 	validTitleBarTheme := cfg.Defaults.TitleBarTheme == "auto" || cfg.Defaults.TitleBarTheme == "dark" || cfg.Defaults.TitleBarTheme == "light" || cfg.Defaults.TitleBarTheme == "follow" || cfg.Defaults.TitleBarTheme == "system"
 	if cfg.Apps == nil || !validAction || !validTheme || !validTitleBarTheme {

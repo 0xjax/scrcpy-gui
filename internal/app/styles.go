@@ -459,6 +459,14 @@ var (
 		s.BorderColor(accentSoftBorder),
 	)
 
+	cardUninstalledStyle = s.Of(
+		s.Background(surfaceRecessed),
+		s.BorderStyle(s.Dashed),
+		s.BorderColor(s.Palette.BorderStrong),
+		s.Shadow([]s.BoxShadow(nil)),
+		s.Opacity(0.68),
+	)
+
 	workspaceDropOverStyle = s.Of(
 		s.BorderWidth(2),
 		s.BorderStyle(s.Dashed),
@@ -859,6 +867,16 @@ var (
 		s.FontSize(10.5),
 		s.FontWeight(s.Semibold),
 		s.NoShrink(true),
+	)
+
+	uninstalledPillStyle = s.Of(
+		pillBaseStyle,
+		s.Radius(999),
+		s.Background(bannerWarnBg),
+		s.BorderWidth(1),
+		s.BorderColor(bannerWarnBorder),
+		s.TextColor(bannerWarnText),
+		s.NoWrap(true),
 	)
 
 	// Floating Device Control Center Bar & Quick Apps Flyout styles

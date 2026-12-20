@@ -89,7 +89,7 @@ var (
 	}
 	themeValues       = []string{"system", "light", "dark"}
 	titleBarValues    = []string{"auto", "dark", "light", "system"}
-	afterValues       = []string{"keep", "minimize", "exit"}
+	afterValues       = []string{"keep", "minimize", "tray", "exit"}
 	floatingBarValues = []string{floatingBarModeTitlebar, floatingBarModeFloating, floatingBarModeOff}
 	inputModePresets  = []inputModePreset{
 		{
@@ -579,6 +579,7 @@ func (a *App) renderAddDialog() {
 					}
 					a.setAppCatalog(items, deviceKey, true)
 					go a.warmCatalogIconsAsync(serial, items)
+					go a.RefreshInstalledPackagesAsync(true)
 				})
 			}()
 		}
@@ -1299,7 +1300,7 @@ func (a *App) renderSettingsDialog() {
 								})
 								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 									ui.Text("启动应用后").Style(s.Width(84), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Medium))
-									renderSegmentedLabels(afterIdx, "启动应用后", "保持打开", "最小化", "自动退出").Style(s.Grow(1), s.MinWidth(0))
+									renderSegmentedLabels(afterIdx, "启动应用后", "保持打开", "最小化", "隐藏到托盘", "自动退出").Style(s.Grow(1), s.MinWidth(0))
 								})
 								ui.Divider()
 								renderSwitchRow(traySig, "关闭主窗口时最小化到托盘", "", nil)

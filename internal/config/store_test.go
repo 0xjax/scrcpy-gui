@@ -300,3 +300,39 @@ func TestLegacyKeepUnlockedMinutesIgnoredOnLoad(t *testing.T) {
 		t.Fatalf("unexpected Apps after legacy load: %+v", loaded.Apps)
 	}
 }
+
+func TestAfterLaunchNormalizeAndRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", "keep"},
+		{"keep", "keep"},
+		{"MINIMIZE", "minimize"},
+		{"tray", "tray"},
+		{" TRAY ", "tray"},
+		{"hide", "tray"},
+		{"exit", "exit"},
+		{"unknown", "keep"},
+	} {
+		c := &AppConfig{Defaults: DefaultsConfig{AfterLaunch: tc.in}}
+		Normalize(c)
+		if c.Defaults.AfterLaunch != tc.want {
+			t.Fatalf("Normalize(AfterLaunch=%q) = %q, want %q", tc.in, c.Defaults.AfterLaunch, tc.want)
+		}
+	}
+
+	p := paths.NewForRoot(t.TempDir())
+	rt := CreateDefault()
+	rt.Defaults.AfterLaunch = "tray"
+	if err := Save(p, rt); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.Defaults.AfterLaunch != "tray" {
+		t.Fatalf("round-trip AfterLaunch = %q, want %q", loaded.Defaults.AfterLaunch, "tray")
+	}
+}

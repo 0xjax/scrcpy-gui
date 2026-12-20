@@ -33,7 +33,9 @@ func Normalize(cfg *AppConfig) {
 
 	afterLaunch := strings.ToLower(strings.TrimSpace(cfg.Defaults.AfterLaunch))
 	switch afterLaunch {
-	case "keep", "minimize", "exit":
+	case "keep", "minimize", "tray", "exit":
+	case "hide":
+		afterLaunch = "tray"
 	default:
 		afterLaunch = "keep"
 	}

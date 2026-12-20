@@ -1555,9 +1555,16 @@ func (a *App) FloatingAppsFlyoutView() {
 				OnSubmit(func() {
 					list := filtered.Peek()
 					if len(list) > 0 {
-						idx := a.cardIndexByKey(list[0].Key)
+						chosen := list[0]
+						for _, item := range list {
+							if !a.isPackageUninstalled(item.Entry.Package) {
+								chosen = item
+								break
+							}
+						}
+						idx := a.cardIndexByKey(chosen.Key)
 						if idx < 0 {
-							idx = list[0].Index
+							idx = chosen.Index
 						}
 						a.CloseFloatingFlyout()
 						a.LaunchApp(idx, false)
@@ -1610,10 +1617,20 @@ func (a *App) FloatingAppsFlyoutView() {
 								return card
 							}
 
+							isUninstalled := func() bool { return a.isPackageUninstalledReactive(pkg) }
+
 							ui.ButtonBase().
 								Label(label).
-								Tooltip(label + "\n" + pkg).
-								Style(floatingQuickCardStyle).
+								Tooltip(func() string {
+									if isUninstalled() {
+										return label + "\n当前手机未安装（" + pkg + "）\n点击重新检测，右键可移除卡片"
+									}
+									return label + "\n" + pkg
+								}).
+								Style(
+									floatingQuickCardStyle,
+									s.When(isUninstalled, cardUninstalledStyle),
+								).
 								OnClick(func() {
 									idx := a.cardIndexByKey(cardKey)
 									if idx < 0 {
@@ -1626,7 +1643,7 @@ func (a *App) FloatingAppsFlyoutView() {
 								Children(func() {
 									ui.Box().Style(s.Width(38), s.Height(38), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 										renderAppIconWell(card.Bitmap, card.BadgeText, card.BadgeColor, 38, 10, 13.5)
-										ui.Show(func() bool { return a.isPackageRunningReactive(pkg) }, func() {
+										ui.Show(isUninstalled, func() {
 											ui.Box().Style(
 												s.Position(s.Absolute),
 												s.Top(0),
@@ -1634,13 +1651,39 @@ func (a *App) FloatingAppsFlyoutView() {
 												s.Width(8),
 												s.Height(8),
 												s.Radius(999),
-												s.Background(s.Palette.Success),
+												s.Background(s.Palette.Warning),
 												s.BorderWidth(1.5),
 												s.BorderColor(surfaceCard),
 											)
+										}, func() {
+											ui.Show(func() bool { return a.isPackageRunningReactive(pkg) }, func() {
+												ui.Box().Style(
+													s.Position(s.Absolute),
+													s.Top(0),
+													s.Right(0),
+													s.Width(8),
+													s.Height(8),
+													s.Radius(999),
+													s.Background(s.Palette.Success),
+													s.BorderWidth(1.5),
+													s.BorderColor(surfaceCard),
+												)
+											})
 										})
 									})
-									ui.Text(label).Style(s.Width(s.Fill), s.SingleLine(true), s.TextAlign(s.Center), s.FontSize(11.5), s.FontWeight(s.Medium))
+									ui.Text(label).Style(
+										s.Width(s.Fill),
+										s.SingleLine(true),
+										s.TextAlign(s.Center),
+										s.FontSize(11.5),
+										s.FontWeight(s.Medium),
+										s.TextColor(func() s.Color {
+											if isUninstalled() {
+												return s.Palette.TextMuted
+											}
+											return s.Palette.Text
+										}),
+									)
 								})
 						})
 					})

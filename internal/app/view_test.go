@@ -5285,3 +5285,243 @@ func TestWirelessDialogQRCodePairingUI(t *testing.T) {
 		assertNoViewBugs(t, tt)
 	}
 }
+
+func TestAfterLaunchFourOptionsSettingsAndResolution(t *testing.T) {
+	for _, tc := range []struct {
+		after        string
+		hasTray      bool
+		suppressExit bool
+		want         string
+	}{
+		{"keep", true, false, ""},
+		{"minimize", true, false, "minimize"},
+		{"minimize", false, false, "minimize"},
+		{"tray", true, false, "hide"},
+		{"tray", false, false, "minimize"},
+		{"exit", true, false, "exit"},
+		{"exit", true, true, ""},
+	} {
+		got := resolveAfterLaunchWindowAction(tc.after, tc.hasTray, tc.suppressExit)
+		if got != tc.want {
+			t.Fatalf("resolveAfterLaunchWindowAction(%q, tray=%v, suppress=%v) = %q, want %q",
+				tc.after, tc.hasTray, tc.suppressExit, got, tc.want)
+		}
+	}
+
+	a, _ := newTestApp(t)
+	tt := ui.NewTesterWith(a.View, 820, 680, ui.TesterOptions{})
+	t.Cleanup(tt.Close)
+
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("open settings failed: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	tt.Frame()
+
+	for _, lbl := range []string{"保持打开", "最小化", "隐藏到托盘", "自动退出"} {
+		if !tt.HasText(lbl) {
+			t.Fatalf("expected after-launch option %q in settings dialog, texts=%q", lbl, tt.Texts())
+		}
+	}
+
+	if err := tt.Click("隐藏到托盘"); err != nil {
+		t.Fatalf("select 隐藏到托盘 failed: %v", err)
+	}
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("save settings failed: %v", err)
+	}
+	tt.Advance(180 * time.Millisecond)
+	tt.Frame()
+
+	a.mu.Lock()
+	savedAfter := a.cfg.Defaults.AfterLaunch
+	savedTray := a.cfg.Defaults.CloseToTray
+	a.mu.Unlock()
+	if savedAfter != "tray" {
+		t.Fatalf("saved AfterLaunch = %q, want %q", savedAfter, "tray")
+	}
+	if !savedTray {
+		t.Fatalf("expected CloseToTray to remain true")
+	}
+
+	// Reopen and switch to 最小化 (stays independent of CloseToTray=true).
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("reopen settings failed: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	tt.Frame()
+	if err := tt.Click("最小化"); err != nil {
+		t.Fatalf("select 最小化 failed: %v", err)
+	}
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("save settings failed: %v", err)
+	}
+	tt.Advance(180 * time.Millisecond)
+	tt.Frame()
+
+	a.mu.Lock()
+	savedAfter = a.cfg.Defaults.AfterLaunch
+	a.mu.Unlock()
+	if savedAfter != "minimize" {
+		t.Fatalf("saved AfterLaunch = %q, want %q", savedAfter, "minimize")
+	}
+
+	assertNoViewBugs(t, tt)
+}
+
+func TestUninstalledAppsGridBannerCleanupAndReinstallLaunch(t *testing.T) {
+	a, _ := newTestApp(t)
+	a.trackMockSessions = true
+	a.activeVersion.Set("v3.3.4")
+
+	dev := scrcpy.DeviceStatus{
+		State:          scrcpy.StateConnected,
+		Text:           "Pixel 9",
+		SelectedSerial: "SER001",
+		Devices:        []scrcpy.ConnectedDevice{{Serial: "SER001", Model: "Pixel 9", Label: "Pixel 9"}},
+	}
+	a.mu.Lock()
+	a.selectedSerial = "SER001"
+	a.lastDevice = dev
+	a.mu.Unlock()
+	a.device.Set(dev)
+	a.setAppCatalog([]scrcpy.DeviceAppItem{
+		{Name: "Settings", Package: "com.android.settings", IsSystem: true},
+		{Name: "WeChat", Package: "com.tencent.mm"},
+	}, scrcpy.DeviceCatalogKey(dev.Devices[0]), false)
+
+	var launchedArgs [][]string
+	a.launchArgsHook = func(args []string) {
+		launchedArgs = append(launchedArgs, args)
+	}
+
+	tt := ui.NewTesterWith(a.View, 820, 620, ui.TesterOptions{})
+	t.Cleanup(tt.Close)
+
+	// 1. Mark only Settings as installed -> WeChat becomes uninstalled on grid & banner.
+	missingCnt := a.applyInstalledPackages("SER001", map[string]struct{}{
+		"com.android.settings": {},
+	})
+	tt.Frame()
+	if missingCnt != 1 {
+		t.Fatalf("missingCnt = %d, want 1", missingCnt)
+	}
+	if !tt.HasText("未安装") {
+		t.Fatalf("expected 未安装 pill badge on uninstalled card, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("「WeChat」已在当前手机卸载，卡片不可启动") || !tt.HasText("移除未安装") {
+		t.Fatalf("expected uninstalled context banner, texts=%q", tt.Texts())
+	}
+	// Catalog cache should also prune uninstalled WeChat for the same device.
+	if cat := a.appCatalog.Peek(); len(cat) != 1 || cat[0].Package != "com.android.settings" {
+		t.Fatalf("expected catalog pruned to installed apps only, got %+v", cat)
+	}
+
+	// 2. Clicking uninstalled WeChat card does not spawn scrcpy and reports actionable footer.
+	if err := tt.Click("WeChat"); err != nil {
+		t.Fatalf("click uninstalled card failed: %v", err)
+	}
+	tt.Frame()
+	if len(launchedArgs) != 0 {
+		t.Fatalf("did not expect scrcpy launch for uninstalled app, got %v", launchedArgs)
+	}
+	if !strings.Contains(a.footerTip.Peek(), "未在当前手机安装") {
+		t.Fatalf("expected uninstalled footer hint, got %q", a.footerTip.Peek())
+	}
+
+	// 3. Dismiss banner -> banner disappears while card keeps 未安装 badge.
+	if err := tt.Click("关闭未安装提示"); err != nil {
+		t.Fatalf("dismiss uninstalled banner failed: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("移除未安装") {
+		t.Fatalf("expected banner dismissed, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("未安装") {
+		t.Fatalf("expected card badge to remain visible after dismissing banner, texts=%q", tt.Texts())
+	}
+
+	// 4. Quick Apps flyout renders cleanly with uninstalled state.
+	ttFlyout := ui.NewTesterWith(a.FloatingAppsFlyoutView, 340, 420, ui.TesterOptions{})
+	t.Cleanup(ttFlyout.Close)
+	ttFlyout.Frame()
+	assertNoViewBugs(t, ttFlyout)
+
+	// 5. Reinstall WeChat on device: clicking WeChat re-verifies via hook and launches seamlessly.
+	reverifyDone := make(chan struct{}, 1)
+	a.mu.Lock()
+	a.queryInstalledPackagesHook = func(ctx context.Context, serial string) (map[string]struct{}, error) {
+		defer func() {
+			select {
+			case reverifyDone <- struct{}{}:
+			default:
+			}
+		}()
+		return map[string]struct{}{
+			"com.android.settings": {},
+			"com.tencent.mm":       {},
+		}, nil
+	}
+	a.mu.Unlock()
+	if err := tt.Click("WeChat"); err != nil {
+		t.Fatalf("click reinstalled card failed: %v", err)
+	}
+	select {
+	case <-reverifyDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reinstall re-verification")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if len(launchedArgs) == 1 && !a.isPackageUninstalled("com.tencent.mm") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(launchedArgs) != 1 || !slices.Contains(launchedArgs[0], "--start-app=com.tencent.mm") {
+		t.Fatalf("expected WeChat launch after reinstall re-verify, got %v", launchedArgs)
+	}
+	if tt.HasText("未安装") {
+		t.Fatalf("expected 未安装 badge cleared after reinstall, texts=%q", tt.Texts())
+	}
+
+	// 6. Uninstall WeChat again -> reset dismissal and click 「移除未安装」 to clean up card.
+	a.dismissedUninstalledKey.Set("")
+	a.applyInstalledPackages("SER001", map[string]struct{}{
+		"com.android.settings": {},
+	})
+	tt.Frame()
+	if !tt.HasText("移除未安装") {
+		t.Fatalf("expected banner to reappear for uninstalled card, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("移除未安装"); err != nil {
+		t.Fatalf("click 移除未安装 failed: %v", err)
+	}
+	tt.Frame()
+	if cards := a.cards.Peek(); len(cards) != 1 || cards[0].Entry.Package != "com.android.settings" {
+		t.Fatalf("expected only Settings card remaining after cleanup, got %+v", cards)
+	}
+	if slices.Contains(tt.Texts(), "移除未安装") || slices.Contains(tt.Texts(), "未安装") {
+		t.Fatalf("expected uninstalled banner and badge gone after cleanup, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("已移除未安装应用：WeChat") {
+		t.Fatalf("expected cleanup confirmation in footer/toast, texts=%q", tt.Texts())
+	}
+
+	// 7. Disconnecting clears uninstalled markers (no offline false positives).
+	if err := a.AddApp("Temp", "com.example.temp"); err != nil {
+		t.Fatalf("AddApp failed: %v", err)
+	}
+	tt.Frame()
+	if !a.isPackageUninstalled("com.example.temp") {
+		t.Fatal("expected newly added missing app to be marked uninstalled while connected")
+	}
+	a.clearInstalledPackages()
+	tt.Frame()
+	if a.isPackageUninstalled("com.example.temp") {
+		t.Fatal("expected uninstalled markers cleared on disconnect")
+	}
+
+	assertNoViewBugs(t, tt)
+}

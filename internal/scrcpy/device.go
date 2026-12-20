@@ -747,3 +747,42 @@ func ForceStopApp(ctx context.Context, p *paths.Paths, serial, pkg string) error
 	}
 	return runADBShellAction(ctx, p, serial, 4*time.Second, "停止手机后台应用失败。", "am", "force-stop", cleanPkg)
 }
+
+// ParseInstalledPackagesOutput parses `adb shell pm list packages` output into a lowercase package set.
+func ParseInstalledPackagesOutput(output string) map[string]struct{} {
+	out := make(map[string]struct{})
+	for _, raw := range strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		line := strings.TrimSpace(raw)
+		if !strings.HasPrefix(line, "package:") {
+			continue
+		}
+		pkg := strings.TrimSpace(strings.TrimPrefix(line, "package:"))
+		if !IsValidPackageName(pkg) {
+			continue
+		}
+		out[strings.ToLower(pkg)] = struct{}{}
+	}
+	return out
+}
+
+// QueryInstalledPackages queries the connected device's currently installed packages via `adb shell pm list packages`.
+func QueryInstalledPackages(ctx context.Context, p *paths.Paths, serial string) (map[string]struct{}, error) {
+	res, err := runADBCommand(ctx, p, 5*time.Second, adbArgs(serial, "shell", "pm", "list", "packages")...)
+	if err != nil {
+		return nil, err
+	}
+	if res.TimedOut {
+		return nil, errors.New("读取已安装应用列表超时。")
+	}
+	if res.ExitCode != 0 {
+		if msg := strings.TrimSpace(res.Output); msg != "" {
+			return nil, errors.New(msg)
+		}
+		return nil, errors.New("未能读取手机已安装应用列表。")
+	}
+	pkgs := ParseInstalledPackagesOutput(res.Output)
+	if len(pkgs) == 0 {
+		return nil, errors.New("未能读取手机已安装应用列表。")
+	}
+	return pkgs, nil
+}

@@ -751,3 +751,21 @@ func TestEvaluateStopAppResult(t *testing.T) {
 		})
 	}
 }
+
+func TestParseInstalledPackagesOutput(t *testing.T) {
+	raw := "WARNING: linker warning\r\n" +
+		"package:com.android.settings\r\n" +
+		"package:com.Tencent.MM\n" +
+		"package:invalid package name\n" +
+		"package:\n" +
+		"  package:org.example.app_1  \n"
+	got := ParseInstalledPackagesOutput(raw)
+	if len(got) != 3 {
+		t.Fatalf("ParseInstalledPackagesOutput len = %d (%v), want 3", len(got), got)
+	}
+	for _, want := range []string{"com.android.settings", "com.tencent.mm", "org.example.app_1"} {
+		if _, ok := got[want]; !ok {
+			t.Fatalf("expected package %q in %v", want, got)
+		}
+	}
+}
