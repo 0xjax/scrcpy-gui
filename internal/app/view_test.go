@@ -1370,6 +1370,10 @@ func TestVisualSnapshots(t *testing.T) {
 		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: true})
 		tt.SetTitleBar(ui.TitleBar{Height: 44, Right: 138, Bottom: 44})
 		saveSnapshot(t, tt, dir, "14-wireless-dialog-dark.png")
+		if err := tt.Click("二维码配对"); err == nil {
+			tt.Advance(250 * time.Millisecond)
+			saveSnapshot(t, tt, dir, "14b-wireless-qr-dark.png")
+		}
 		tt.Close()
 	}
 
@@ -5197,5 +5201,87 @@ func TestColdStartUsesSoftPreLaunchStopWithoutPlusPrefix(t *testing.T) {
 	}
 	if len(capturedArgs) != 3 || !slices.Contains(capturedArgs[2], "--start-app=com.tencent.mm") || slices.Contains(capturedArgs[2], "--start-app=+com.tencent.mm") {
 		t.Fatalf("expected cold restart to omit + prefix, got %v", capturedArgs[2])
+	}
+}
+
+func TestWirelessDialogQRCodePairingUI(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		a, _ := newTestApp(t)
+		tt := ui.NewTesterWith(a.View, 760, 560, ui.TesterOptions{Dark: dark})
+		t.Cleanup(tt.Close)
+
+		if err := tt.Click("无线连接"); err != nil {
+			t.Fatalf("dark=%v: open wireless dialog failed: %v", dark, err)
+		}
+		tt.Advance(250 * time.Millisecond)
+		tt.Frame()
+		if !tt.HasText("无线连接与配对") || !tt.HasText("二维码配对") || !tt.HasText("配对码配对") {
+			t.Fatalf("dark=%v: expected wireless dialog tabs, texts=%q", dark, tt.Texts())
+		}
+		tab0Rect, ok0 := tt.Find("无线连接与配对")
+		if !ok0 {
+			t.Fatalf("dark=%v: expected dialog panel on Tab 0", dark)
+		}
+
+		// Switch to QR code pairing tab and verify large QR box + refresh action.
+		if err := tt.Click("二维码配对"); err != nil {
+			t.Fatalf("dark=%v: switch to 二维码配对 failed: %v", dark, err)
+		}
+		tt.Advance(250 * time.Millisecond)
+		tt.Frame()
+		tab1Rect, ok1 := tt.Find("无线连接与配对")
+		if !ok1 || tab0Rect.H-tab1Rect.H > 1 || tab1Rect.H-tab0Rect.H > 1 {
+			t.Fatalf("dark=%v: expected stable dialog height across tabs (%.1f vs %.1f)", dark, tab0Rect.H, tab1Rect.H)
+		}
+		qrRect, okQR := tt.Find("无线配对二维码")
+		if !okQR || qrRect.W < 150 || qrRect.H < 150 {
+			t.Fatalf("dark=%v: expected large QR code box rendered, ok=%v rect=%+v", dark, okQR, qrRect)
+		}
+		if !tt.HasText("等待手机扫码...") || !tt.HasText("刷新二维码") {
+			t.Fatalf("dark=%v: expected QR status and refresh button, texts=%q", dark, tt.Texts())
+		}
+		if err := tt.Click("刷新二维码"); err != nil {
+			t.Fatalf("dark=%v: click 刷新二维码 failed: %v", dark, err)
+		}
+		if !tt.HasText("等待手机扫码...") {
+			t.Fatalf("dark=%v: expected waiting status after QR refresh, texts=%q", dark, tt.Texts())
+		}
+
+		// Switch to 6-digit pairing code tab and verify inputs & validation still work.
+		if err := tt.Click("配对码配对"); err != nil {
+			t.Fatalf("dark=%v: switch to 配对码配对 failed: %v", dark, err)
+		}
+		tt.Advance(250 * time.Millisecond)
+		tt.Frame()
+		tab2Rect, ok2 := tt.Find("无线连接与配对")
+		if !ok2 || tab0Rect.H-tab2Rect.H > 1 || tab2Rect.H-tab0Rect.H > 1 {
+			t.Fatalf("dark=%v: expected stable dialog height on Tab 2 (%.1f vs %.1f)", dark, tab0Rect.H, tab2Rect.H)
+		}
+		if !tt.HasText("配对并连接") {
+			t.Fatalf("dark=%v: expected 配对并连接 button in pairing code tab, texts=%q", dark, tt.Texts())
+		}
+		if err := tt.Click("配对地址"); err != nil {
+			t.Fatalf("dark=%v: focus 配对地址 failed: %v", dark, err)
+		}
+		tt.Type("192.168.1.50:37123")
+		if err := tt.Click("配对并连接"); err != nil {
+			t.Fatalf("dark=%v: click 配对并连接 failed: %v", dark, err)
+		}
+		if !tt.HasText("请输入 4–8 位数字配对码。") {
+			t.Fatalf("dark=%v: expected pairing code validation error, texts=%q", dark, tt.Texts())
+		}
+
+		// Switch back to QR tab and close cleanly.
+		if err := tt.Click("二维码配对"); err != nil {
+			t.Fatalf("dark=%v: switch back to 二维码配对 failed: %v", dark, err)
+		}
+		if _, okQRBack := tt.Find("无线配对二维码"); !okQRBack {
+			t.Fatalf("dark=%v: expected QR box restored when switching back to 二维码配对", dark)
+		}
+		if err := tt.Click("关闭"); err != nil {
+			t.Fatalf("dark=%v: close wireless dialog failed: %v", dark, err)
+		}
+
+		assertNoViewBugs(t, tt)
 	}
 }

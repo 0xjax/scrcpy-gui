@@ -968,7 +968,7 @@ func (a *App) renderEditDialog() {
 		}, nil)
 
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(10)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(10, 18), s.Gap(8)).Children(func() {
 				// Live preview & icon management card
 				ui.Row().Style(sectionBoxStyle, s.Padding(10, 14), s.Align(s.Center), s.Gap(12)).Children(func() {
 					ui.Show(func() bool { return liveIconBmp.Get() != nil }, func() {
@@ -1286,7 +1286,7 @@ func (a *App) renderSettingsDialog() {
 		})
 
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 18)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(10, 18)).Children(func() {
 				ui.TabPanels(tab,
 					// Tab 0: 通用
 					func() {
@@ -1927,21 +1927,34 @@ func (a *App) renderRuntimeDialog() {
 
 func (a *App) renderWirelessDialog() {
 	ui.Dialog(a.showWireless, func(panel ui.Element) {
+		c := ui.Current()
 		panel.Label("无线连接与配对")
 		panel.Style(
 			dialogPanelMotionStyle,
-			s.Width(516),
+			s.Width(528),
 			s.MaxWidth(s.Percent(92)),
 			s.MaxHeight(s.Percent(92)),
+			s.Dynamic(func() s.Attr {
+				h := c.Size().Get().Height
+				if h <= 0 {
+					return s.Height(508)
+				}
+				return s.Height(min(max(h-48, 380), 508))
+			}),
 		)
 
-		c := ui.Current()
 		var closed atomic.Bool
 		var activeCancel context.CancelFunc
+		var qrCancel context.CancelFunc
+		var qrGen uint64
+		var qrBusyActive bool
 		ui.OnCleanup(func() {
 			closed.Store(true)
 			if activeCancel != nil {
 				activeCancel()
+			}
+			if qrCancel != nil {
+				qrCancel()
 			}
 		})
 
@@ -1964,9 +1977,135 @@ func (a *App) renderWirelessDialog() {
 			}
 			return a.mdnsServices.Get()
 		}, slices.Equal)
+		activeTab := ui.NewSignal(0) // 0: 连接设备, 1: 二维码配对, 2: 配对码配对
 		connectAddr := ui.NewSignal("")
 		pairAddr := ui.NewSignal("")
 		pairCode := ui.NewSignal("")
+		qrSession := ui.NewSignal[*scrcpy.QRPairingSession](nil)
+		qrState := ui.NewSignal(scrcpy.QRPairingWaiting)
+		qrStatusText := ui.NewSignal("等待手机扫码...")
+
+		const qrSessionTTL = 3 * time.Minute
+
+		stopQRWatch := func() {
+			qrGen++
+			if qrCancel != nil {
+				qrCancel()
+				qrCancel = nil
+			}
+			if qrBusyActive {
+				qrBusyActive = false
+				busy.Set(false)
+			}
+		}
+
+		beginQRWatch := func(sess *scrcpy.QRPairingSession) {
+			stopQRWatch()
+			if disableActions || sess == nil {
+				return
+			}
+			gen := qrGen
+			ctx, cancel := context.WithTimeout(context.Background(), qrSessionTTL)
+			qrCancel = cancel
+
+			go func() {
+				defer cancel()
+				scrcpy.WatchQRPairing(ctx, a.paths, sess, func(u scrcpy.QRPairingUpdate) {
+					if closed.Load() {
+						return
+					}
+					c.Post(func() {
+						if closed.Load() || gen != qrGen {
+							return
+						}
+						if len(u.ConnectServices) > 0 {
+							a.UpdateCachedMDNSServices(u.ConnectServices)
+						}
+						switch u.State {
+						case scrcpy.QRPairingWaiting:
+							// Keep waiting status while mDNS cache refreshes in background.
+						case scrcpy.QRPairingFound:
+							qrState.Set(scrcpy.QRPairingFound)
+							qrStatusText.Set(u.Message)
+							statusText.Set(u.Message)
+							errText.Set("")
+							qrBusyActive = true
+							busy.Set(true)
+						case scrcpy.QRPairingConnected:
+							if qrBusyActive {
+								qrBusyActive = false
+								busy.Set(false)
+							}
+							qrState.Set(scrcpy.QRPairingConnected)
+							qrStatusText.Set(u.Message)
+							statusText.Set(u.Message)
+							errText.Set("")
+							a.setFooter("success", u.Message)
+							a.RefreshDeviceAsync(true)
+						case scrcpy.QRPairingPairedOnly:
+							if qrBusyActive {
+								qrBusyActive = false
+								busy.Set(false)
+							}
+							qrState.Set(scrcpy.QRPairingPairedOnly)
+							qrStatusText.Set(u.Message)
+							statusText.Set(u.Message)
+							errText.Set("")
+							a.setFooter("info", u.Message)
+						case scrcpy.QRPairingExpired:
+							if qrBusyActive {
+								qrBusyActive = false
+								busy.Set(false)
+							}
+							qrState.Set(scrcpy.QRPairingExpired)
+							qrStatusText.Set(u.Message)
+						case scrcpy.QRPairingFailed:
+							if qrBusyActive {
+								qrBusyActive = false
+								busy.Set(false)
+							}
+							qrState.Set(scrcpy.QRPairingFailed)
+							qrStatusText.Set(u.Message)
+							errText.Set(u.Message)
+						}
+					})
+				})
+			}()
+		}
+
+		refreshQRSession := func() {
+			if qrState.Peek() == scrcpy.QRPairingFound {
+				return
+			}
+			stopQRWatch()
+			errText.Set("")
+			sess, err := scrcpy.NewQRPairingSession()
+			if err != nil {
+				qrSession.Set(nil)
+				qrState.Set(scrcpy.QRPairingFailed)
+				qrStatusText.Set(err.Error())
+				errText.Set(err.Error())
+				return
+			}
+			qrSession.Set(sess)
+			qrState.Set(scrcpy.QRPairingWaiting)
+			qrStatusText.Set("等待手机扫码...")
+			beginQRWatch(sess)
+		}
+
+		ui.Watch(activeTab.Get, func(tabIdx, _ int) {
+			if tabIdx != 1 {
+				stopQRWatch()
+				return
+			}
+			st := qrState.Peek()
+			sess := qrSession.Peek()
+			if sess == nil || st != scrcpy.QRPairingWaiting {
+				refreshQRSession()
+				return
+			}
+			beginQRWatch(sess)
+		})
 
 		hasUSB := func() bool {
 			for _, d := range a.device.Get().Devices {
@@ -2179,124 +2318,213 @@ func (a *App) renderWirelessDialog() {
 			beginScan()
 		}
 
-		renderDialogHeader(icoWifi, "无线连接与配对", "通过局域网 mDNS、IP 地址或 Android 配对码连接", "关闭无线连接窗口", func() {
+		renderDialogHeader(icoWifi, "无线连接与配对", "通过局域网 mDNS、二维码或配对码连接无线调试", "关闭无线连接窗口", func() {
 			a.showWireless.Set(false)
-		}, nil)
+		}, func() {
+			renderSegmented(activeTab, "无线连接方式", true, []segOption{
+				{label: "连接设备", icon: icoWifi},
+				{label: "二维码配对", icon: icoQrCode},
+				{label: "配对码配对", icon: icoShield},
+			})
+		})
+
+		renderTipBanner := func(text string) {
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Padding(10, 12),
+				s.Gap(8),
+				s.Align(s.Center),
+				s.Radius(10),
+				s.Background(accentSoftBg),
+				s.BorderWidth(1),
+				s.BorderColor(accentSoftBorder),
+			).Children(func() {
+				ui.Icon(icoInfo).Style(s.Width(15), s.Height(15), s.TextColor(accentSoftText), s.NoShrink(true))
+				ui.Text(text).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(accentSoftText))
+			})
+		}
 
 		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(10)).Children(func() {
-				// 1. mDNS discovery & USB tcpip
-				ui.Column().Style(sectionBoxStyle).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Text("局域网发现").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.Grow(1))
-						ui.Button("").
-							Label("扫描无线设备").
-							Style(secondarySmallBtnStyle).
-							Disabled(busy).
-							OnClick(triggerScan).
-							Children(func() {
-								ui.Show(busy, func() {
-									ui.Spinner().Style(s.Width(12), s.Height(12))
-								}, func() {
-									ui.Icon(icoRefresh).Style(s.Width(12), s.Height(12))
-								})
-								ui.Text("扫描无线设备").Style(s.NoWrap(true))
-							})
-						ui.Button("USB 转无线 (5555)").Style(secondarySmallBtnStyle).Disabled(func() bool {
-							return busy.Get() || !hasUSB()
-						}).OnClick(runTCPIP)
-					})
-					ui.Column().Style(s.Width(s.Fill), s.MinHeight(56), s.Justify(s.Center)).Children(func() {
-						ui.Show(func() bool { return len(mdnsList.Get()) == 0 }, func() {
-							ui.Show(busy, func() {
-								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
-									ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent))
-									ui.Text("正在扫描局域网无线调试服务...").Style(mutedLabelStyle)
-								})
-							}, func() {
-								ui.Text("未发现局域网无线调试服务，请在手机开启「无线调试」后点击扫描。").Style(mutedLabelStyle, s.Width(s.Fill))
-							})
-						}, func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-								ui.For(mdnsList, func(svc scrcpy.MDNSService) string { return svc.Address }, func(svc scrcpy.MDNSService) {
-									service := svc
-									addr := service.Address
-									isSvcConnected := func() bool {
-										return scrcpy.IsMDNSServiceConnected(a.device.Get().Devices, service)
-									}
-									ui.Row().Style(wirelessServiceRowStyle).Children(func() {
-										ui.Icon(icoWifi).Style(s.Width(14), s.Height(14), s.TextColor(accentSoftText), s.NoShrink(true))
-										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-											ui.Text(addr).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true), tabularNumStyle)
-											ui.Text(service.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+			ui.Column().Style(s.Width(s.Fill), s.Padding(10, 18)).Children(func() {
+				ui.TabPanels(activeTab,
+					// Tab 0: 连接设备 (mDNS + USB tcpip + 手动连接)
+					func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+							ui.Column().Style(sectionBoxStyle).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Text("局域网发现").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.Grow(1))
+									ui.Button("").
+										Label("扫描无线设备").
+										Style(secondarySmallBtnStyle).
+										Disabled(busy).
+										OnClick(triggerScan).
+										Children(func() {
+											ui.Show(busy, func() {
+												ui.Spinner().Style(s.Width(12), s.Height(12))
+											}, func() {
+												ui.Icon(icoRefresh).Style(s.Width(12), s.Height(12))
+											})
+											ui.Text("扫描无线设备").Style(s.NoWrap(true))
 										})
-										ui.PrimaryButton(func() string {
-											if isSvcConnected() {
-												return "已连接"
-											}
-											return "连接"
-										}).Style(primarySmallBtnStyle).Disabled(func() bool {
-											return busy.Get() || isSvcConnected()
-										}).OnClick(func() {
-											runConnect(addr)
+									ui.Button("USB 转无线 (5555)").Style(secondarySmallBtnStyle).Disabled(func() bool {
+										return busy.Get() || !hasUSB()
+									}).OnClick(runTCPIP)
+								})
+								ui.Column().Style(s.Width(s.Fill), s.MinHeight(56), s.Justify(s.Center)).Children(func() {
+									ui.Show(func() bool { return len(mdnsList.Get()) == 0 }, func() {
+										ui.Show(busy, func() {
+											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+												ui.Spinner().Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent))
+												ui.Text("正在扫描局域网无线调试服务...").Style(mutedLabelStyle)
+											})
+										}, func() {
+											ui.Text("未发现局域网无线调试服务，请在手机开启「无线调试」后点击扫描。").Style(mutedLabelStyle, s.Width(s.Fill))
+										})
+									}, func() {
+										ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+											ui.For(mdnsList, func(svc scrcpy.MDNSService) string { return svc.Address }, func(svc scrcpy.MDNSService) {
+												service := svc
+												addr := service.Address
+												isSvcConnected := func() bool {
+													return scrcpy.IsMDNSServiceConnected(a.device.Get().Devices, service)
+												}
+												ui.Row().Style(wirelessServiceRowStyle).Children(func() {
+													ui.Icon(icoWifi).Style(s.Width(14), s.Height(14), s.TextColor(accentSoftText), s.NoShrink(true))
+													ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+														ui.Text(addr).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.SingleLine(true), tabularNumStyle)
+														ui.Text(service.Name).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+													})
+													ui.PrimaryButton(func() string {
+														if isSvcConnected() {
+															return "已连接"
+														}
+														return "连接"
+													}).Style(primarySmallBtnStyle).Disabled(func() bool {
+														return busy.Get() || isSvcConnected()
+													}).OnClick(func() {
+														runConnect(addr)
+													})
+												})
+											})
 										})
 									})
 								})
 							})
+
+							ui.Column().Style(sectionBoxStyle).Children(func() {
+								ui.Text("手动连接").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+								ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+									ui.TextInput(connectAddr).
+										Keyboard(ui.KeyboardASCII).
+										Placeholder("192.168.1.50:5555 或 IP:动态端口").
+										OnSubmit(func() { runConnect(connectAddr.Peek()) }).
+										Label("无线连接地址").
+										Style(inputPolishedStyle, s.Grow(1), s.MinWidth(0), tabularNumStyle)
+									ui.Button("连接").Style(secondaryBtnStyle).Disabled(busy).OnClick(func() {
+										runConnect(connectAddr.Peek())
+									})
+								})
+							})
+
+							renderTipBanner("手机重启或切换 Wi-Fi 会自动关闭无线调试，建议开启「休眠保持 WLAN」并添加快捷开关。")
 						})
-					})
-				})
+					},
+					// Tab 1: 二维码配对 (Android 11+)
+					func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+							ui.Column().Style(sectionBoxStyle).Children(func() {
+								ui.Row().Style(s.Width(s.Fill), s.Gap(16), s.Align(s.Center)).Children(func() {
+									renderQRCodeBox(qrSession, qrState, 222)
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(10)).Children(func() {
+										ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+											ui.Text("扫码配对 (Android 11+)").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+											ui.Text("手机进入「开发者选项 → 无线调试 → 使用二维码配对设备」，保持 15–25cm 距离扫描左侧二维码即可自动配对连接。").
+												Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+										})
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+											ui.Show(func() bool {
+												st := qrState.Get()
+												return st == scrcpy.QRPairingWaiting || st == scrcpy.QRPairingFound
+											}, func() {
+												ui.Spinner().Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+											}, func() {
+												ui.Show(func() bool {
+													st := qrState.Get()
+													return st == scrcpy.QRPairingConnected || st == scrcpy.QRPairingPairedOnly
+												}, func() {
+													ui.Icon(icoCheck).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Success), s.NoShrink(true))
+												}, func() {
+													ui.Icon(icoAlertTriangle).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Warning), s.NoShrink(true))
+												})
+											})
+											ui.Text(qrStatusText).Style(
+												s.Grow(1),
+												s.MinWidth(0),
+												s.FontSize(12),
+												s.FontWeight(s.Medium),
+												s.TextColor(func() s.Color {
+													switch qrState.Get() {
+													case scrcpy.QRPairingConnected, scrcpy.QRPairingPairedOnly:
+														return s.Palette.Success
+													case scrcpy.QRPairingFailed:
+														return s.Palette.Danger
+													case scrcpy.QRPairingExpired:
+														return s.Palette.Warning
+													default:
+														return s.Palette.Text
+													}
+												}),
+											)
+										})
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+											ui.Button("").
+												Label("刷新二维码").
+												Style(secondarySmallBtnStyle).
+												Disabled(func() bool {
+													return qrState.Get() == scrcpy.QRPairingFound
+												}).
+												OnClick(refreshQRSession).
+												Children(func() {
+													ui.Icon(icoRefresh).Style(s.Width(12), s.Height(12))
+													ui.Text("刷新二维码").Style(s.NoWrap(true))
+												})
+										})
+									})
+								})
+							})
 
-				// 2. Manual connect
-				ui.Column().Style(sectionBoxStyle).Children(func() {
-					ui.Text("手动连接").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
-					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-						ui.TextInput(connectAddr).
-							Keyboard(ui.KeyboardASCII).
-							Placeholder("192.168.1.50:5555 或 IP:动态端口").
-							OnSubmit(func() { runConnect(connectAddr.Peek()) }).
-							Label("无线连接地址").
-							Style(inputPolishedStyle, s.Grow(1), s.MinWidth(0), tabularNumStyle)
-						ui.Button("连接").Style(secondaryBtnStyle).Disabled(busy).OnClick(func() {
-							runConnect(connectAddr.Peek())
+							renderTipBanner("需同一 Wi-Fi 局域网；若环境限制组播，请改用「配对码配对」。")
 						})
-					})
-				})
+					},
+					// Tab 2: 配对码配对 (Android 11+)
+					func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+							ui.Column().Style(sectionBoxStyle, s.Gap(10)).Children(func() {
+								ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+									ui.Text("配对码配对 (Android 11+)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
+									ui.Text("在手机进入「开发者选项 → 无线调试 → 使用配对码配对设备」，填写显示的 IP:端口与 6 位配对码。").
+										Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+								})
+								ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+									ui.TextInput(pairAddr).
+										Keyboard(ui.KeyboardASCII).
+										Placeholder("IP:配对端口").
+										Label("配对地址").
+										Style(inputPolishedStyle, s.Grow(1.3), s.MinWidth(0), tabularNumStyle)
+									ui.TextInput(pairCode).
+										Keyboard(ui.KeyboardNumber).
+										Placeholder("6位配对码").
+										OnSubmit(runPair).
+										Label("配对码").
+										Style(inputPolishedStyle, s.Grow(0.9), s.MinWidth(0), tabularNumStyle)
+									ui.PrimaryButton("配对并连接").Style(primaryBtnStyle).Disabled(busy).OnClick(runPair)
+								})
+							})
 
-				// 3. Wireless pairing
-				ui.Column().Style(sectionBoxStyle).Children(func() {
-					ui.Text("配对码配对 (Android 11+)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold))
-					ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
-						ui.TextInput(pairAddr).
-							Keyboard(ui.KeyboardASCII).
-							Placeholder("IP:配对端口").
-							Label("配对地址").
-							Style(inputPolishedStyle, s.Grow(1.3), s.MinWidth(0), tabularNumStyle)
-						ui.TextInput(pairCode).
-							Keyboard(ui.KeyboardNumber).
-							Placeholder("6位配对码").
-							OnSubmit(runPair).
-							Label("配对码").
-							Style(inputPolishedStyle, s.Grow(0.9), s.MinWidth(0), tabularNumStyle)
-						ui.PrimaryButton("配对并连接").Style(primaryBtnStyle).Disabled(busy).OnClick(runPair)
-					})
-				})
-
-				// 4. Tip
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Padding(10, 12),
-					s.Gap(8),
-					s.Align(s.Center),
-					s.Radius(10),
-					s.Background(accentSoftBg),
-					s.BorderWidth(1),
-					s.BorderColor(accentSoftBorder),
-				).Children(func() {
-					ui.Icon(icoInfo).Style(s.Width(15), s.Height(15), s.TextColor(accentSoftText), s.NoShrink(true))
-					ui.Text("手机重启或切换 Wi-Fi 会自动关闭无线调试，建议开启「休眠保持 WLAN」并添加快捷开关。").
-						Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(accentSoftText))
-				})
+							renderTipBanner("配对成功后会自动尝试连接无线调试端口；手机配对弹窗关闭后原配对码即失效。")
+						})
+					},
+				)
 			})
 		})
 

@@ -264,13 +264,65 @@ func ParseMDNSServicesOutput(output string) []MDNSService {
 	return out
 }
 
+// ParseMDNSPairingServicesOutput parses `adb mdns services` stdout and keeps `_adb-tls-pairing._tcp` endpoints.
+func ParseMDNSPairingServicesOutput(output string) []MDNSService {
+	var out []MDNSService
+	seen := make(map[string]struct{})
+	lines := strings.FieldsFunc(output, func(r rune) bool { return r == '\r' || r == '\n' })
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" ||
+			strings.HasPrefix(strings.ToLower(line), "list of discovered") ||
+			strings.HasPrefix(line, "* ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		name := strings.TrimSpace(fields[0])
+		svcType := normalizeMDNSServiceType(fields[1])
+		addr := strings.TrimSpace(fields[2])
+		if svcType != "_adb-tls-pairing._tcp" || name == "" || addr == "" {
+			continue
+		}
+		key := strings.ToLower(name) + "@" + strings.ToLower(addr)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, MDNSService{
+			Name:    name,
+			Type:    strings.TrimSpace(fields[1]),
+			Address: addr,
+		})
+	}
+	return out
+}
+
+// QueryMDNSServicesAll runs `adb mdns services` once and returns both connectable and pairing endpoints.
+func QueryMDNSServicesAll(ctx context.Context, p *paths.Paths) ([]MDNSService, []MDNSService, error) {
+	res, err := runADBCommand(ctx, p, 2500*time.Millisecond, "mdns", "services")
+	if err != nil {
+		return nil, nil, err
+	}
+	if res.ExitCode != 0 {
+		lower := strings.ToLower(strings.TrimSpace(res.Output))
+		if strings.Contains(lower, "mdns") && (strings.Contains(lower, "disabled") || strings.Contains(lower, "not supported") || strings.Contains(lower, "error")) {
+			return nil, nil, errors.New("ADB 局域网发现不可用，请改用「配对码」配对。")
+		}
+		return nil, nil, errors.New("查询局域网无线调试服务失败。")
+	}
+	return ParseMDNSServicesOutput(res.Output), ParseMDNSPairingServicesOutput(res.Output), nil
+}
+
 // QueryMDNSServices runs `adb mdns services` and returns discovered connectable wireless endpoints.
 func QueryMDNSServices(ctx context.Context, p *paths.Paths) []MDNSService {
-	res, err := runADBCommand(ctx, p, 2500*time.Millisecond, "mdns", "services")
-	if err != nil || res.ExitCode != 0 {
+	connect, _, err := QueryMDNSServicesAll(ctx, p)
+	if err != nil {
 		return nil
 	}
-	return ParseMDNSServicesOutput(res.Output)
+	return connect
 }
 
 // NormalizeWirelessAddr validates a wireless ADB address and appends defaultPort when omitted.
@@ -491,26 +543,49 @@ func PairWireless(ctx context.Context, p *paths.Paths, rawAddr, code string) (st
 	if !IsValidPairingCode(cleanCode) {
 		return "", "", errors.New("请输入 4–8 位数字配对码。")
 	}
+	return pairAndConnectWireless(ctx, p, addr, cleanCode, false)
+}
 
-	res, err := runADBCommand(ctx, p, 10*time.Second, "pair", addr, cleanCode)
+func pairAndConnectWireless(ctx context.Context, p *paths.Paths, addr, password string, retryRefused bool) (string, string, error) {
+	res, err := runADBCommand(ctx, p, 10*time.Second, "pair", addr, password)
 	if err != nil {
 		return "", "", err
 	}
 	ok, pairMsg := ParseADBPairResult(res.Output, res.ExitCode)
+	if !ok && retryRefused && isRefusedADBOutput(res.Output) {
+		select {
+		case <-time.After(350 * time.Millisecond):
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		}
+		res, err = runADBCommand(ctx, p, 10*time.Second, "pair", addr, password)
+		if err != nil {
+			return "", "", err
+		}
+		ok, pairMsg = ParseADBPairResult(res.Output, res.ExitCode)
+	}
 	if !ok {
 		return "", "", errors.New(pairMsg)
 	}
 
-	select {
-	case <-time.After(500 * time.Millisecond):
-	case <-ctx.Done():
-		return "", pairMsg, ctx.Err()
-	}
+	pairedHost, _, _ := net.SplitHostPort(addr)
+	const maxDiscoverAttempts = 3
+	for attempt := 0; attempt < maxDiscoverAttempts; attempt++ {
+		waitDur := 500 * time.Millisecond
+		if attempt > 0 {
+			waitDur = 700 * time.Millisecond
+		}
+		select {
+		case <-time.After(waitDur):
+		case <-ctx.Done():
+			return "", pairMsg, ctx.Err()
+		}
 
-	services := QueryMDNSServices(ctx, p)
-	for i := 0; i < len(services) && i < 3; i++ {
-		if connectedAddr, connErr := connectWirelessWithServices(ctx, p, services[i].Address, services); connErr == nil {
-			return connectedAddr, "已配对并连接：" + connectedAddr, nil
+		services := PrioritizeMDNSServicesForHost(QueryMDNSServices(ctx, p), pairedHost)
+		for i := 0; i < len(services) && i < 3; i++ {
+			if connectedAddr, connErr := connectWirelessWithServices(ctx, p, services[i].Address, services); connErr == nil {
+				return connectedAddr, "已配对并连接：" + connectedAddr, nil
+			}
 		}
 	}
 	return "", "配对成功，请点击「扫描无线设备」或输入连接端口。", nil

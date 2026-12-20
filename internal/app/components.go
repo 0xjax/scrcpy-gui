@@ -483,3 +483,72 @@ func renderDisplayAspectPreview(rawSpec func() string, fallbackSpec string) {
 		})
 	}
 }
+
+func renderQRCodeBox(session *ui.Signal[*scrcpy.QRPairingSession], state *ui.Signal[scrcpy.QRPairingState], boxSize float32) {
+	box := ui.Box().
+		Label("无线配对二维码").
+		Style(
+			s.Width(boxSize),
+			s.Height(boxSize),
+			s.Radius(10),
+			s.NoShrink(true),
+			s.Background(s.Hex("#ffffff")),
+			s.BorderWidth(1),
+			s.BorderColor(surfaceCardBorder),
+			s.Shadow(cardShadowRestContact),
+			s.Opacity(func() float32 {
+				if state != nil && state.Get() == scrcpy.QRPairingExpired {
+					return 0.45
+				}
+				return 1
+			}),
+		)
+	box.Draw(func(p *ui.Painter, r ui.Rect) {
+		p.Fill(r, s.Hex("#ffffff"), 10)
+		sess := session.Peek()
+		if sess == nil || sess.Size <= 0 {
+			return
+		}
+		// ISO/IEC 18004 requires a 4-module quiet zone around all four edges so phone
+		// cameras reliably detect finder patterns even against dark dialog backgrounds.
+		const quietModules = 4
+		total := float32(sess.Size + quietModules*2)
+		avail := min(r.W, r.H)
+		if avail <= 0 {
+			return
+		}
+		cell := float32(math.Floor(float64(avail / total)))
+		if cell < 1 {
+			cell = avail / total
+		}
+		gridPx := cell * float32(sess.Size)
+		originX := float32(math.Round(float64(r.X + (r.W-gridPx)*0.5)))
+		originY := float32(math.Round(float64(r.Y + (r.H-gridPx)*0.5)))
+		ink := s.Hex("#000000")
+		for y := 0; y < sess.Size; y++ {
+			rowY := originY + float32(y)*cell
+			x := 0
+			for x < sess.Size {
+				if !sess.Black(x, y) {
+					x++
+					continue
+				}
+				start := x
+				for x < sess.Size && sess.Black(x, y) {
+					x++
+				}
+				x0 := originX + float32(start)*cell
+				p.Fill(ui.Rect{
+					X: x0,
+					Y: rowY,
+					W: float32(x-start) * cell,
+					H: cell,
+				}, ink, 0)
+			}
+		}
+	})
+	ui.Effect(func() {
+		_ = session.Get()
+		box.Repaint()
+	})
+}
