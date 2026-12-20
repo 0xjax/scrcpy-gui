@@ -97,6 +97,7 @@ func Run() int {
 		!strings.Contains(normalArgs, "--keep-active") ||
 		!strings.Contains(normalArgs, "--keyboard=uhid") ||
 		!strings.Contains(normalArgs, "--display-ime-policy=local") ||
+		!strings.Contains(normalArgs, "--mouse-bind="+scrcpy.VirtualDisplayMouseBind) ||
 		!strings.Contains(fsArgs, "--new-display="+config.DefaultDisplay) ||
 		!strings.Contains(portraitArgs, wantPortrait) {
 		failures++

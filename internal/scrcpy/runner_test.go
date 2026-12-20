@@ -51,6 +51,9 @@ func TestBuildAppArgsAndFlexClamping(t *testing.T) {
 	if !slices.Contains(normal, "--keyboard=uhid") || !slices.Contains(normal, "--display-ime-policy=local") {
 		t.Fatalf("expected default physical keyboard + local IME flags on normal args, got %v", normal)
 	}
+	if !slices.Contains(normal, "--mouse-bind="+VirtualDisplayMouseBind) {
+		t.Fatalf("expected virtual display mouse-bind flag on normal args, got %v", normal)
+	}
 
 	fs := BuildAppArgs(d, config.AppEntry{Name: "FS", Package: "com.example.test", ExtraArgs: "--fullscreen"}, false)
 	if !slices.Contains(fs, "--new-display="+config.DefaultDisplay) {
@@ -78,8 +81,8 @@ func TestBuildAppArgsAndFlexClamping(t *testing.T) {
 		t.Fatalf("mirror args mismatch: %v", mirror)
 	}
 	for _, tok := range mirror {
-		if strings.HasPrefix(tok, "--display-ime-policy") {
-			t.Fatalf("mirror args must never emit --display-ime-policy, got %v", mirror)
+		if strings.HasPrefix(tok, "--display-ime-policy") || strings.HasPrefix(tok, "--mouse-bind") {
+			t.Fatalf("mirror args must never emit --display-ime-policy or --mouse-bind, got %v", mirror)
 		}
 	}
 }
@@ -197,10 +200,24 @@ func TestBuildArgsWithScreenOffAndSerial(t *testing.T) {
 	overrideApp := BuildAppArgsWithOptions(dUHID, config.AppEntry{
 		Name:      "Game",
 		Package:   "com.example.game",
-		ExtraArgs: "-K --display-ime-policy=hide",
+		ExtraArgs: "-K --display-ime-policy=hide --mouse-bind=b---:++++",
 	}, LaunchOptions{})
-	if slices.Contains(overrideApp, "--keyboard=uhid") || slices.Contains(overrideApp, "--display-ime-policy=local") {
-		t.Fatalf("expected ExtraArgs -K/--display-ime-policy to suppress duplicate global flags, got %v", overrideApp)
+	if slices.Contains(overrideApp, "--keyboard=uhid") || slices.Contains(overrideApp, "--display-ime-policy=local") || slices.Contains(overrideApp, "--mouse-bind="+VirtualDisplayMouseBind) {
+		t.Fatalf("expected ExtraArgs -K/--display-ime-policy/--mouse-bind to suppress duplicate global flags, got %v", overrideApp)
+	}
+	if !slices.Contains(overrideApp, "--mouse-bind=b---:++++") {
+		t.Fatalf("expected custom ExtraArgs --mouse-bind preserved, got %v", overrideApp)
+	}
+
+	uhidMouseApp := BuildAppArgsWithOptions(dUHID, config.AppEntry{
+		Name:      "Remote",
+		Package:   "com.example.remote",
+		ExtraArgs: "-M",
+	}, LaunchOptions{})
+	for _, tok := range uhidMouseApp {
+		if strings.HasPrefix(tok, "--mouse-bind") {
+			t.Fatalf("expected ExtraArgs -M to skip SDK virtual display --mouse-bind, got %v", uhidMouseApp)
+		}
 	}
 
 	uhidMirror := BuildMirrorArgsWithOptions(dUHID, LaunchOptions{Serial: "SER01"})
@@ -208,8 +225,8 @@ func TestBuildArgsWithScreenOffAndSerial(t *testing.T) {
 		t.Fatalf("expected --keyboard=uhid on mirror args, got %v", uhidMirror)
 	}
 	for _, tok := range uhidMirror {
-		if strings.HasPrefix(tok, "--display-ime-policy") {
-			t.Fatalf("mirror args must never emit --display-ime-policy, got %v", uhidMirror)
+		if strings.HasPrefix(tok, "--display-ime-policy") || strings.HasPrefix(tok, "--mouse-bind") {
+			t.Fatalf("mirror args must never emit --display-ime-policy or --mouse-bind, got %v", uhidMirror)
 		}
 	}
 }

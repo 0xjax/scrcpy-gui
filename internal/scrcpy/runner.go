@@ -21,6 +21,12 @@ import (
 
 const maxLogChars = 6000
 
+// VirtualDisplayMouseBind configures secondary mouse button bindings for virtual display sessions:
+// right-click -> BACK, middle-click -> ignored, 4th/Back -> BACK, 5th/Forward -> forwarded to app,
+// while Shift+click forwards all four buttons directly. This prevents scrcpy's default SDK bindings
+// ('bhsn:++++') from leaking APP_SWITCH (4th) and notification shade (5th) onto the phone's main screen.
+const VirtualDisplayMouseBind = "b-b+:++++"
+
 // DeviceConnectionState represents the current ADB connection status.
 type DeviceConnectionState string
 
@@ -169,6 +175,9 @@ func appendVirtualDisplayArgs(d config.DefaultsConfig, disp, serial string, forc
 	}
 	if ime := strings.ToLower(strings.TrimSpace(d.DisplayIMEPolicy)); (ime == "local" || ime == "fallback" || ime == "hide") && !hasArgFlag(extra, "--display-ime-policy") {
 		parts = append(parts, "--display-ime-policy="+ime)
+	}
+	if !hasArgFlag(extra, "--mouse-bind", "-M", "--mouse") {
+		parts = append(parts, "--mouse-bind="+VirtualDisplayMouseBind)
 	}
 	return parts
 }
