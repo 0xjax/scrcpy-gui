@@ -57,7 +57,7 @@ const (
 	pwClientOnly        = 1
 	pwRenderFullContent = 2
 	vkLButton      = 0x01
-	topStripHeight = 8
+	topStripHeight = 24
 	asfwAny        = ^uintptr(0)
 
 	windowAdjustPollInterval = 35 * time.Millisecond
@@ -785,29 +785,30 @@ func (s *topStripSampler) Close() {
 	}
 }
 
-func (s *topStripSampler) Sample(hwnd uintptr, allowPrintWindowFallback bool) (median RGB, uniformRatio float64, ok bool) {
+func (s *topStripSampler) Sample(hwnd uintptr, allowPrintWindowFallback bool) TopStripSample {
 	var cr win32Rect
 	if r, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr))); r == 0 {
-		return RGB{}, 0, false
+		return TopStripSample{}
 	}
 	w := int(cr.Right - cr.Left)
 	h := int(cr.Bottom - cr.Top)
-	if w < 32 || h < topStripHeight {
-		return RGB{}, 0, false
+	if w < 32 || h < 4 {
+		return TopStripSample{}
 	}
+	stripH := min(h, topStripHeight)
 	var pt win32Point
 	if r, _, _ := procClientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&pt))); r == 0 {
-		return RGB{}, 0, false
+		return TopStripSample{}
 	}
-	if !s.ensureBuffer(w, topStripHeight) {
-		return RGB{}, 0, false
+	if !s.ensureBuffer(w, stripH) {
+		return TopStripSample{}
 	}
 
 	captured := false
 	if isTopStripUnobscured(hwnd, int(pt.X), int(pt.Y), w) {
 		if procBitBlt.Find() == nil {
 			r, _, _ := procBitBlt.Call(
-				s.memDC, 0, 0, uintptr(w), topStripHeight,
+				s.memDC, 0, 0, uintptr(w), uintptr(stripH),
 				s.screenDC, uintptr(pt.X), uintptr(pt.Y),
 				srccopy,
 			)
@@ -820,11 +821,11 @@ func (s *topStripSampler) Sample(hwnd uintptr, allowPrintWindowFallback bool) (m
 		}
 	}
 	if !captured {
-		return RGB{}, 0, false
+		return TopStripSample{}
 	}
 
 	buf := unsafe.Slice(s.bits, s.width*s.height*4)
-	return AnalyzeTopStripBGRA(buf, s.width, s.height)
+	return SampleTopStripBGRA(buf, s.width, s.height)
 }
 
 func queryMonitorWorkArea(hwnd uintptr) (ScreenRect, bool) {
@@ -1037,14 +1038,36 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 	var sampler topStripSampler
 	defer sampler.Close()
 
+	isLandscapeMediaLocked := func() bool {
+		return orientState.Enabled && orientState.CurrentOrient == OrientLandscape
+	}
+
+	syncLandscapeTitleBarLock := func() bool {
+		if !wantAuto {
+			return false
+		}
+		locked := isLandscapeMediaLocked()
+		prevInit := adaptiveState.initialized
+		prevDark := adaptiveState.darkMode
+		if style, changed := ComputeAdaptiveTitleBarLandscapeLock(&adaptiveState, locked, time.Now()); changed {
+			forceRefresh := !prevInit || style.DarkMode != prevDark
+			applyDWMStyle(hwnd, style, forceRefresh)
+			notifyTitleBarStyle(style)
+		}
+		return locked
+	}
+
 	applyAdaptiveOnce := func(allowPrintFallback bool) bool {
-		med, ratio, sampleOK := sampler.Sample(hwnd, allowPrintFallback)
-		if !sampleOK {
+		if syncLandscapeTitleBarLock() {
+			return true
+		}
+		sample := sampler.Sample(hwnd, allowPrintFallback)
+		if !sample.Valid {
 			return false
 		}
 		prevInit := adaptiveState.initialized
 		prevDark := adaptiveState.darkMode
-		if style, changed := ComputeAdaptiveTitleBar(&adaptiveState, med, ratio); changed {
+		if style, changed := ComputeAdaptiveTitleBarSample(&adaptiveState, sample, time.Now()); changed {
 			forceRefresh := !prevInit || style.DarkMode != prevDark
 			applyDWMStyle(hwnd, style, forceRefresh)
 			notifyTitleBarStyle(style)
@@ -1275,6 +1298,9 @@ func applyLaunchedWindowAdjustments(pid int, opts WindowAdjustOptions, procDone 
 			}
 			observeLandscapeTex(tex.Width, tex.Height)
 			action := orientState.OnTexture(tex.Width, tex.Height, isWindowZoomed(hwnd))
+			if wantAuto && isWindowAliveVisible(hwnd) && !isWindowIconic(hwnd) {
+				_ = syncLandscapeTitleBarLock()
+			}
 			if action != RestoreNone {
 				executeRestore(action)
 			} else if orientState.CurrentOrient == OrientLandscape {
