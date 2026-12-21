@@ -1321,6 +1321,7 @@ func runADBCommandBytes(ctx context.Context, p *paths.Paths, timeout time.Durati
 
 	cmd := exec.CommandContext(runCtx, adbExe, args...)
 	cmd.Dir = filepath.Dir(adbExe)
+	cmd.Env = BuildADBProcessEnv(os.Environ(), nil)
 	hideWindow(cmd)
 
 	var stdout, stderr bytes.Buffer

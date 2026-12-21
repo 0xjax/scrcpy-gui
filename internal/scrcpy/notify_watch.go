@@ -26,10 +26,18 @@ type DeviceEventCallbacks struct {
 }
 
 // IsNotificationEventLine reports whether an Android `logcat -b events` line represents
-// a notification enqueue or cancel transition.
+// a non-ongoing notification enqueue or cancel transition.
+// High-frequency ongoing/foreground-service enqueues (such as VPN speed meters updating every
+// second) are filtered out here so they do not flood wireless ADB; they still reconcile on
+// the 30s background ticker and when opening the Notifications tab.
 func IsNotificationEventLine(line string) bool {
-	return strings.Contains(line, "notification_enqueue") ||
-		strings.Contains(line, "notification_cancel") ||
+	if strings.Contains(line, "notification_enqueue") {
+		if strings.Contains(line, "ONGOING_EVENT") || strings.Contains(line, "FOREGROUND_SERVICE") {
+			return false
+		}
+		return true
+	}
+	return strings.Contains(line, "notification_cancel") ||
 		strings.Contains(line, "notification_canceled") ||
 		strings.Contains(line, "notification_cancel_all")
 }
@@ -203,6 +211,7 @@ func WatchDeviceEvents(ctx context.Context, p *paths.Paths, serial string, cb De
 	args := adbArgs(serial, shellArgs...)
 	cmd := exec.CommandContext(ctx, adbExe, args...)
 	cmd.Dir = filepath.Dir(adbExe)
+	cmd.Env = BuildADBProcessEnv(os.Environ(), nil)
 	hideWindow(cmd)
 
 	stdout, err := cmd.StdoutPipe()

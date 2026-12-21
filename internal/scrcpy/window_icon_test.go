@@ -250,3 +250,42 @@ func TestMergeProcessEnv(t *testing.T) {
 		t.Fatalf("mergeProcessEnv = %v, want %v", got, want)
 	}
 }
+
+func TestBuildADBProcessEnv(t *testing.T) {
+	base := []string{"PATH=C:\\Windows", "TEMP=C:\\Temp"}
+
+	gotDefault := BuildADBProcessEnv(base, nil)
+	wantDefault := []string{
+		"PATH=C:\\Windows",
+		"TEMP=C:\\Temp",
+		"ADB_TCP_KEEPALIVE_INTERVAL=15",
+	}
+	if !slices.Equal(gotDefault, wantDefault) {
+		t.Fatalf("BuildADBProcessEnv default = %v, want %v", gotDefault, wantDefault)
+	}
+
+	gotRespectHost := BuildADBProcessEnv(
+		[]string{"PATH=C:\\Windows", "adb_tcp_keepalive_interval=30"},
+		map[string]string{"SCRCPY_ICON_DIR": `D:\icons`},
+	)
+	wantRespectHost := []string{
+		"PATH=C:\\Windows",
+		"adb_tcp_keepalive_interval=30",
+		`SCRCPY_ICON_DIR=D:\icons`,
+	}
+	if !slices.Equal(gotRespectHost, wantRespectHost) {
+		t.Fatalf("BuildADBProcessEnv host override = %v, want %v", gotRespectHost, wantRespectHost)
+	}
+
+	gotBlankHost := BuildADBProcessEnv(
+		[]string{"PATH=C:\\Windows", "ADB_TCP_KEEPALIVE_INTERVAL=   "},
+		nil,
+	)
+	wantBlankHost := []string{
+		"PATH=C:\\Windows",
+		"ADB_TCP_KEEPALIVE_INTERVAL=15",
+	}
+	if !slices.Equal(gotBlankHost, wantBlankHost) {
+		t.Fatalf("BuildADBProcessEnv blank host = %v, want %v", gotBlankHost, wantBlankHost)
+	}
+}

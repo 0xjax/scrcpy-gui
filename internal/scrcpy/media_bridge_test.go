@@ -3,6 +3,7 @@ package scrcpy
 import (
 	"bytes"
 	"encoding/base64"
+	"strings"
 	"testing"
 )
 
@@ -93,6 +94,23 @@ func TestFormatMediaCommandLine(t *testing.T) {
 		got, ok := FormatMediaCommandLine(tc.cmd, tc.seek)
 		if ok != tc.ok || got != tc.want {
 			t.Fatalf("FormatMediaCommandLine(%q, %d) = (%q, %v), want (%q, %v)", tc.cmd, tc.seek, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestBuildRemoteDexExecShell(t *testing.T) {
+	path := "/data/local/tmp/scrcpy-media-helper-1234-5.dex"
+	cmd := buildRemoteDexExecShell(path, remoteMediaDexPrefix, "--media-watch")
+	wants := []string{
+		"chmod 444 " + path,
+		"[ -r " + path + " ] || exit 1",
+		"/data/local/tmp/scrcpy-media-helper-*.dex",
+		`[ "$_f" = ` + path + ` ] || rm -f "$_f"`,
+		"export CLASSPATH=" + path + "; exec app_process / IconHelper --media-watch",
+	}
+	for _, want := range wants {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("expected shell command %q to contain %q", cmd, want)
 		}
 	}
 }

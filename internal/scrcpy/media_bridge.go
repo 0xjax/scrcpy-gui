@@ -317,14 +317,10 @@ func WatchDeviceMedia(
 		cancel()
 	}()
 
-	shellCmd := fmt.Sprintf(
-		"chmod 444 %s 2>/dev/null; [ -r %s ] || exit 1; CLASSPATH=%s app_process / IconHelper --media-watch",
-		remoteDexPath,
-		remoteDexPath,
-		remoteDexPath,
-	)
+	shellCmd := buildRemoteDexExecShell(remoteDexPath, remoteMediaDexPrefix, "--media-watch")
 	cmd := exec.Command(adbExe, adbArgs(serial, "shell", shellCmd)...)
 	cmd.Dir = scrcpyDir
+	cmd.Env = BuildADBProcessEnv(os.Environ(), nil)
 	hideWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()

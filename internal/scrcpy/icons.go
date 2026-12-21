@@ -235,6 +235,23 @@ func uniqueRemoteDexPath(prefix string) string {
 	return fmt.Sprintf("/data/local/tmp/%s-%d-%d.dex", prefix, os.Getpid(), seq)
 }
 
+// buildRemoteDexExecShell sets Android 14+ read-only permissions on remoteDexPath,
+// prunes any stale dex files left behind by earlier dropped wireless sessions with the same prefix,
+// and execs app_process directly without keeping a redundant wrapper shell alive.
+func buildRemoteDexExecShell(remoteDexPath, stalePrefix, helperArgs string) string {
+	return fmt.Sprintf(
+		"chmod 444 %s 2>/dev/null; [ -r %s ] || exit 1; "+
+			"for _f in /data/local/tmp/%s-*.dex; do [ \"$_f\" = %s ] || rm -f \"$_f\" 2>/dev/null; done; "+
+			"export CLASSPATH=%s; exec app_process / IconHelper %s",
+		remoteDexPath,
+		remoteDexPath,
+		stalePrefix,
+		remoteDexPath,
+		remoteDexPath,
+		helperArgs,
+	)
+}
+
 func runIconHelperDex(ctx context.Context, p *paths.Paths, serial string, timeout time.Duration, args ...string) (CommandResult, error) {
 	adbExe := runtime.AdbExe(p)
 	if _, err := os.Stat(adbExe); err != nil {

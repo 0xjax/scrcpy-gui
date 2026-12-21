@@ -95,15 +95,10 @@ func RunKeepUnlocked(ctx context.Context, p *paths.Paths, serial string, duratio
 		cancel()
 	}()
 
-	shellCmd := fmt.Sprintf(
-		"chmod 444 %s 2>/dev/null; [ -r %s ] || exit 1; CLASSPATH=%s app_process / IconHelper --keep-unlocked %s",
-		remoteDexPath,
-		remoteDexPath,
-		remoteDexPath,
-		strconv.Itoa(seconds),
-	)
+	shellCmd := buildRemoteDexExecShell(remoteDexPath, remoteKeepUnlockedDexPrefix, "--keep-unlocked "+strconv.Itoa(seconds))
 	cmd := exec.Command(adbExe, adbArgs(serial, "shell", shellCmd)...)
 	cmd.Dir = scrcpyDir
+	cmd.Env = BuildADBProcessEnv(os.Environ(), nil)
 	hideWindow(cmd)
 
 	stdin, err := cmd.StdinPipe()

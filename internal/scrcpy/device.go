@@ -196,6 +196,42 @@ func adbArgs(serial string, args ...string) []string {
 	return out
 }
 
+const (
+	adbTCPKeepaliveEnvKey  = "ADB_TCP_KEEPALIVE_INTERVAL"
+	defaultADBTCPKeepalive = "15"
+)
+
+// BuildADBProcessEnv returns a subprocess environment with ADB_TCP_KEEPALIVE_INTERVAL
+// defaulted to 15s (allowing ~165s across screen-off Wi-Fi sleep instead of AOSP's 11s cliff)
+// unless the caller or host environment already specifies a non-empty value.
+func BuildADBProcessEnv(base []string, extra map[string]string) []string {
+	hasKeepalive := false
+	for k, v := range extra {
+		if strings.EqualFold(strings.TrimSpace(k), adbTCPKeepaliveEnvKey) && strings.TrimSpace(v) != "" {
+			hasKeepalive = true
+			break
+		}
+	}
+	if !hasKeepalive {
+		for _, entry := range base {
+			if k, v, ok := strings.Cut(entry, "="); ok &&
+				strings.EqualFold(strings.TrimSpace(k), adbTCPKeepaliveEnvKey) &&
+				strings.TrimSpace(v) != "" {
+				hasKeepalive = true
+				break
+			}
+		}
+	}
+	overrides := make(map[string]string, len(extra)+1)
+	for k, v := range extra {
+		overrides[k] = v
+	}
+	if !hasKeepalive {
+		overrides[adbTCPKeepaliveEnvKey] = defaultADBTCPKeepalive
+	}
+	return mergeProcessEnv(base, overrides)
+}
+
 func runADBCommand(ctx context.Context, p *paths.Paths, timeout time.Duration, args ...string) (CommandResult, error) {
 	adbExe := runtime.AdbExe(p)
 	if _, err := os.Stat(adbExe); err != nil {
@@ -490,7 +526,7 @@ func ParseADBPairResult(output string, exitCode int) (bool, string) {
 // CheckDeviceAlive probes `adb [-s serial] shell true` as an end-to-end keepalive heartbeat
 // so idle wireless ADB sessions refresh NAT/socket state without waking the phone screen.
 func CheckDeviceAlive(ctx context.Context, p *paths.Paths, serial string) bool {
-	res, err := runADBCommand(ctx, p, 4*time.Second, adbArgs(serial, "shell", "true")...)
+	res, err := runADBCommand(ctx, p, 6*time.Second, adbArgs(serial, "shell", "true")...)
 	return err == nil && res.ExitCode == 0
 }
 
@@ -513,7 +549,7 @@ func connectWirelessWithServices(ctx context.Context, p *paths.Paths, rawAddr st
 			if len(services) == 0 && hasAnyMDNSDevice(st.Devices) {
 				services = QueryMDNSServices(ctx, p)
 			}
-			if existing := FindOnlineSerialForEndpoint(st.Devices, services, addr); existing != "" && CheckDeviceAlive(ctx, p, existing) {
+			if existing := FindOnlineSerialForEndpoint(st.Devices, services, addr); existing != "" {
 				return addr, nil
 			}
 		}

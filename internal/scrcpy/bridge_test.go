@@ -255,6 +255,9 @@ func TestIsNotificationEventLine(t *testing.T) {
 		"12-15 00:27:56.877  1995  1995 I notification_alert: [0,10123,com.tencent.mm]",
 		"12-15 00:27:56.877  1995  1995 I notification_panel_revealed: [1]",
 		"12-15 00:27:56.877  1995  1995 I am_proc_start: [0,1234,10123,com.tencent.mm]",
+		"12-21 23:22:12.562  2086  2086 I notification_enqueue: [10228,28776,com.follow.clash,1,NULL,0,Notification(channel=FlClash flags=ONGOING_EVENT|ONLY_ALERT_ONCE|FOREGROUND_SERVICE category=service),1,1]",
+		"12-21 23:22:14.555  2086  2086 I notification_enqueue: [10228,28776,com.example.dl,2,NULL,0,Notification(flags=ONGOING_EVENT),1,1]",
+		"12-21 23:22:15.557  2086  2086 I notification_enqueue: [10228,28776,com.example.svc,3,NULL,0,Notification(flags=FOREGROUND_SERVICE),1,1]",
 	}
 	for _, line := range negatives {
 		if IsNotificationEventLine(line) {

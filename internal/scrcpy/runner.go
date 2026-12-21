@@ -421,12 +421,14 @@ func LaunchScrcpyManaged(p *paths.Paths, args []string, label string, winOpts Wi
 
 	cmd := exec.Command(scrcpyExe, args...)
 	cmd.Dir = filepath.Dir(scrcpyExe)
+	var extraEnv map[string]string
 	if iconDir := strings.TrimSpace(winOpts.IconDir); iconDir != "" {
-		cmd.Env = mergeProcessEnv(os.Environ(), map[string]string{
+		extraEnv = map[string]string{
 			"SCRCPY_ICON_DIR":  iconDir,
 			"SCRCPY_ICON_PATH": filepath.Join(iconDir, "scrcpy.png"),
-		})
+		}
 	}
+	cmd.Env = BuildADBProcessEnv(os.Environ(), extraEnv)
 	hideWindow(cmd)
 
 	logBuf := &rollingTailBuffer{max: maxLogChars}
@@ -507,6 +509,7 @@ func RunCommandCapture(ctx context.Context, exePath string, args []string, worki
 
 	cmd := exec.CommandContext(runCtx, exePath, args...)
 	cmd.Dir = workingDir
+	cmd.Env = BuildADBProcessEnv(os.Environ(), nil)
 	hideWindow(cmd)
 
 	var out bytes.Buffer
@@ -560,11 +563,25 @@ func QueryDeviceStatus(ctx context.Context, p *paths.Paths) DeviceStatus {
 		return st
 	}
 
-	for _, offSerial := range ExtractOfflineWirelessSerials(res.Output) {
+	offlineSerials := ExtractOfflineWirelessSerials(res.Output)
+	for _, offSerial := range offlineSerials {
 		_, _ = runADBCommand(ctx, p, 1500*time.Millisecond, "disconnect", offSerial)
 	}
 
 	services := QueryMDNSServices(ctx, p)
+	if len(offlineSerials) > 0 && len(services) > 0 {
+		// ADB's built-in mDNS daemon often auto-reconnects `_adb-tls-connect._tcp` immediately
+		// after an offline transport is cleared; check once before running `adb connect ip:port`
+		// so we do not open a duplicate TLS transport to the same phone port.
+		if resMid := RunCommandCapture(ctx, adbExe, []string{"devices", "-l"}, filepath.Dir(adbExe), 2500*time.Millisecond); !resMid.TimedOut {
+			stMid := deduplicateLiveDeviceStatus(ctx, p, ParseDeviceStatusOutput(resMid.Output), services)
+			if stMid.State == StateConnected {
+				stMid.AutoConnected = true
+				stMid.MDNSServices = services
+				return stMid
+			}
+		}
+	}
 	if len(services) > 0 {
 		reconnected := false
 		allRefused := true

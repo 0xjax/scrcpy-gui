@@ -103,7 +103,9 @@ type App struct {
 	uiCtx             *ui.Context
 	quitting          atomic.Bool
 	checkingDevice    atomic.Bool
-	lastDeviceCheck   time.Time
+	lastDeviceCheck      time.Time
+	lastWarmupDevKey     string
+	lastWarmupAt         time.Time
 	selectedSerial       string
 	lastDevice           scrcpy.DeviceStatus
 	lastMDNSServices     []scrcpy.MDNSService
@@ -1678,9 +1680,14 @@ func (a *App) StartDeviceMonitor() {
 						break
 					}
 				}
-				if isWireless && now.Sub(lastHeartbeat) >= 30*time.Second {
+				winVisible := win == nil || win.IsVisible() || a.isFloatingBarVisible()
+				heartbeatInterval := 90 * time.Second
+				if winVisible || hasSessions {
+					heartbeatInterval = 45 * time.Second
+				}
+				if isWireless && now.Sub(lastHeartbeat) >= heartbeatInterval {
 					lastHeartbeat = now
-					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
 					alive := scrcpy.CheckDeviceAlive(ctx, a.paths, serial)
 					cancel()
 					if !alive {
@@ -1688,7 +1695,6 @@ func (a *App) StartDeviceMonitor() {
 						continue
 					}
 				}
-				winVisible := win == nil || win.IsVisible() || a.isFloatingBarVisible()
 				if (winVisible || hasSessions) && now.Sub(lastQuickRefresh) >= 60*time.Second {
 					lastQuickRefresh = now
 					a.RefreshQuickStateAsync()
@@ -1774,6 +1780,13 @@ func (a *App) RefreshDeviceAsync(force bool) {
 		if resolved.State == scrcpy.StateConnected {
 			a.mu.Lock()
 			devKey := a.currentDeviceCatalogKeyLocked()
+			alreadyInit := a.notifState.Initialized && a.notifState.Serial == resolved.SelectedSerial
+			notifFresh := alreadyInit && !a.lastNotifSyncAt.IsZero() && time.Since(a.lastNotifSyncAt) < controlCenterCacheTTL
+			needHeavyWarmup := force || devKey == "" || devKey != a.lastWarmupDevKey || a.lastWarmupAt.IsZero() || time.Since(a.lastWarmupAt) >= 2*time.Minute
+			if needHeavyWarmup {
+				a.lastWarmupDevKey = devKey
+				a.lastWarmupAt = time.Now()
+			}
 			a.mu.Unlock()
 			a.hydrateRuntimeOrientationCache(devKey)
 			qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1782,10 +1795,7 @@ func (a *App) RefreshDeviceAsync(force bool) {
 			if qErr == nil {
 				a.applyFetchedQuickState(qs)
 			}
-			a.mu.Lock()
-			alreadyInit := a.notifState.Initialized && a.notifState.Serial == resolved.SelectedSerial
-			a.mu.Unlock()
-			if a.fetchingNotifs.CompareAndSwap(false, true) {
+			if !notifFresh && a.fetchingNotifs.CompareAndSwap(false, true) {
 				items, nErr := func() ([]scrcpy.DeviceNotification, error) {
 					defer a.fetchingNotifs.Store(false)
 					nCtx, nCancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -1798,11 +1808,8 @@ func (a *App) RefreshDeviceAsync(force bool) {
 			}
 			a.ensureNotificationWatcher(true, resolved.SelectedSerial)
 			a.ensureMediaSyncWatcher(true, resolved.SelectedSerial)
-			a.warmupBackgroundAppsAsync()
-			go a.SyncAppOrientationLocksAsync()
-			a.fetchMissingIconsAsync(nil, false)
-			go a.RefreshInstalledPackagesAsync(force)
-			go a.SyncAppCatalogAsync(false)
+			targetSerial := resolved.SelectedSerial
+			go a.runPostConnectWarmups(targetSerial, needHeavyWarmup, force)
 		} else {
 			a.ensureNotificationWatcher(false, "")
 			a.ensureMediaSyncWatcher(false, "")
@@ -1819,6 +1826,41 @@ func (a *App) RefreshDeviceAsync(force bool) {
 			a.clearPackageOrientationCache()
 		}
 	}()
+}
+
+func (a *App) runPostConnectWarmups(serial string, heavy, force bool) {
+	if strings.TrimSpace(serial) == "" || a.quitting.Load() {
+		return
+	}
+	stillConnected := func() bool {
+		if a.quitting.Load() {
+			return false
+		}
+		a.mu.Lock()
+		ok := a.lastDevice.State == scrcpy.StateConnected && a.selectedSerial == serial
+		a.mu.Unlock()
+		return ok
+	}
+
+	// Stage 1: let initial quick-state and event watchers settle before starting background probes.
+	time.Sleep(1200 * time.Millisecond)
+	if !stillConnected() {
+		return
+	}
+	a.RefreshInstalledPackagesAsync(force)
+	if !heavy {
+		return
+	}
+	a.warmupBackgroundAppsAsync()
+
+	// Stage 2: defer heavier dumpsys/icon/catalog work to avoid saturating a freshly connected wireless link.
+	time.Sleep(2500 * time.Millisecond)
+	if !stillConnected() {
+		return
+	}
+	go a.SyncAppOrientationLocksAsync()
+	a.fetchMissingIconsAsync(nil, false)
+	go a.SyncAppCatalogAsync(false)
 }
 
 // OpenPhoneFilesDialog opens the Phone Files quick-access dialog and loads recent phone files.
@@ -6461,6 +6503,9 @@ func (a *App) runNotificationWatcher(ctx context.Context, serial string, forward
 		}
 	}
 
+	const minEventSyncGap = 1500 * time.Millisecond
+	var lastEventSync time.Time
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -6475,8 +6520,16 @@ func (a *App) runNotificationWatcher(ctx context.Context, serial string, forward
 			armTimer(&debounce, &debounceC, 450*time.Millisecond)
 		case <-debounceC:
 			debounceC = nil
+			if !lastEventSync.IsZero() {
+				if wait := minEventSyncGap - time.Since(lastEventSync); wait > 0 {
+					armTimer(&debounce, &debounceC, wait)
+					continue
+				}
+			}
 			if !a.syncNotificationsFromEvent(ctx, serial) {
 				armTimer(&debounce, &debounceC, 300*time.Millisecond)
+			} else {
+				lastEventSync = time.Now()
 			}
 		case <-powerLockCh:
 			armTimer(&powerLockDebounce, &powerLockDebounceC, 250*time.Millisecond)
